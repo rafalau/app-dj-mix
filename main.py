@@ -65,13 +65,15 @@ HAS_SD        = False
 HAS_SF        = False
 HAS_MUTAGEN   = False
 HAS_FFMPEG    = False
+HAS_AV        = False
+_av           = None
 
 # Evento que sinaliza quando os backends pesados estão prontos
 _backends_ready = threading.Event()
 
 def _load_backends():
     """Carrega sounddevice, soundfile e mutagen em background para não travar a abertura."""
-    global sd, sf, MutagenFile, HAS_SD, HAS_SF, HAS_MUTAGEN, HAS_FFMPEG, _pa_sinks_early
+    global sd, sf, MutagenFile, HAS_SD, HAS_SF, HAS_MUTAGEN, HAS_FFMPEG, HAS_AV, _av, _pa_sinks_early
     # Coleta sinks PulseAudio ANTES de inicializar o PortAudio — pulsectl funciona
     # mesmo no Flatpak pois usa o socket PulseAudio, mas pode falhar depois que o
     # PortAudio abre sua própria conexão PA.
@@ -119,6 +121,12 @@ def _load_backends():
         from mutagen import File as _mf
         MutagenFile = _mf
         HAS_MUTAGEN = True
+    except Exception:
+        pass
+    try:
+        import av as _av_mod
+        _av = _av_mod
+        HAS_AV = True
     except Exception:
         pass
     import shutil as _sh
@@ -827,6 +835,24 @@ class _LoadThread(QThread):
                 data, sr = sf.read(self._path, dtype='float32', always_2d=True)
             except Exception:
                 pass
+        if data is None and HAS_AV:
+            try:
+                import numpy as np
+                container  = _av.open(self._path)
+                audio_stream = next((s for s in container.streams if s.type == 'audio'), None)
+                if audio_stream:
+                    native_sr  = audio_stream.sample_rate or 44100
+                    resampler  = _av.AudioResampler(format='fltp', layout='stereo', rate=native_sr)
+                    frames: list = []
+                    for frame in container.decode(audio=0):
+                        for rf in resampler.resample(frame):
+                            frames.append(rf.to_ndarray().T.astype('float32'))
+                    container.close()
+                    if frames:
+                        data = np.concatenate(frames, axis=0)
+                        sr   = float(native_sr)
+            except Exception as e:
+                print(f"_LoadThread av fallback error: {e}")
         if data is None and HAS_PYGAME:
             try:
                 import numpy as np
@@ -1856,6 +1882,21 @@ class CueWindow(QDialog):
                     data = raw
                 except Exception:
                     pass
+            if data is None and HAS_AV:
+                try:
+                    container = _av.open(path)
+                    ast = next((s for s in container.streams if s.type == 'audio'), None)
+                    if ast:
+                        rs = _av.AudioResampler(format='fltp', layout='stereo', rate=ast.sample_rate or 44100)
+                        frs: list = []
+                        for frame in container.decode(audio=0):
+                            for rf in rs.resample(frame):
+                                frs.append(rf.to_ndarray().T.astype('float32'))
+                        container.close()
+                        if frs:
+                            data = np.concatenate(frs, axis=0)
+                except Exception:
+                    pass
             if data is None and HAS_PYGAME:
                 try:
                     _ensure_pygame_mixer()
@@ -2698,6 +2739,117 @@ class _ImportProgressDialog(QDialog):
     def set_progress(self, done: int, total: int) -> None:
         self._bar.setValue(done)
         self._lbl.setText(f'Carregando {done} de {total} músicas...')
+
+
+# ── JSON importer (background thread) ────────────────────────────────────────
+class JsonImporter(QThread):
+    sig_progress = pyqtSignal(int, int)  # (done, total)
+    sig_done     = pyqtSignal()
+    sig_error    = pyqtSignal(str)
+
+    def __init__(self, data: dict, parent=None):
+        super().__init__(parent)
+        self._data      = data
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    @staticmethod
+    def collect_paths(data: dict) -> list[str]:
+        playlists = data if isinstance(data, list) else data.get('playlists', [])
+        paths: list[str] = []
+        for page in playlists:
+            for panel in (page if isinstance(page, list) else []):
+                songs = panel.get('songs', []) if isinstance(panel, dict) else panel
+                paths.extend(songs)
+        for p in ([] if isinstance(data, list) else data.get('sfx_slots', [])):
+            if p:
+                paths.append(p)
+        return list(dict.fromkeys(paths))
+
+    def run(self) -> None:
+        _backends_ready.wait(timeout=30)
+        data      = self._data
+        playlists = data if isinstance(data, list) else data.get('playlists', [])
+        settings  = {} if isinstance(data, list) else data.get('settings', {})
+        all_paths = self.collect_paths(data)
+        total     = len(all_paths)
+        try:
+            for i, path in enumerate(all_paths):
+                if self._cancelled:
+                    return
+                DB.ensure_track(path, display_name(path), _file_mtime(path))
+                if (i + 1) % 10 == 0 or i == total - 1:
+                    self.sig_progress.emit(i + 1, total)
+
+            if settings:
+                DB.set_settings({k: str(v) for k, v in settings.items()})
+
+            pages_data = []
+            for page in playlists:
+                panels = []
+                for panel in (page if isinstance(page, list) else [page]):
+                    panels.append(panel if isinstance(panel, dict)
+                                  else {'name': '', 'repeat': 0, 'songs': []})
+                pages_data.append(panels)
+            DB.save_playlists(pages_data)
+
+            cue_points: dict[str, list] = {}
+            cue_fadein: dict[str, list] = {}
+            for path, slots in data.get('cue_points', {}).items():
+                if isinstance(slots, list):
+                    cue_points[path] = ([(float(v) if v is not None else None)
+                                         for v in slots] + [None]*5)[:5]
+            for path, flags in data.get('cue_fadein', {}).items():
+                if isinstance(flags, list):
+                    cue_fadein[path] = ([bool(v) for v in flags] + [True]*5)[:5]
+            DB.save_cue_points(cue_points, cue_fadein)
+            DB.save_sfx_slots(data.get('sfx_slots', []))
+            DB.save_played_history(set(data.get('played_paths', [])))
+
+            self.sig_done.emit()
+        except Exception as exc:
+            self.sig_error.emit(str(exc))
+
+
+# ── Diálogo de progresso de importação JSON ───────────────────────────────────
+class _JsonImportProgressDialog(QDialog):
+    def __init__(self, total: int, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('Importando configurações')
+        self.setModal(True)
+        self.setFixedSize(400, 130)
+        self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+        self.setStyleSheet(f"""
+            QDialog{{background:{C['bg']};color:{C['text']};}}
+            QLabel{{color:{C['text']};font-size:13px;font-weight:bold;}}
+            QProgressBar{{background:{C['panel']};border:1px solid {C['border2']};
+                border-radius:5px;height:18px;text-align:center;color:{C['text']};
+                font-size:11px;}}
+            QProgressBar::chunk{{background:{C['accent']};border-radius:4px;}}
+            QPushButton{{background:{C['panel2']};color:{C['text_dim']};
+                border:1px solid {C['border2']};border-radius:5px;
+                font-size:12px;padding:4px 20px;}}
+            QPushButton:hover{{background:{C['hover']};color:{C['text']};}}
+        """)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(10)
+        self._lbl = QLabel(f'Preparando {total} faixas...')
+        self._bar = QProgressBar()
+        self._bar.setRange(0, max(total, 1))
+        self._bar.setValue(0)
+        btn = QPushButton('Cancelar')
+        btn.setFixedHeight(30)
+        btn.clicked.connect(self.reject)
+        root.addWidget(self._lbl)
+        root.addWidget(self._bar)
+        root.addWidget(btn, alignment=Qt.AlignmentFlag.AlignRight)
+
+    def set_progress(self, done: int, total: int) -> None:
+        self._bar.setValue(done)
+        self._lbl.setText(f'Importando {done} de {total} faixas...')
 
 
 class PlaylistPanel(QWidget):
@@ -5622,6 +5774,37 @@ class MainWindow(QMainWindow):
             pg.set_playing(None)
         self._refresh_cue_buttons()
 
+    def _start_json_import(self, data: dict) -> None:
+        total = len(JsonImporter.collect_paths(data))
+        prog  = _JsonImportProgressDialog(total, self)
+        worker = JsonImporter(data, self)
+        self._json_import_done = False
+
+        def on_done():
+            self._json_import_done = True
+            prog.accept()
+
+        def on_error(err):
+            prog.accept()
+            QMessageBox.warning(self, 'Importar', f'Erro ao importar: {err}')
+
+        worker.sig_progress.connect(prog.set_progress)
+        worker.sig_done.connect(on_done)
+        worker.sig_error.connect(on_error)
+        prog.rejected.connect(worker.cancel)
+        worker.start()
+        prog.exec()
+        worker.wait()
+
+        if self._json_import_done:
+            for page in self._pages:
+                for panel in page.get_panels():
+                    panel.clear_data()
+            CUE_POINTS.clear()
+            CUE_FADEIN.clear()
+            PLAYED_PATHS.clear()
+            self._load()
+
     def _do_full_reset(self):
         try:
             # Para tudo que estiver tocando
@@ -5705,17 +5888,10 @@ class MainWindow(QMainWindow):
             try:
                 with open(dlg._import_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
-                DB.import_from_json(data)
-                # Clear UI
-                for page in self._pages:
-                    for panel in page.get_panels():
-                        panel.clear_data()
-                CUE_POINTS.clear()
-                CUE_FADEIN.clear()
-                PLAYED_PATHS.clear()
-                self._load()
             except Exception as e:
-                QMessageBox.warning(self, 'Importar', f'Erro ao importar: {e}')
+                QMessageBox.warning(self, 'Importar', f'Erro ao ler arquivo: {e}')
+                return
+            self._start_json_import(data)
             return
         if dlg._reset_played:
             PLAYED_PATHS.clear()
@@ -6257,6 +6433,7 @@ def main():
     app.setApplicationName('DJ Mix Player')
 
     _base = Path(sys._MEIPASS) if hasattr(sys, '_MEIPASS') else Path(__file__).parent
+    app.setWindowIcon(QIcon(str(_base / 'assets' / 'icon.ico')))
 
     splash = _SplashScreen(APP_VERSION, _base)
     splash.show()
