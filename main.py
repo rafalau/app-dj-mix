@@ -28,7 +28,7 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QListWidget, QListWidgetItem,
     QLineEdit, QComboBox, QFileDialog, QMessageBox, QMenu,
-    QTabWidget, QSizePolicy, QFrame, QScrollArea, QDialog, QSplashScreen,
+    QTabWidget, QSizePolicy, QFrame, QScrollArea, QDialog, QSplashScreen, QProgressBar,
     QListView,
 )
 from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal, QObject, QMimeData, QUrl, QPointF, QRectF, QSize, QPoint, QAbstractListModel, QModelIndex
