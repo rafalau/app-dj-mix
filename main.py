@@ -524,11 +524,14 @@ class Database:
 
     # ── playlists ──────────────────────────────────────────────────────────
     def load_playlists(self) -> list[list[dict]]:
-        """Return 8 pages × 8 panels as list[list[dict{name,repeat,songs}]]."""
-        pages: list[list[dict]] = [[{'name':'','repeat':0,'songs':[]} for _ in range(8)] for _ in range(8)]
-        pls = self._conn.execute("SELECT id, page, panel, name, repeat FROM playlists").fetchall()
+        """Return 8 pages × N panels as list[list[dict{name,repeat,songs}]]."""
+        pages: list[list[dict]] = [[] for _ in range(8)]
+        pls = self._conn.execute(
+            "SELECT id, page, panel, name, repeat FROM playlists ORDER BY page, panel").fetchall()
         for pl_id, page, panel, name, repeat in pls:
-            if 0 <= page < 8 and 0 <= panel < 8:
+            if 0 <= page < 8 and panel >= 0:
+                while len(pages[page]) <= panel:
+                    pages[page].append({'name': '', 'repeat': 0, 'songs': []})
                 rows = self._conn.execute(
                     "SELECT t.path FROM playlist_tracks pt "
                     "JOIN tracks t ON t.id = pt.track_id "
@@ -6228,23 +6231,16 @@ class MainWindow(QMainWindow):
             pages_data = DB.load_playlists()
             track_names = DB.get_track_names()
 
-            per_page = self._grid_cols * self._grid_rows
-            all_panels = [p for pg in pages_data for p in pg]
-
             for page_idx, page in enumerate(self._pages):
-                start = page_idx * per_page
-                panel_dicts = all_panels[start: start + per_page]
-                panels = page.get_panels()
-                for i, panel_obj in enumerate(panels):
-                    if i < len(panel_dicts):
-                        d = panel_dicts[i]
-                        panel_obj._name = d.get('name', panel_obj._default_name)
-                        panel_obj._lbl.setText(panel_obj._name)
-                        panel_obj._repeat = int(d.get('repeat', 0)) % 3
-                        panel_obj._apply_repeat_style()
-                        songs = d.get('songs', [])
-                        panel_obj.load_paths(songs, track_names)
-                        panel_obj._upd_count()
+                page_panels = pages_data[page_idx] if page_idx < len(pages_data) else []
+                for panel_idx, panel_obj in enumerate(page.get_panels()):
+                    d = page_panels[panel_idx] if panel_idx < len(page_panels) else {}
+                    panel_obj._name = d.get('name', panel_obj._default_name)
+                    panel_obj._lbl.setText(panel_obj._name)
+                    panel_obj._repeat = int(d.get('repeat', 0)) % 3
+                    panel_obj._apply_repeat_style()
+                    panel_obj.load_paths(d.get('songs', []), track_names)
+                    panel_obj._upd_count()
 
         except Exception as e:
             print(f"load data: {e}")
