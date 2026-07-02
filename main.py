@@ -5061,7 +5061,7 @@ class MainWindow(QMainWindow):
 
         # ── bottom bar ────────────────────────────────────────────────────
         bottom = QWidget()
-        bottom.setFixedHeight(136)
+        bottom.setFixedHeight(116)
         bottom.setStyleSheet(
             f"background:{C['header']};")
         bl = QHBoxLayout(bottom)
@@ -5082,8 +5082,8 @@ class MainWindow(QMainWindow):
         vu_wrap = QWidget()
         vu_wrap.setFixedWidth(540)
         vu_root = QVBoxLayout(vu_wrap)
-        vu_root.setContentsMargins(6, 4, 6, 4)
-        vu_root.setSpacing(4)
+        vu_root.setContentsMargins(6, 2, 6, 7)
+        vu_root.setSpacing(2)
 
         self._hvu_l = HDigitalVUBar('L')
         self._hvu_r = HDigitalVUBar('R')
@@ -5126,13 +5126,13 @@ class MainWindow(QMainWindow):
 
         # ── 10 botões da aba atual (2 linhas × 5) ────────────────────────
         sfx_grid = QGridLayout()
-        sfx_grid.setSpacing(4)
+        sfx_grid.setSpacing(2)
         sfx_grid.setContentsMargins(0, 0, 0, 0)
         self._sfx_btns = []
         for i in range(10):
             btn = _SFXBtn(i)
             btn.setText(f'{i}\n— vazio —')
-            btn.setFixedHeight(38)
+            btn.setFixedHeight(30)
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.setStyleSheet(self._sfx_btn_style(None))
             btn.clicked.connect(lambda _, idx=i: self._play_sfx(idx))

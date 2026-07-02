@@ -3,7 +3,7 @@
 ; Compilar: iscc installer\DJMixPlayer.iss
 
 #define MyAppName      "DJ Mix Player"
-#define MyAppVersion   "1.1.0"
+#define MyAppVersion   "1.1.1"
 #define MyAppPublisher "Rafael Lauriano"
 #define MyAppURL       "https://github.com/rafalau/app-dj-mix"
 #define MyAppExeName   "DJMixPlayer.exe"
@@ -63,33 +63,47 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 Type: filesandordirs; Name: "{userappdata}\.djmixplayer"
 
 [Code]
-// Desinstala versão anterior automaticamente antes de instalar
-procedure CurStepChanged(CurStep: TSetupStep);
+procedure TryUninstall(UninstallString: String);
+var
+  ResultCode: Integer;
 begin
-  // nada necessário aqui — tratado no InitializeSetup
+  UninstallString := RemoveQuotes(UninstallString);
+  if FileExists(UninstallString) then
+    Exec(UninstallString, '/SILENT /NORESTART', '', SW_HIDE,
+         ewWaitUntilTerminated, ResultCode);
 end;
 
 function InitializeSetup(): Boolean;
 var
   UninstallString: String;
-  ResultCode: Integer;
+  PossiblePaths: TArrayOfString;
+  i: Integer;
 begin
-  // Busca o desinstalador da versão anterior no registro (instalação por usuário)
+  // 1. Busca pelo AppId atual no registro (HKCU e HKLM)
   if RegQueryStringValue(HKCU,
       'Software\Microsoft\Windows\CurrentVersion\Uninstall\{A7B3C4D5-E6F7-4890-ABCD-1234567890AB}_is1',
       'UninstallString', UninstallString) then
-  begin
-    UninstallString := RemoveQuotes(UninstallString);
-    Exec(UninstallString, '/SILENT /NORESTART', '', SW_HIDE,
-         ewWaitUntilTerminated, ResultCode);
-  end
+    TryUninstall(UninstallString)
   else if RegQueryStringValue(HKLM,
       'Software\Microsoft\Windows\CurrentVersion\Uninstall\{A7B3C4D5-E6F7-4890-ABCD-1234567890AB}_is1',
       'UninstallString', UninstallString) then
+    TryUninstall(UninstallString)
+  else
   begin
-    UninstallString := RemoveQuotes(UninstallString);
-    Exec(UninstallString, '/SILENT /NORESTART', '', SW_HIDE,
-         ewWaitUntilTerminated, ResultCode);
+    // 2. Fallback: procura unins000.exe nos diretórios de instalação conhecidos
+    SetArrayLength(PossiblePaths, 4);
+    PossiblePaths[0] := ExpandConstant('{localappdata}\Programs\DJ Mix Player\unins000.exe');
+    PossiblePaths[1] := ExpandConstant('{localappdata}\Programs\DJMixPlayer\unins000.exe');
+    PossiblePaths[2] := ExpandConstant('{pf}\DJ Mix Player\unins000.exe');
+    PossiblePaths[3] := ExpandConstant('{pf32}\DJ Mix Player\unins000.exe');
+    for i := 0 to GetArrayLength(PossiblePaths) - 1 do
+    begin
+      if FileExists(PossiblePaths[i]) then
+      begin
+        TryUninstall(PossiblePaths[i]);
+        Break;
+      end;
+    end;
   end;
   Result := True;
 end;
