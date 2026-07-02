@@ -4305,6 +4305,83 @@ class _SFXBtn(QPushButton):
                 ev.acceptProposedAction()
 
 
+# ── Diálogo de atualização disponível ────────────────────────────────────────
+class _UpdateDialog(QDialog):
+    def __init__(self, tag: str, dl_url: str, body: str, current: str, parent=None):
+        super().__init__(parent)
+        self._dl_url = dl_url
+        self.setWindowTitle('Atualização disponível')
+        self.setModal(True)
+        self.setFixedWidth(460)
+        self.setStyleSheet(f"""
+            QDialog{{background:{C['bg']};color:{C['text']};}}
+            QLabel{{color:{C['text']};}}
+            QTextEdit{{background:{C['panel']};color:{C['text_dim']};
+                border:1px solid {C['border2']};border-radius:5px;
+                font-size:11px;padding:6px;}}
+            QPushButton{{border-radius:5px;font-size:13px;
+                font-weight:bold;padding:0 22px;}}
+        """)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(28, 24, 28, 20)
+        root.setSpacing(14)
+
+        # cabeçalho
+        lbl_new = QLabel(f'DJ Mix Player  <span style="color:{C["playing"]};font-size:20px;">v{tag}</span>  disponível!')
+        lbl_new.setStyleSheet(f'font-size:15px;font-weight:bold;color:{C["text"]};')
+        lbl_new.setTextFormat(Qt.TextFormat.RichText)
+        root.addWidget(lbl_new)
+
+        lbl_cur = QLabel(f'Versão instalada: v{current}')
+        lbl_cur.setStyleSheet(f'font-size:11px;color:{C["text_dim"]};')
+        root.addWidget(lbl_cur)
+
+        if body:
+            sep = QFrame()
+            sep.setFrameShape(QFrame.Shape.HLine)
+            sep.setStyleSheet(f'background:{C["border2"]};border:none;')
+            sep.setFixedHeight(1)
+            root.addWidget(sep)
+            from PyQt6.QtWidgets import QTextEdit
+            txt = QTextEdit()
+            txt.setReadOnly(True)
+            txt.setPlainText(body)
+            txt.setFixedHeight(120)
+            root.addWidget(txt)
+
+        # botões
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+        btn_row.addStretch()
+
+        btn_later = QPushButton('Agora não')
+        btn_later.setFixedHeight(36)
+        btn_later.setStyleSheet(
+            f"QPushButton{{background:{C['panel2']};color:{C['text_dim']};"
+            f"border:1px solid {C['border2']};border-radius:5px;font-size:13px;font-weight:bold;padding:0 22px;}}"
+            f"QPushButton:hover{{background:{C['hover']};color:{C['text']};}}"
+        )
+        btn_later.clicked.connect(self.reject)
+
+        btn_download = QPushButton('⬇  Baixar atualização')
+        btn_download.setFixedHeight(36)
+        btn_download.setStyleSheet(
+            f"QPushButton{{background:{C['accent']};color:#000000;"
+            f"border:none;border-radius:5px;font-size:13px;font-weight:bold;padding:0 22px;}}"
+            f"QPushButton:hover{{background:{C['accent_lt']};}}"
+        )
+        btn_download.clicked.connect(self._do_download)
+
+        btn_row.addWidget(btn_later)
+        btn_row.addWidget(btn_download)
+        root.addLayout(btn_row)
+
+    def _do_download(self) -> None:
+        import webbrowser
+        webbrowser.open(self._dl_url)
+        self.accept()
+
+
 class SettingsDialog(QDialog):
     _sig_update_found = pyqtSignal(str, str, str)   # tag, url, body
     _sig_no_update    = pyqtSignal()
@@ -4603,24 +4680,9 @@ class SettingsDialog(QDialog):
         """
 
     def _on_update_found(self, tag: str, dl_url: str, body: str):
-        import webbrowser
         if self._update_btn_ref:
             self._update_btn_ref.setEnabled(True)
-        msg = QMessageBox(self)
-        msg.setWindowTitle('Atualização disponível!')
-        msg.setText(
-            f'<b>DJ Mix Player v{tag}</b> está disponível!<br>'
-            f'Versão atual: v{APP_VERSION}<br><br>'
-            f'Deseja abrir a página de download?'
-        )
-        if body:
-            msg.setDetailedText(body)
-        msg.setStandardButtons(
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-        msg.setDefaultButton(QMessageBox.StandardButton.Yes)
-        msg.setStyleSheet(self._msg_style())
-        if msg.exec() == QMessageBox.StandardButton.Yes:
-            webbrowser.open(dl_url)
+        _UpdateDialog(tag, dl_url, body, APP_VERSION, parent=self).exec()
 
     def _on_no_update(self):
         if self._update_btn_ref:
@@ -4719,24 +4781,7 @@ class MainWindow(QMainWindow):
             )
 
     def _show_update_dialog(self, tag: str, dl_url: str, body: str):
-        from PyQt6.QtWidgets import QMessageBox
-        msg = QMessageBox(self)
-        msg.setWindowTitle('Atualização disponível')
-        msg.setText(
-            f'<b>DJ Mix Player v{tag}</b> está disponível!<br>'
-            f'Sua versão: v{APP_VERSION}<br><br>'
-            f'Deseja abrir a página de download?'
-        )
-        if body:
-            msg.setDetailedText(body)
-        msg.setStandardButtons(
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        msg.setDefaultButton(QMessageBox.StandardButton.Yes)
-        msg.setStyleSheet(f"background:{C['panel']};color:{C['text']};")
-        if msg.exec() == QMessageBox.StandardButton.Yes:
-            import webbrowser
-            webbrowser.open(dl_url)
+        _UpdateDialog(tag, dl_url, body, APP_VERSION, parent=self).exec()
 
     # ── UI construction ───────────────────────────────────────────────────
     def _build(self):

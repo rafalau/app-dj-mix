@@ -37,6 +37,9 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
+CloseApplications=yes
+CloseApplicationsFilter={#MyAppExeName}
+RestartApplications=no
 
 [Languages]
 Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
@@ -58,3 +61,35 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{userappdata}\.djmixplayer"
+
+[Code]
+// Desinstala versão anterior automaticamente antes de instalar
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  // nada necessário aqui — tratado no InitializeSetup
+end;
+
+function InitializeSetup(): Boolean;
+var
+  UninstallString: String;
+  ResultCode: Integer;
+begin
+  // Busca o desinstalador da versão anterior no registro (instalação por usuário)
+  if RegQueryStringValue(HKCU,
+      'Software\Microsoft\Windows\CurrentVersion\Uninstall\{A7B3C4D5-E6F7-4890-ABCD-1234567890AB}_is1',
+      'UninstallString', UninstallString) then
+  begin
+    UninstallString := RemoveQuotes(UninstallString);
+    Exec(UninstallString, '/SILENT /NORESTART', '', SW_HIDE,
+         ewWaitUntilTerminated, ResultCode);
+  end
+  else if RegQueryStringValue(HKLM,
+      'Software\Microsoft\Windows\CurrentVersion\Uninstall\{A7B3C4D5-E6F7-4890-ABCD-1234567890AB}_is1',
+      'UninstallString', UninstallString) then
+  begin
+    UninstallString := RemoveQuotes(UninstallString);
+    Exec(UninstallString, '/SILENT /NORESTART', '', SW_HIDE,
+         ewWaitUntilTerminated, ResultCode);
+  end;
+  Result := True;
+end;
