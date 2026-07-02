@@ -4363,18 +4363,38 @@ class _UpdateDialog(QDialog):
         )
         btn_later.clicked.connect(self.reject)
 
-        btn_download = QPushButton('⬇  Baixar atualização')
+        btn_download = QPushButton('  Baixar atualização')
         btn_download.setFixedHeight(36)
+        btn_download.setIcon(self._download_icon())
+        btn_download.setIconSize(QSize(16, 16))
         btn_download.setStyleSheet(
-            f"QPushButton{{background:{C['accent']};color:#000000;"
+            f"QPushButton{{background:{C['accent']};color:#ffffff;"
             f"border:none;border-radius:5px;font-size:13px;font-weight:bold;padding:0 22px;}}"
-            f"QPushButton:hover{{background:{C['accent_lt']};}}"
+            f"QPushButton:hover{{background:{C['accent_lt']};color:#ffffff;}}"
         )
         btn_download.clicked.connect(self._do_download)
 
         btn_row.addWidget(btn_later)
         btn_row.addWidget(btn_download)
         root.addLayout(btn_row)
+
+    @staticmethod
+    def _download_icon() -> QIcon:
+        px = QPixmap(16, 16)
+        px.fill(Qt.GlobalColor.transparent)
+        p = QPainter(px)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor('#ffffff'))
+        pen.setWidth(2)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.drawLine(8, 2, 8, 11)          # haste vertical
+        p.drawLine(8, 11, 4, 7)          # ala esquerda
+        p.drawLine(8, 11, 12, 7)         # ala direita
+        p.drawLine(2, 14, 14, 14)        # linha base
+        p.end()
+        return QIcon(px)
 
     def _do_download(self) -> None:
         import webbrowser

@@ -2,7 +2,7 @@
 
 Player de playlists para DJs com múltiplos painéis, sonoplastia, VU meters, CUE points e seleção de saída de áudio.
 
-**Autor:** Rafael Lauriano · **Versão:** 1.0.7 · **Licença:** MIT (open source, gratuito)
+**Autor:** Rafael Lauriano · **Versão:** 1.1.0 · **Licença:** MIT (open source, gratuito)
 
 ---
 
@@ -12,17 +12,40 @@ Player de playlists para DJs com múltiplos painéis, sonoplastia, VU meters, CU
 
 | Sistema | Arquivo |
 |---------|---------|
-| Windows | `DJMixPlayer_Setup_v1.0.7.exe` |
-| Linux (Debian/Ubuntu) | `djmixplayer_1.0.7_amd64.deb` |
+| Windows | `DJMixPlayer_Setup_v1.1.0.exe` |
+| Linux (Debian/Ubuntu) | `djmixplayer_1.1.0_amd64.deb` |
+
+---
 
 ### Instalação Windows
-Execute `DJMixPlayer_Setup_v1.0.7.exe` e siga o assistente — não precisa instalar Python.
+
+Execute `DJMixPlayer_Setup_v1.1.0.exe` e siga o assistente — não é necessário instalar Python.
+
+> O instalador fecha automaticamente o DJ Mix Player se estiver aberto e remove versões anteriores antes de instalar.
+
+### Atualização Windows
+
+Basta executar o novo instalador — ele desinstala a versão anterior automaticamente.
+
+---
 
 ### Instalação Linux (Debian/Ubuntu)
+
 ```bash
-sudo dpkg -i djmixplayer_1.0.7_amd64.deb
+sudo dpkg -i djmixplayer_1.1.0_amd64.deb
 sudo apt-get install -f   # instala dependências se necessário
 ```
+
+### Atualização Linux
+
+Baixe o novo `.deb`, coloque-o na mesma pasta e execute:
+
+```bash
+bash atualizar.sh
+```
+
+O script fecha o app se estiver aberto, remove a versão anterior e instala a nova.
+
 Após instalar, procure **DJ Mix Player** no menu de aplicativos.
 
 ---
@@ -30,15 +53,17 @@ Após instalar, procure **DJ Mix Player** no menu de aplicativos.
 ## Funcionalidades
 
 - **8 abas** com playlists em grade configurável (3×3, 4×3, 2×1…)
+- **Startup ultra-rápido** — banco SQLite com cache de metadados, abre em menos de 1 segundo com 10.000+ músicas
+- **Importação em background** — adicionar pastas com milhares de músicas mostra barra de progresso, sem travar o app
 - **Sonoplastia** — 50 slots de SFX com atalhos numéricos, drag & drop e pré-escuta
 - **CUE points** — 5 pontos por música com fade-in opcional
 - **VU meters** L/R com peak hold
 - **Pré-escuta** em dispositivo de áudio separado
 - **Auto-update** — o app avisa quando há nova versão disponível
-- **Exportar / importar** configurações (backup)
+- **Exportar / importar** configurações (backup em JSON)
 - **Busca** em tempo real em todas as playlists
 - Drag & drop de arquivos e pastas
-- Playlists salvas automaticamente em `~/.djmixplayer/playlists.json`
+- Dados salvos automaticamente em `~/.djmixplayer/library.db`
 
 ### Formatos de áudio suportados
 `.mp3` `.wav` `.flac` `.ogg` `.aac` `.m4a` `.wma` `.opus` `.mp2` `.mp4`
@@ -81,7 +106,7 @@ python3 main.py
 ### Windows
 1. Instale o [Inno Setup](https://jrsoftware.org/isinfo.php)
 2. Execute `build_windows.bat`
-3. O instalador aparece em `dist/`
+3. O instalador aparece em `dist/installer/`
 
 ### Linux (.deb)
 ```bash
@@ -103,9 +128,9 @@ app-dj-mix/
 ├── djmix_windows.spec       # PyInstaller (Windows)
 ├── build_deb.sh             # Build .deb (Linux)
 ├── build_windows.bat        # Build installer (Windows)
+├── atualizar.sh             # Atualização Linux (remove versão anterior)
 ├── assets/
 ├── fonts/
-└── packaging/
-    ├── deb/                 # Metadados do pacote .deb
-    └── windows/             # Script Inno Setup
+└── installer/
+    └── DJMixPlayer.iss      # Script Inno Setup
 ```

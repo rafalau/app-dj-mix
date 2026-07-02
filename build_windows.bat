@@ -28,13 +28,13 @@ if exist "C:\Program Files\Inno Setup 6\ISCC.exe"       set ISCC="C:\Program Fil
 if "%ISCC%"=="" (
     echo AVISO: Inno Setup nao encontrado.
     echo        Baixe em: https://jrsoftware.org/isinfo.php
-    echo        Depois rode: ISCC packaging\windows\installer.iss
+    echo        Depois rode: ISCC installer\DJMixPlayer.iss
     echo.
     echo Build concluido sem installer. Executavel em: dist\DJMixPlayer\
     goto :done
 )
 
-%ISCC% packaging\windows\installer.iss
+%ISCC% installer\DJMixPlayer.iss
 if errorlevel 1 ( echo ERRO no Inno Setup & pause & exit /b 1 )
 
 :: ── 4. Upload GitHub ─────────────────────────────────────────────────────────
@@ -43,11 +43,11 @@ where gh >nul 2>&1
 if errorlevel 1 (
     echo AVISO: gh CLI nao encontrado.
     echo        Instale em: https://cli.github.com
-    echo        Depois rode: gh release upload v1.0.8 dist\DJMixPlayer_Setup_v1.0.8.exe --repo rafalau/app-dj-mix --clobber
+    echo        Depois rode: gh release upload v1.1.0 dist\installer\DJMixPlayer_Setup_v1.1.0.exe --repo rafalau/app-dj-mix --clobber
     goto :done
 )
 
-gh release upload v1.0.8 "dist\DJMixPlayer_Setup_v1.0.8.exe" --repo rafalau/app-dj-mix --clobber
+gh release upload v1.1.0 "dist\installer\DJMixPlayer_Setup_v1.1.0.exe" --repo rafalau/app-dj-mix --clobber
 if errorlevel 1 ( echo ERRO no upload & pause & exit /b 1 )
 echo Upload concluido!
 
