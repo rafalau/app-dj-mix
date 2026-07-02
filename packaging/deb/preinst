@@ -1,0 +1,5 @@
+#!/bin/bash
+set -e
+if [ "$1" = "install" ] || [ "$1" = "upgrade" ]; then
+    rm -rf /opt/djmixplayer
+fi

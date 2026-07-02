@@ -51,9 +51,13 @@ cp packaging/deb/djmixplayer.desktop "$DEB_DIR/usr/share/applications/djmixplaye
 # DEBIAN/control com versão atualizada
 sed "s/^Version:.*/Version: ${VERSION}/" packaging/deb/control > "$DEB_DIR/DEBIAN/control"
 
+# Scripts de manutenção
+cp packaging/deb/preinst "$DEB_DIR/DEBIAN/preinst"
+
 # Permissões corretas para o DEBIAN/
 chmod 755 "$DEB_DIR/DEBIAN"
 chmod 644 "$DEB_DIR/DEBIAN/control"
+chmod 755 "$DEB_DIR/DEBIAN/preinst"
 
 # ── 4. Gera o .deb ──────────────────────────────────────────────────────────
 echo "[4/4] Gerando ${PKG_NAME}.deb..."
