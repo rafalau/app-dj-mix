@@ -12,6 +12,7 @@ import random
 import threading
 import unicodedata
 import urllib.request
+import sqlite3
 from pathlib import Path
 
 try:
@@ -28,8 +29,9 @@ from PyQt6.QtWidgets import (
     QGridLayout, QLabel, QPushButton, QListWidget, QListWidgetItem,
     QLineEdit, QComboBox, QFileDialog, QMessageBox, QMenu,
     QTabWidget, QSizePolicy, QFrame, QScrollArea, QDialog, QSplashScreen,
+    QListView,
 )
-from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal, QObject, QMimeData, QUrl, QPointF, QRectF, QSize, QPoint
+from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal, QObject, QMimeData, QUrl, QPointF, QRectF, QSize, QPoint, QAbstractListModel, QModelIndex
 from PyQt6.QtGui import (QPainter, QColor, QLinearGradient, QRadialGradient, QFont,
                          QDragEnterEvent, QDropEvent, QPolygonF, QFontDatabase,
                          QPixmap, QIcon, QPen, QShortcut, QKeySequence)
@@ -392,6 +394,340 @@ PANEL_HEADERS = [
 ]
 
 DATA_FILE = Path.home() / '.djmixplayer' / 'playlists.json'
+DB_FILE   = Path.home() / '.djmixplayer' / 'library.db'
+
+
+class Database:
+    """SQLite persistence layer. WAL mode for fast concurrent reads."""
+
+    _SCHEMA = """
+    CREATE TABLE IF NOT EXISTS tracks (
+        id           INTEGER PRIMARY KEY,
+        path         TEXT    UNIQUE NOT NULL,
+        display_name TEXT    NOT NULL DEFAULT '',
+        mtime        REAL    DEFAULT 0,
+        missing      INTEGER DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS playlists (
+        id     INTEGER PRIMARY KEY,
+        page   INTEGER NOT NULL,
+        panel  INTEGER NOT NULL,
+        name   TEXT    NOT NULL DEFAULT '',
+        repeat INTEGER DEFAULT 0,
+        UNIQUE(page, panel)
+    );
+    CREATE TABLE IF NOT EXISTS playlist_tracks (
+        playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+        track_id    INTEGER NOT NULL REFERENCES tracks(id),
+        position    INTEGER NOT NULL,
+        PRIMARY KEY (playlist_id, position)
+    );
+    CREATE TABLE IF NOT EXISTS cue_points (
+        track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+        slot     INTEGER NOT NULL CHECK(slot BETWEEN 0 AND 4),
+        position REAL    NOT NULL,
+        fade_in  INTEGER DEFAULT 1,
+        PRIMARY KEY (track_id, slot)
+    );
+    CREATE TABLE IF NOT EXISTS sfx_slots (
+        slot     INTEGER PRIMARY KEY CHECK(slot BETWEEN 0 AND 49),
+        track_id INTEGER REFERENCES tracks(id)
+    );
+    CREATE TABLE IF NOT EXISTS played_history (
+        track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS settings (
+        key   TEXT PRIMARY KEY,
+        value TEXT
+    );
+    """
+
+    def __init__(self):
+        self._conn: sqlite3.Connection | None = None
+
+    def open(self) -> None:
+        DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(DB_FILE), check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.executescript(self._SCHEMA)
+        self._conn.commit()
+
+    def close(self) -> None:
+        if self._conn:
+            self._conn.close()
+            self._conn = None
+
+    # ── track helpers ──────────────────────────────────────────────────────
+    def ensure_track(self, path: str, display_name: str = '', mtime: float = 0) -> int:
+        """Insert or update a track; return its id."""
+        cur = self._conn.execute(
+            "INSERT INTO tracks(path, display_name, mtime) VALUES(?,?,?) "
+            "ON CONFLICT(path) DO UPDATE SET display_name=excluded.display_name, mtime=excluded.mtime "
+            "RETURNING id", (path, display_name, mtime))
+        row = cur.fetchone()
+        if row:
+            return row[0]
+        return self._conn.execute("SELECT id FROM tracks WHERE path=?", (path,)).fetchone()[0]
+
+    def get_track_names(self) -> dict[str, str]:
+        """Return {path: display_name} for all tracks."""
+        rows = self._conn.execute("SELECT path, display_name FROM tracks").fetchall()
+        return {r[0]: r[1] for r in rows}
+
+    def get_missing_flags(self) -> dict[str, int]:
+        """Return {path: missing} for all tracks."""
+        rows = self._conn.execute("SELECT path, missing FROM tracks").fetchall()
+        return {r[0]: r[1] for r in rows}
+
+    def update_missing_flags(self, flags: dict[str, int]) -> None:
+        """Batch-update missing column."""
+        self._conn.executemany(
+            "UPDATE tracks SET missing=? WHERE path=?",
+            [(v, k) for k, v in flags.items()])
+        self._conn.commit()
+
+    def update_track_name(self, path: str, name: str, mtime: float) -> None:
+        self._conn.execute(
+            "UPDATE tracks SET display_name=?, mtime=? WHERE path=?", (name, mtime, path))
+        self._conn.commit()
+
+    def get_all_paths(self) -> list[str]:
+        rows = self._conn.execute("SELECT path FROM tracks").fetchall()
+        return [r[0] for r in rows]
+
+    # ── settings ───────────────────────────────────────────────────────────
+    def get_settings(self) -> dict[str, str]:
+        rows = self._conn.execute("SELECT key, value FROM settings").fetchall()
+        return {r[0]: r[1] for r in rows}
+
+    def set_setting(self, key: str, value: str) -> None:
+        self._conn.execute(
+            "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value))
+        self._conn.commit()
+
+    def set_settings(self, d: dict) -> None:
+        self._conn.executemany(
+            "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [(k, str(v)) for k, v in d.items()])
+        self._conn.commit()
+
+    # ── playlists ──────────────────────────────────────────────────────────
+    def load_playlists(self) -> list[list[dict]]:
+        """Return 8 pages × 8 panels as list[list[dict{name,repeat,songs}]]."""
+        pages: list[list[dict]] = [[{'name':'','repeat':0,'songs':[]} for _ in range(8)] for _ in range(8)]
+        pls = self._conn.execute("SELECT id, page, panel, name, repeat FROM playlists").fetchall()
+        for pl_id, page, panel, name, repeat in pls:
+            if 0 <= page < 8 and 0 <= panel < 8:
+                rows = self._conn.execute(
+                    "SELECT t.path FROM playlist_tracks pt "
+                    "JOIN tracks t ON t.id = pt.track_id "
+                    "WHERE pt.playlist_id=? ORDER BY pt.position", (pl_id,)).fetchall()
+                pages[page][panel] = {
+                    'name': name,
+                    'repeat': repeat,
+                    'songs': [r[0] for r in rows],
+                }
+        return pages
+
+    def save_playlists(self, pages_data: list) -> None:
+        """Save all playlists from pages_data (list of pages, each a list of panel dicts)."""
+        with self._conn:
+            for page_idx, page in enumerate(pages_data):
+                for panel_idx, panel in enumerate(page):
+                    name   = panel.get('name', '')
+                    repeat = int(panel.get('repeat', 0))
+                    songs  = panel.get('songs', [])
+                    # upsert playlist
+                    self._conn.execute(
+                        "INSERT INTO playlists(page,panel,name,repeat) VALUES(?,?,?,?) "
+                        "ON CONFLICT(page,panel) DO UPDATE SET name=excluded.name, repeat=excluded.repeat",
+                        (page_idx, panel_idx, name, repeat))
+                    pl_id = self._conn.execute(
+                        "SELECT id FROM playlists WHERE page=? AND panel=?",
+                        (page_idx, panel_idx)).fetchone()[0]
+                    # replace tracks
+                    self._conn.execute("DELETE FROM playlist_tracks WHERE playlist_id=?", (pl_id,))
+                    for pos, path in enumerate(songs):
+                        track_id = self._conn.execute(
+                            "SELECT id FROM tracks WHERE path=?", (path,)).fetchone()
+                        if track_id:
+                            self._conn.execute(
+                                "INSERT OR IGNORE INTO playlist_tracks(playlist_id,track_id,position) VALUES(?,?,?)",
+                                (pl_id, track_id[0], pos))
+
+    # ── cue points ─────────────────────────────────────────────────────────
+    def load_cue_points(self) -> tuple[dict, dict]:
+        """Return (CUE_POINTS, CUE_FADEIN) dicts."""
+        cue_points: dict[str, list] = {}
+        cue_fadein: dict[str, list] = {}
+        rows = self._conn.execute(
+            "SELECT t.path, cp.slot, cp.position, cp.fade_in "
+            "FROM cue_points cp JOIN tracks t ON t.id=cp.track_id").fetchall()
+        for path, slot, pos, fi in rows:
+            if path not in cue_points:
+                cue_points[path] = [None] * 5
+                cue_fadein[path] = [True] * 5
+            cue_points[path][slot] = pos
+            cue_fadein[path][slot] = bool(fi)
+        return cue_points, cue_fadein
+
+    def save_cue_points(self, cue_points: dict, cue_fadein: dict) -> None:
+        with self._conn:
+            for path, slots in cue_points.items():
+                if not any(v is not None for v in slots):
+                    continue
+                track_id = self._conn.execute(
+                    "SELECT id FROM tracks WHERE path=?", (path,)).fetchone()
+                if not track_id:
+                    continue
+                tid = track_id[0]
+                self._conn.execute("DELETE FROM cue_points WHERE track_id=?", (tid,))
+                fi_list = cue_fadein.get(path, [True]*5)
+                for slot, pos in enumerate(slots):
+                    if pos is not None:
+                        self._conn.execute(
+                            "INSERT INTO cue_points(track_id,slot,position,fade_in) VALUES(?,?,?,?)",
+                            (tid, slot, pos, int(fi_list[slot])))
+
+    # ── sfx slots ──────────────────────────────────────────────────────────
+    def load_sfx_slots(self) -> list[str | None]:
+        slots: list[str | None] = [None] * 50
+        rows = self._conn.execute(
+            "SELECT ss.slot, t.path FROM sfx_slots ss JOIN tracks t ON t.id=ss.track_id").fetchall()
+        for slot, path in rows:
+            if 0 <= slot < 50:
+                slots[slot] = path
+        return slots
+
+    def save_sfx_slots(self, slots: list) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM sfx_slots")
+            for i, path in enumerate(slots[:50]):
+                if path:
+                    track_id = self._conn.execute(
+                        "SELECT id FROM tracks WHERE path=?", (path,)).fetchone()
+                    if not track_id:
+                        dn = display_name(path)
+                        mt = _file_mtime(path)
+                        self.ensure_track(path, dn, mt)
+                        track_id = self._conn.execute(
+                            "SELECT id FROM tracks WHERE path=?", (path,)).fetchone()
+                    if track_id:
+                        self._conn.execute(
+                            "INSERT OR REPLACE INTO sfx_slots(slot,track_id) VALUES(?,?)",
+                            (i, track_id[0]))
+
+    # ── played history ─────────────────────────────────────────────────────
+    def load_played_history(self) -> set[str]:
+        rows = self._conn.execute(
+            "SELECT t.path FROM played_history ph JOIN tracks t ON t.id=ph.track_id").fetchall()
+        return {r[0] for r in rows}
+
+    def save_played_history(self, played: set[str]) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM played_history")
+            for path in played:
+                track_id = self._conn.execute(
+                    "SELECT id FROM tracks WHERE path=?", (path,)).fetchone()
+                if track_id:
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO played_history(track_id) VALUES(?)", (track_id[0],))
+
+    # ── export / import (JSON interchange) ────────────────────────────────
+    def export_to_json(self) -> dict:
+        """Serialize full DB state to the same JSON format as old playlists.json."""
+        pages = self.load_playlists()
+        cue_points, cue_fadein = self.load_cue_points()
+        sfx_slots = self.load_sfx_slots()
+        played = self.load_played_history()
+        settings = self.get_settings()
+
+        cue_to_save = {p: s for p, s in cue_points.items() if any(v is not None for v in s)}
+        fadein_to_save = {p: f for p, f in cue_fadein.items() if p in cue_to_save and not all(f)}
+
+        return {
+            'playlists': pages,
+            'settings': settings,
+            'cue_points': cue_to_save,
+            'cue_fadein': fadein_to_save,
+            'sfx_slots': sfx_slots,
+            'played_paths': list(played),
+        }
+
+    def import_from_json(self, data: dict, splash=None) -> None:
+        """Populate DB from JSON dict (same format as old playlists.json). One-time cost."""
+        if isinstance(data, list):
+            playlists, settings = data, {}
+        else:
+            playlists = data.get('playlists', [])
+            settings  = data.get('settings', {})
+
+        # Collect all unique paths
+        all_paths: list[str] = []
+        for page in playlists:
+            for panel in (page if isinstance(page, list) else []):
+                songs = panel.get('songs', []) if isinstance(panel, dict) else panel
+                all_paths.extend(songs)
+        for path in data.get('sfx_slots', []):
+            if path:
+                all_paths.append(path)
+
+        all_paths = list(dict.fromkeys(all_paths))  # deduplicate, preserve order
+        total = len(all_paths)
+
+        with self._conn:
+            for i, path in enumerate(all_paths):
+                if splash and total > 0 and i % 50 == 0:
+                    pct = 60 + int(30 * i / total)
+                    splash.set_status(f'Migrando biblioteca... {i}/{total}', pct)
+                dn = display_name(path)
+                mt = _file_mtime(path)
+                self.ensure_track(path, dn, mt)
+
+        if settings:
+            self.set_settings({k: str(v) for k, v in settings.items()})
+
+        # Build pages_data in the expected format
+        pages_data = []
+        for page in playlists:
+            panels = []
+            for panel in (page if isinstance(page, list) else [page]):
+                if isinstance(panel, dict):
+                    panels.append(panel)
+                else:
+                    panels.append({'name': '', 'repeat': 0, 'songs': []})
+            pages_data.append(panels)
+        self.save_playlists(pages_data)
+
+        cue_data = data.get('cue_points', {})
+        fadein_data = data.get('cue_fadein', {})
+        cue_points: dict[str, list] = {}
+        cue_fadein: dict[str, list] = {}
+        for path, slots in cue_data.items():
+            if isinstance(slots, list):
+                cue_points[path] = ([(float(v) if v is not None else None) for v in slots] + [None]*5)[:5]
+        for path, flags in fadein_data.items():
+            if isinstance(flags, list):
+                cue_fadein[path] = ([bool(v) for v in flags] + [True]*5)[:5]
+        self.save_cue_points(cue_points, cue_fadein)
+
+        sfx_raw = data.get('sfx_slots', [])
+        self.save_sfx_slots(sfx_raw)
+
+        played_list = data.get('played_paths', [])
+        self.save_played_history(set(played_list))
+
+    def migrate_from_json(self, json_file: Path, splash=None) -> None:
+        """One-time migration from playlists.json to SQLite."""
+        with open(json_file, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        self.import_from_json(data, splash=splash)
+
+
+DB = Database()
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -443,6 +779,13 @@ def display_name(path: str) -> str:
     if not name:
         name = Path(path).stem
     return name.upper()
+
+
+def _file_mtime(path: str) -> float:
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
 
 
 def _normalize(s: str) -> str:
@@ -2069,10 +2412,12 @@ from PyQt6.QtGui import QColor
 
 class SongDelegate(QStyledItemDelegate):
     PLAYING_ROLE = Qt.ItemDataRole.UserRole + 2
+    MISSING_ROLE = Qt.ItemDataRole.UserRole + 4
 
     def paint(self, painter, option, index):
         playing = index.data(self.PLAYING_ROLE)
-        path = index.data(Qt.ItemDataRole.UserRole)  # SongItem._PATH_ROLE
+        path = index.data(Qt.ItemDataRole.UserRole)  # PATH_ROLE
+        missing   = index.data(self.MISSING_ROLE)
         has_cues  = bool(path and path in CUE_POINTS and any(v is not None for v in CUE_POINTS[path]))
         cue_count = sum(1 for v in CUE_POINTS.get(path, []) if v is not None)
         played    = bool(path and path in PLAYED_PATHS)
@@ -2084,6 +2429,25 @@ class SongDelegate(QStyledItemDelegate):
             font = option.font
             font.setBold(True)
             painter.setFont(font)
+            right_pad = 50 if has_cues else 4
+            painter.drawText(
+                option.rect.adjusted(8, 0, -right_pad, 0),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                index.data(Qt.ItemDataRole.DisplayRole) or ''
+            )
+            painter.restore()
+        elif missing:
+            painter.save()
+            selected  = bool(option.state & QStyle.StateFlag.State_Selected)
+            mouseover = bool(option.state & QStyle.StateFlag.State_MouseOver)
+            if selected:
+                bg = QColor('#2a1a1a')
+            elif mouseover:
+                bg = QColor('#221818')
+            else:
+                bg = QColor('#1a1218')
+            painter.fillRect(option.rect, bg)
+            painter.setPen(QColor('#555566'))
             right_pad = 50 if has_cues else 4
             painter.drawText(
                 option.rect.adjusted(8, 0, -right_pad, 0),
@@ -2133,32 +2497,126 @@ class SongDelegate(QStyledItemDelegate):
             painter.restore()
 
 
-# ── Playlist List ─────────────────────────────────────────────────────────────
-class PlaylistList(QListWidget):
-    pass
+# ── Playlist Model (virtual — Qt only creates delegates for visible rows) ──────
+class PlaylistModel(QAbstractListModel):
+    PATH_ROLE    = Qt.ItemDataRole.UserRole
+    NAME_ROLE    = Qt.ItemDataRole.UserRole + 1
+    PLAYING_ROLE = Qt.ItemDataRole.UserRole + 2
+    PLAYED_ROLE  = Qt.ItemDataRole.UserRole + 3
+    MISSING_ROLE = Qt.ItemDataRole.UserRole + 4
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._paths:   list[str]       = []
+        self._names:   dict[str, str]  = {}
+        self._missing: dict[str, bool] = {}
+        self._playing: str | None      = None
 
-# ── Playlist Panel ────────────────────────────────────────────────────────────
-class SongItem(QListWidgetItem):
-    _PATH_ROLE   = Qt.ItemDataRole.UserRole
-    _NAME_ROLE   = Qt.ItemDataRole.UserRole + 1
-    _PLAYING_ROLE = Qt.ItemDataRole.UserRole + 2
+    # ── QAbstractListModel interface ──────────────────────────────────────
+    def rowCount(self, parent=QModelIndex()) -> int:
+        return 0 if parent.isValid() else len(self._paths)
 
-    def __init__(self, path: str):
-        super().__init__()
-        name = display_name(path)
-        self.setData(self._PATH_ROLE, path)
-        self.setData(self._NAME_ROLE, name)
-        self.setText(f"  {name}")
+    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
+        if not index.isValid() or index.row() >= len(self._paths):
+            return None
+        path = self._paths[index.row()]
+        if role == Qt.ItemDataRole.DisplayRole:
+            return f"  {self._names.get(path) or Path(path).stem.upper()}"
+        if role == self.PATH_ROLE:    return path
+        if role == self.NAME_ROLE:    return self._names.get(path) or Path(path).stem.upper()
+        if role == self.PLAYING_ROLE: return path == self._playing
+        if role == self.PLAYED_ROLE:  return path in PLAYED_PATHS
+        if role == self.MISSING_ROLE: return self._missing.get(path, False)
+        return None
 
-    @property
-    def path(self) -> str:
-        return self.data(self._PATH_ROLE)
+    def flags(self, index: QModelIndex) -> Qt.ItemFlag:
+        if not index.isValid():
+            return Qt.ItemFlag.NoItemFlags
+        return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
 
-    def matches(self, q: str) -> bool:
-        name = self.data(self._NAME_ROLE)
-        q_n  = _normalize(q)
-        return q_n in _normalize(name) or q_n in _normalize(Path(self.path).name)
+    # ── data manipulation ─────────────────────────────────────────────────
+    def load_paths(self, paths: list[str], names: dict[str, str],
+                   missing: dict[str, bool] | None = None) -> None:
+        self.beginResetModel()
+        self._paths   = list(paths)
+        self._names   = dict(names)
+        self._missing = dict(missing) if missing else {}
+        self.endResetModel()
+
+    def add_path(self, path: str, name: str = '') -> bool:
+        if path in self._paths:
+            return False
+        row = len(self._paths)
+        self.beginInsertRows(QModelIndex(), row, row)
+        self._paths.append(path)
+        if name:
+            self._names[path] = name
+        self.endInsertRows()
+        return True
+
+    def remove_row(self, row: int) -> str | None:
+        if row < 0 or row >= len(self._paths):
+            return None
+        path = self._paths[row]
+        self.beginRemoveRows(QModelIndex(), row, row)
+        self._paths.pop(row)
+        self.endRemoveRows()
+        return path
+
+    def move_row(self, from_row: int, to_row: int) -> None:
+        if from_row == to_row or from_row < 0 or to_row < 0:
+            return
+        n = len(self._paths)
+        if from_row >= n or to_row >= n:
+            return
+        dest = to_row + 1 if to_row > from_row else to_row
+        if not self.beginMoveRows(QModelIndex(), from_row, from_row, QModelIndex(), dest):
+            return
+        path = self._paths.pop(from_row)
+        insert_at = to_row if to_row < from_row else to_row
+        self._paths.insert(insert_at, path)
+        self.endMoveRows()
+
+    def sort_by_name(self, reverse: bool = False) -> None:
+        pairs = [(self._names.get(p) or Path(p).stem.upper(), p) for p in self._paths]
+        pairs.sort(key=lambda x: x[0].lower(), reverse=reverse)
+        self.beginResetModel()
+        self._paths = [p for _, p in pairs]
+        self.endResetModel()
+
+    def set_playing(self, path: str | None) -> None:
+        old = self._playing
+        self._playing = path
+        for i, p in enumerate(self._paths):
+            if p == old or p == path:
+                idx = self.index(i)
+                self.dataChanged.emit(idx, idx, [self.PLAYING_ROLE])
+
+    def update_missing(self, missing: dict[str, bool]) -> None:
+        self._missing.update(missing)
+        if self._paths:
+            self.dataChanged.emit(self.index(0), self.index(len(self._paths) - 1),
+                                  [self.MISSING_ROLE])
+
+    def clear(self) -> None:
+        self.beginResetModel()
+        self._paths.clear()
+        self.endResetModel()
+
+    def paths(self) -> list[str]:
+        return list(self._paths)
+
+    def path_at(self, row: int) -> str | None:
+        if 0 <= row < len(self._paths):
+            return self._paths[row]
+        return None
+
+    def name_at(self, row: int) -> str | None:
+        p = self.path_at(row)
+        return self._names.get(p) if p else None
+
+    def contains(self, path: str) -> bool:
+        return path in self._paths
 
 
 class PlaylistPanel(QWidget):
@@ -2168,48 +2626,48 @@ class PlaylistPanel(QWidget):
 
     # Pre-computed list stylesheets — built once, reused forever
     _SS_INACTIVE = (
-        "QListWidget{background:#111827;border:1px solid #1e3a5f;border-top:none;"
+        "QListView{background:#111827;border:1px solid #1e3a5f;border-top:none;"
         "border-radius:0 0 3px 3px;color:#d1d5db;"
         "font-family:'Roboto','DejaVu Sans','Arial',sans-serif;"
         "font-size:15px;font-weight:bold;outline:none;}"
-        "QListWidget::item{height:22px;padding-left:4px;"
+        "QListView::item{height:22px;padding-left:4px;"
         "border-bottom:1px solid rgba(255,255,255,.06);}"
-        "QListWidget::item:selected{background:#1e3a5f;}"
-        "QListWidget::item:selected:active{background:#1e3a5f;}"
-        "QListWidget::item:hover{background:#1a2d47;}"
-        "QListWidget::item:focus{outline:none;}"
+        "QListView::item:selected{background:#1e3a5f;}"
+        "QListView::item:selected:active{background:#1e3a5f;}"
+        "QListView::item:hover{background:#1a2d47;}"
+        "QListView::item:focus{outline:none;}"
         "QScrollBar:vertical{background:#0d1525;width:12px;border-radius:4px;margin:2px;}"
         "QScrollBar::handle:vertical{background:#1464b4;border-radius:4px;min-height:24px;}"
         "QScrollBar::handle:vertical:hover{background:#1e90ff;}"
         "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
     )
     _SS_ACTIVE = (
-        "QListWidget{background:#0d3a7a;border:1px solid #1565c0;border-top:none;"
+        "QListView{background:#0d3a7a;border:1px solid #1565c0;border-top:none;"
         "border-radius:0 0 3px 3px;color:#ffffff;"
         "font-family:'Roboto','DejaVu Sans','Arial',sans-serif;"
         "font-size:15px;font-weight:bold;outline:none;}"
-        "QListWidget::item{height:22px;padding-left:4px;"
+        "QListView::item{height:22px;padding-left:4px;"
         "border-bottom:1px solid rgba(255,255,255,.12);}"
-        "QListWidget::item:selected{background:#1976d2;}"
-        "QListWidget::item:selected:active{background:#1976d2;}"
-        "QListWidget::item:hover{background:#1565c0;}"
-        "QListWidget::item:focus{outline:none;}"
+        "QListView::item:selected{background:#1976d2;}"
+        "QListView::item:selected:active{background:#1976d2;}"
+        "QListView::item:hover{background:#1565c0;}"
+        "QListView::item:focus{outline:none;}"
         "QScrollBar:vertical{background:#0a2a5e;width:12px;border-radius:4px;margin:2px;}"
         "QScrollBar::handle:vertical{background:#1878d4;border-radius:4px;min-height:24px;}"
         "QScrollBar::handle:vertical:hover{background:#1e90ff;}"
         "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
     )
     _SS_FOCUSED = (
-        "QListWidget{background:#0d2a30;border:1px solid #1a6070;border-top:none;"
+        "QListView{background:#0d2a30;border:1px solid #1a6070;border-top:none;"
         "border-radius:0 0 3px 3px;color:#e0f4f8;"
         "font-family:'Roboto','DejaVu Sans','Arial',sans-serif;"
         "font-size:15px;font-weight:bold;outline:none;}"
-        "QListWidget::item{height:22px;padding-left:4px;"
+        "QListView::item{height:22px;padding-left:4px;"
         "border-bottom:1px solid rgba(180,230,240,.10);}"
-        "QListWidget::item:selected{background:#1a5a6a;}"
-        "QListWidget::item:selected:active{background:#1a5a6a;}"
-        "QListWidget::item:hover{background:#143a44;}"
-        "QListWidget::item:focus{outline:none;}"
+        "QListView::item:selected{background:#1a5a6a;}"
+        "QListView::item:selected:active{background:#1a5a6a;}"
+        "QListView::item:hover{background:#143a44;}"
+        "QListView::item:focus{outline:none;}"
         "QScrollBar:vertical{background:#0a1e24;width:12px;border-radius:4px;margin:2px;}"
         "QScrollBar::handle:vertical{background:#1a6070;border-radius:4px;min-height:24px;}"
         "QScrollBar::handle:vertical:hover{background:#1e90ff;}"
@@ -2223,7 +2681,6 @@ class PlaylistPanel(QWidget):
         self._name         = name
         self._default_name = name
         self._color        = color
-        self._songs: list[str] = []
         self._repeat = 0   # 0=off  1=repeat one  2=repeat all
         self._style_state  = None   # tracks current visual state to skip redundant setStyleSheet
         self._hdr_inactive = f"background:{color};border-radius:3px 3px 0 0;"
@@ -2367,17 +2824,23 @@ class PlaylistPanel(QWidget):
         layout.addWidget(subhdr)
 
         # ── song list ─────────────────────────────────────────────────────
-        self._list = PlaylistList()
+        self._model = PlaylistModel()
+        self._list  = QListView()
+        self._list.setModel(self._model)
+        self._list.setItemDelegate(SongDelegate())
+        self._list.setSelectionMode(QListView.SelectionMode.SingleSelection)
+        self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._list.setUniformItemSizes(True)
         self._list.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._list.setFont(QFont('Roboto', 15, QFont.Weight.Bold))
-        self._list.setItemDelegate(SongDelegate())
         self.set_active(False)  # sets _style_state = 'inactive' so first refresh is free
         self._list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._list.customContextMenuRequested.connect(self._ctx)
-        self._list.itemDoubleClicked.connect(lambda i: self.sig_play.emit(i.path))
-        self._list.currentItemChanged.connect(
-            lambda cur, _: self.sig_focus.emit(cur.path) if cur else None)
+        self._list.doubleClicked.connect(
+            lambda idx: self.sig_play.emit(self._model.path_at(idx.row()) or '') if idx.isValid() else None)
+        self._list.selectionModel().currentChanged.connect(
+            lambda cur, _: self.sig_focus.emit(self._model.path_at(cur.row()) or '') if cur.isValid() else None)
         self._list.keyPressEvent = self._list_key_press
         layout.addWidget(self._list)
 
@@ -2410,11 +2873,13 @@ class PlaylistPanel(QWidget):
 
     def _list_key_press(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            item = self._list.currentItem()
-            if item:
-                self.sig_play.emit(item.path)
+            idx = self._list.currentIndex()
+            if idx.isValid():
+                path = self._model.path_at(idx.row())
+                if path:
+                    self.sig_play.emit(path)
         else:
-            PlaylistList.keyPressEvent(self._list, event)
+            QListView.keyPressEvent(self._list, event)
 
     # ── drag & drop ───────────────────────────────────────────────────────
     def dragEnterEvent(self, e: QDragEnterEvent):
@@ -2488,54 +2953,40 @@ class PlaylistPanel(QWidget):
         if QMessageBox.question(
             self, 'Limpar', f'Limpar "{self._name}"?'
         ) == QMessageBox.StandardButton.Yes:
-            self._list.clear()
-            self._songs.clear()
+            self._model.clear()
             self._upd_count()
 
     def _move_song(self, delta: int):
-        row = self._list.currentRow()
+        row = self._list.currentIndex().row()
         if row < 0:
             return
-        new_row = max(0, min(row + delta, len(self._songs) - 1))
+        new_row = max(0, min(row + delta, self._model.rowCount() - 1))
         if new_row == row:
             return
-        self._songs.insert(new_row, self._songs.pop(row))
-        item = self._list.takeItem(row)
-        self._list.insertItem(new_row, item)
-        self._list.setCurrentRow(new_row)
+        self._model.move_row(row, new_row)
+        self._list.setCurrentIndex(self._model.index(new_row))
 
     def _move_to_top(self):
-        row = self._list.currentRow()
+        row = self._list.currentIndex().row()
         if row <= 0:
             return
-        self._songs.insert(0, self._songs.pop(row))
-        item = self._list.takeItem(row)
-        self._list.insertItem(0, item)
-        self._list.setCurrentRow(0)
+        self._model.move_row(row, 0)
+        self._list.setCurrentIndex(self._model.index(0))
 
     def _move_to_bottom(self):
-        row = self._list.currentRow()
-        if row < 0 or row >= len(self._songs) - 1:
+        row = self._list.currentIndex().row()
+        n = self._model.rowCount()
+        if row < 0 or row >= n - 1:
             return
-        self._songs.append(self._songs.pop(row))
-        item = self._list.takeItem(row)
-        self._list.addItem(item)
-        self._list.setCurrentRow(self._list.count() - 1)
+        self._model.move_row(row, n - 1)
+        self._list.setCurrentIndex(self._model.index(n - 1))
 
     def _sort_songs(self, reverse: bool = False):
-        # ordena pelo nome visível na lista (metadado), não pelo nome do arquivo
-        pairs = []
-        for i in range(self._list.count()):
-            it = self._list.item(i)
-            pairs.append((it.data(SongItem._NAME_ROLE).lower(), it.path))
-        pairs.sort(key=lambda x: x[0], reverse=reverse)
-        self._songs = [p for _, p in pairs]
-        self._list.clear()
-        for path in self._songs:
-            self._list.addItem(SongItem(path))
+        self._model.sort_by_name(reverse)
 
     def _ctx(self, pos):
-        item = self._list.itemAt(pos)
+        idx  = self._list.indexAt(pos)
+        path = self._model.path_at(idx.row()) if idx.isValid() else None
         menu = QMenu(self)
         menu.setStyleSheet(f"""
             QMenu{{background:{C['panel2']};border:1px solid {C['border2']};
@@ -2543,7 +2994,7 @@ class PlaylistPanel(QWidget):
             QMenu::item{{padding:7px 20px;border-radius:3px;}}
             QMenu::item:selected{{background:{C['sel']};}}
         """)
-        if item:
+        if path:
             a_play   = menu.addAction('▶  Reproduzir')
             a_cue    = menu.addAction('🎧  CUE')
             menu.addSeparator()
@@ -2561,8 +3012,8 @@ class PlaylistPanel(QWidget):
             menu.addSeparator()
             a_remove = menu.addAction('✕  Remover da lista')
             action = menu.exec(self._list.mapToGlobal(pos))
-            if   action == a_play:   self.sig_play.emit(item.path)
-            elif action == a_cue:    self.sig_cue.emit(item.path)
+            if   action == a_play:   self.sig_play.emit(path)
+            elif action == a_cue:    self.sig_cue.emit(path)
             elif action == a_top:    self._move_to_top()
             elif action == a_up:     self._move_song(-1)
             elif action == a_down:   self._move_song(+1)
@@ -2571,12 +3022,11 @@ class PlaylistPanel(QWidget):
             elif action == a_za:     self._sort_songs(reverse=True)
             elif action == a_rename: self._rename()
             elif action == a_reset_played:
-                for p in self._songs:
+                for p in self._model.paths():
                     PLAYED_PATHS.discard(p)
                 self._list.viewport().update()
             elif action == a_remove:
-                self._songs.remove(item.path)
-                self._list.takeItem(self._list.row(item))
+                self._model.remove_row(idx.row())
                 self._upd_count()
         else:
             a1 = menu.addAction('＋  Adicionar músicas')
@@ -2594,57 +3044,52 @@ class PlaylistPanel(QWidget):
             elif action == a_az: self._sort_songs(reverse=False)
             elif action == a_za: self._sort_songs(reverse=True)
             elif action == a_reset_played2:
-                for p in self._songs:
+                for p in self._model.paths():
                     PLAYED_PATHS.discard(p)
                 self._list.viewport().update()
 
     # ── public ────────────────────────────────────────────────────────────
-    def add_song(self, path: str):
-        if path not in self._songs:
-            self._songs.append(path)
-            self._list.addItem(SongItem(path))
+    def add_song(self, path: str, name: str = '') -> None:
+        if not name:
+            name = display_name(path)
+        if self._model.add_path(path, name):
+            # persist track in DB so next startup reads from cache
+            mt = _file_mtime(path)
+            try:
+                DB.ensure_track(path, name, mt)
+            except Exception:
+                pass
             self._upd_count()
 
-    def filter(self, q: str):
-        q = q.lower()
-        for i in range(self._list.count()):
-            it = self._list.item(i)
-            it.setHidden(bool(q) and not it.matches(q))
+    def load_paths(self, paths: list[str], names: dict[str, str]) -> None:
+        self._model.load_paths(paths, names)
+        self._upd_count()
 
-    def set_playing(self, path: str | None):
-        has_playing = False
-        for i in range(self._list.count()):
-            it = self._list.item(i)
-            if it.path == path:
-                it.setData(SongItem._PLAYING_ROLE, True)
-                has_playing = True
-            else:
-                it.setData(SongItem._PLAYING_ROLE, False)
-        self.set_active(has_playing)
+    def filter(self, q: str) -> None:
+        q_n = _normalize(q) if q else ''
+        for i in range(self._model.rowCount()):
+            path = self._model.path_at(i) or ''
+            name = self._model.name_at(i) or ''
+            hidden = bool(q_n) and q_n not in _normalize(name) and q_n not in _normalize(Path(path).name)
+            self._list.setRowHidden(i, hidden)
+
+    def set_playing(self, path: str | None) -> None:
+        self._model.set_playing(path)
+        self.set_active(bool(path) and self._model.contains(path))
 
     def to_dict(self) -> dict:
-        return {'name': self._name, 'songs': list(self._songs), 'repeat': self._repeat}
+        return {'name': self._name, 'songs': self._model.paths(), 'repeat': self._repeat}
 
-    def clear_data(self):
-        self._songs.clear()
-        self._list.clear()
+    def clear_data(self) -> None:
+        self._model.clear()
         self._repeat = 0
         self._apply_repeat_style()
         self._upd_count()
         self._name = self._default_name
         self._lbl.setText(self._default_name)
 
-    def from_dict(self, d: dict):
-        self._name = d.get('name', self._name)
-        self._lbl.setText(self._name)
-        self._repeat = int(d.get('repeat', 0)) % 3
-        self._apply_repeat_style()
-        for p in d.get('songs', []):
-            if os.path.exists(p):
-                self.add_song(p)
-
     def _upd_count(self):
-        n = self._list.count()
+        n = self._model.rowCount()
         self._count.setText(f"  {n} música{'s' if n != 1 else ''}")
 
     @staticmethod
@@ -2699,8 +3144,7 @@ class TabPage(QWidget):
 
     def to_dict(self) -> list:   return [p.to_dict() for p in self._panels]
     def from_dict(self, data: list):
-        for i, d in enumerate(data[:len(self._panels)]):
-            self._panels[i].from_dict(d)
+        pass  # No longer used; loading is done via load_paths in MainWindow._load()
 
 
 # ── Transport Button (custom painted) ────────────────────────────────────────
@@ -3963,10 +4407,8 @@ class SettingsDialog(QDialog):
             return
         if self._save_callback:
             self._save_callback()
-        data = {}
-        if DATA_FILE.exists():
-            with open(DATA_FILE, 'r', encoding='utf-8') as f:
-                data = json.load(f)
+        data = DB.export_to_json()
+        # Override with current dialog settings
         data.setdefault('settings', {})
         data['settings']['main_device']  = self.main_device()
         data['settings']['cue_device']   = self.cue_device()
@@ -4142,7 +4584,11 @@ class MainWindow(QMainWindow):
         self._focus_timer.setInterval(80)
         self._focus_timer.timeout.connect(self._update_focused_panel_style)
         self._splash_msg('Carregando playlists...', 80)
+        DB.open()
         self._load()
+        self._validator = FileValidator(DB, parent=self)
+        self._validator.sig_done.connect(self._on_validation_done)
+        self._validator.start()
         self.setWindowTitle(f'DJ Mix Player  v{APP_VERSION}')
         self.resize(1280, 820)
         self.setMinimumSize(900, 600)
@@ -4631,7 +5077,7 @@ class MainWindow(QMainWindow):
             return
         target = panels[idx]
         for p in panels:
-            is_playing = bool(self._current and self._current in p._songs)
+            is_playing = bool(self._current and self._current in p._model.paths())
             if is_playing:
                 p.set_active(True)
             elif p is target:
@@ -4640,11 +5086,10 @@ class MainWindow(QMainWindow):
                 p.set_active(False)
         lst = target._list
         lst.setFocus()
-        if lst.currentRow() < 0 and lst.count() > 0:
-            for i in range(lst.count()):
-                item = lst.item(i)
-                if item and not item.isHidden():
-                    lst.setCurrentRow(i)
+        if not lst.currentIndex().isValid() and target._model.rowCount() > 0:
+            for i in range(target._model.rowCount()):
+                if not lst.isRowHidden(i):
+                    lst.setCurrentIndex(target._model.index(i))
                     break
 
     def _on_cue_changed(self, path: str):
@@ -4665,8 +5110,8 @@ class MainWindow(QMainWindow):
         path = path or self._focused or ''
         for pg in self._pages:
             for panel in pg.get_panels():
-                is_playing = bool(self._current and self._current in panel._songs)
-                is_focused = bool(path and path in panel._songs)
+                is_playing = bool(self._current and self._current in panel._model.paths())
+                is_focused = bool(path and path in panel._model.paths())
                 if is_playing:
                     panel.set_active(True)
                 elif is_focused:
@@ -4824,13 +5269,22 @@ class MainWindow(QMainWindow):
     def _distribute_panels(self, all_panels: list[dict]):
         """Redistribui painéis ordenados nas páginas atuais."""
         per_page = self._grid_cols * self._grid_rows
+        track_names = DB.get_track_names() if DB._conn else {}
         for i, page in enumerate(self._pages):
             for panel in page.get_panels():
                 panel.clear_data()
             start = i * per_page
             slice_ = all_panels[start : start + per_page]
-            if slice_:
-                page.from_dict(slice_)
+            for j, d in enumerate(slice_):
+                panels = page.get_panels()
+                if j < len(panels):
+                    panel_obj = panels[j]
+                    panel_obj._name = d.get('name', panel_obj._default_name)
+                    panel_obj._lbl.setText(panel_obj._name)
+                    panel_obj._repeat = int(d.get('repeat', 0)) % 3
+                    panel_obj._apply_repeat_style()
+                    panel_obj.load_paths(d.get('songs', []), track_names)
+                    panel_obj._upd_count()
 
     def _set_grid_layout(self, cols: int, rows: int):
         if cols == self._grid_cols and rows == self._grid_rows:
@@ -4852,6 +5306,7 @@ class MainWindow(QMainWindow):
         per_page = cols * rows
 
         # recria páginas e distribui painéis em sequência
+        track_names = DB.get_track_names() if DB._conn else {}
         for i in range(8):
             page = TabPage(i, cols, rows)
             page.sig_play.connect(self._play)
@@ -4860,8 +5315,16 @@ class MainWindow(QMainWindow):
             self._pages.append(page)
             self._stack.addWidget(page)
             slice_ = all_panels[i * per_page : (i + 1) * per_page]
-            if slice_:
-                page.from_dict(slice_)
+            for j, d in enumerate(slice_):
+                panels = page.get_panels()
+                if j < len(panels):
+                    panel_obj = panels[j]
+                    panel_obj._name = d.get('name', panel_obj._default_name)
+                    panel_obj._lbl.setText(panel_obj._name)
+                    panel_obj._repeat = int(d.get('repeat', 0)) % 3
+                    panel_obj._apply_repeat_style()
+                    panel_obj.load_paths(d.get('songs', []), track_names)
+                    panel_obj._upd_count()
 
         self._stack.setCurrentIndex(cur_idx)
         self._update_tab_btns(cur_idx)
@@ -4884,9 +5347,10 @@ class MainWindow(QMainWindow):
         self._cur_row   = -1
         for pg in self._pages:
             for panel in pg.get_panels():
-                if path in panel._songs:
+                paths = panel._model.paths()
+                if path in paths:
                     self._cur_panel = panel
-                    self._cur_row   = panel._songs.index(path)
+                    self._cur_row   = paths.index(path)
                     break
             if self._cur_panel:
                 break
@@ -4937,39 +5401,42 @@ class MainWindow(QMainWindow):
     def _prev(self):
         if self._cur_panel is not None and self._cur_row > 0:
             row = self._cur_row - 1
-            self._play(self._cur_panel._songs[row])
-            self._cur_panel._list.setCurrentRow(row)
-            self._cur_panel._list.scrollToItem(self._cur_panel._list.item(row))
+            path = self._cur_panel._model.path_at(row)
+            if path:
+                self._play(path)
+                self._cur_panel._list.setCurrentIndex(self._cur_panel._model.index(row))
+                self._cur_panel._list.scrollTo(self._cur_panel._model.index(row))
 
     def _next(self):
         if self._cur_panel is not None and self._cur_row >= 0:
             row = self._cur_row + 1
-            if row < len(self._cur_panel._songs):
-                self._play(self._cur_panel._songs[row])
-                self._cur_panel._list.setCurrentRow(row)
-                self._cur_panel._list.scrollToItem(self._cur_panel._list.item(row))
+            path = self._cur_panel._model.path_at(row)
+            if path:
+                self._play(path)
+                self._cur_panel._list.setCurrentIndex(self._cur_panel._model.index(row))
+                self._cur_panel._list.scrollTo(self._cur_panel._model.index(row))
 
     def _on_ended(self):
         if self._cur_panel is not None and self._cur_row >= 0:
             repeat = self._cur_panel._repeat
-            songs  = self._cur_panel._songs
+            songs  = self._cur_panel._model.paths()
 
             if repeat == 1:                        # repeat one
                 self._play(songs[self._cur_row])
-                self._cur_panel._list.setCurrentRow(self._cur_row)
+                self._cur_panel._list.setCurrentIndex(self._cur_panel._model.index(self._cur_row))
                 return
 
             next_row = self._cur_row + 1
             if next_row < len(songs):              # advance normally
                 self._play(songs[next_row])
-                self._cur_panel._list.setCurrentRow(next_row)
-                self._cur_panel._list.scrollToItem(self._cur_panel._list.item(next_row))
+                self._cur_panel._list.setCurrentIndex(self._cur_panel._model.index(next_row))
+                self._cur_panel._list.scrollTo(self._cur_panel._model.index(next_row))
                 return
 
             if repeat == 2 and songs:              # repeat all — volta ao início
                 self._play(songs[0])
-                self._cur_panel._list.setCurrentRow(0)
-                self._cur_panel._list.scrollToItem(self._cur_panel._list.item(0))
+                self._cur_panel._list.setCurrentIndex(self._cur_panel._model.index(0))
+                self._cur_panel._list.scrollTo(self._cur_panel._model.index(0))
                 return
 
         self._current   = None
@@ -5031,12 +5498,18 @@ class MainWindow(QMainWindow):
         except Exception as e:
             print(f"reset error: {e}")
 
-        # Sempre deleta o arquivo e salva estado limpo
+        # Limpa o banco de dados e salva estado limpo
         try:
-            if DATA_FILE.exists():
-                DATA_FILE.unlink()
+            if DB._conn:
+                with DB._conn:
+                    DB._conn.execute("DELETE FROM playlist_tracks")
+                    DB._conn.execute("DELETE FROM playlists")
+                    DB._conn.execute("DELETE FROM cue_points")
+                    DB._conn.execute("DELETE FROM sfx_slots")
+                    DB._conn.execute("DELETE FROM played_history")
+                    DB._conn.execute("DELETE FROM settings")
         except Exception as e:
-            print(f"reset/unlink: {e}")
+            print(f"reset/db: {e}")
         self._save()
 
     def _open_settings(self):
@@ -5053,10 +5526,20 @@ class MainWindow(QMainWindow):
             self._do_full_reset()
             return
         if dlg._import_file:
-            import shutil
-            DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(dlg._import_file, str(DATA_FILE))
-            self._load()
+            try:
+                with open(dlg._import_file, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                DB.import_from_json(data)
+                # Clear UI
+                for page in self._pages:
+                    for panel in page.get_panels():
+                        panel.clear_data()
+                CUE_POINTS.clear()
+                CUE_FADEIN.clear()
+                PLAYED_PATHS.clear()
+                self._load()
+            except Exception as e:
+                QMessageBox.warning(self, 'Importar', f'Erro ao importar: {e}')
             return
         if dlg._reset_played:
             PLAYED_PATHS.clear()
@@ -5293,91 +5776,85 @@ class MainWindow(QMainWindow):
         self._cue_window.raise_()
 
     # ── persistence ───────────────────────────────────────────────────────
-    def _save(self):
-        DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
-        cue_to_save = {
-            path: slots
-            for path, slots in CUE_POINTS.items()
-            if any(v is not None for v in slots)
-        }
-        fadein_to_save = {
-            path: flags
-            for path, flags in CUE_FADEIN.items()
-            if path in cue_to_save and not all(flags)
-        }
-        data = {
-            'playlists': [pg.to_dict() for pg in self._pages],
-            'settings': {
+    def _save(self) -> None:
+        if not DB._conn:
+            return
+        try:
+            # settings
+            DB.set_settings({
                 'main_device':  self._main_device,
                 'cue_device':   self._cue_device,
                 'music_folder': self._music_folder,
-                'grid_cols':    self._grid_cols,
-                'grid_rows':    self._grid_rows,
-            },
-            'cue_points':   cue_to_save,
-            'cue_fadein':   fadein_to_save,
-            'sfx_slots':    [self._sfx_engine.get_slot(i) for i in range(50)],
-            'played_paths': list(PLAYED_PATHS),
-        }
-        with open(DATA_FILE, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+                'grid_cols':    str(self._grid_cols),
+                'grid_rows':    str(self._grid_rows),
+            })
 
-    def _load(self):
-        if not DATA_FILE.exists():
+            # playlists — collect current state from UI
+            pages_data = []
+            for page in self._pages:
+                panel_dicts = []
+                for panel_obj in page.get_panels():
+                    panel_dicts.append(panel_obj.to_dict())
+                pages_data.append(panel_dicts)
+
+            DB.save_playlists(pages_data)
+            DB.save_cue_points(CUE_POINTS, CUE_FADEIN)
+            DB.save_sfx_slots([self._sfx_engine.get_slot(i) for i in range(50)])
+            DB.save_played_history(PLAYED_PATHS)
+
+        except Exception as e:
+            print(f"save data: {e}")
+            import traceback; traceback.print_exc()
+
+    def _load(self) -> None:
+        # ── open database ──────────────────────────────────────────────────
+        if not DB_FILE.exists() and DATA_FILE.exists():
+            # One-time migration from legacy JSON
+            splash = getattr(self, '_splash', None)
+            if splash:
+                splash.set_status('Migrando biblioteca para banco de dados...', 60)
+            DB.migrate_from_json(DATA_FILE, splash=splash)
+            # Rename old file to .bak so we don't migrate again
+            try:
+                DATA_FILE.rename(DATA_FILE.with_suffix('.json.bak'))
+            except Exception:
+                pass
+
+        if not DB_FILE.exists():
             return
+
         try:
-            with open(DATA_FILE, 'r', encoding='utf-8') as f:
-                raw = json.load(f)
-
-            # suporte ao formato antigo (lista directa)
-            if isinstance(raw, list):
-                playlists, settings = raw, {}
-            else:
-                playlists = raw.get('playlists', [])
-                settings  = raw.get('settings', {})
-
-            # restaura dispositivos e pasta
+            # ── settings ───────────────────────────────────────────────────
+            settings = DB.get_settings()
             self._main_device  = settings.get('main_device', '')
             self._cue_device   = settings.get('cue_device', '')
             self._music_folder = settings.get('music_folder', '')
             global _MUSIC_FOLDER
-            _MUSIC_FOLDER      = self._music_folder
+            _MUSIC_FOLDER = self._music_folder
             if self._main_device:
                 self._engine.set_device(self._main_device)
             if self._cue_device:
                 self._cue_engine.set_device(self._cue_device)
             self._refresh_search_btn()
 
-            # restaura CUE points
-            cue_data = raw.get('cue_points', {}) if isinstance(raw, dict) else {}
-            for path, slots in cue_data.items():
-                if isinstance(slots, list):
-                    normalized = [(float(v) if v is not None else None) for v in slots]
-                    CUE_POINTS[path] = (normalized + [None]*5)[:5]
+            # ── cue points ─────────────────────────────────────────────────
+            cue_pts, cue_fi = DB.load_cue_points()
+            CUE_POINTS.update(cue_pts)
+            CUE_FADEIN.update(cue_fi)
 
-            # restaura flags de fade-in (ausente = todos True por padrão)
-            fadein_data = raw.get('cue_fadein', {}) if isinstance(raw, dict) else {}
-            for path, flags in fadein_data.items():
-                if isinstance(flags, list):
-                    normalized_fi = [bool(v) for v in flags]
-                    CUE_FADEIN[path] = (normalized_fi + [True]*5)[:5]
-
-            # restaura slots de sonoplastia
-            sfx_data = raw.get('sfx_slots', []) if isinstance(raw, dict) else []
-            for i, path in enumerate(sfx_data[:50]):
-                if path and Path(path).is_file():
+            # ── sfx slots ──────────────────────────────────────────────────
+            sfx_slots = DB.load_sfx_slots()
+            for i, path in enumerate(sfx_slots):
+                if path:
                     self._sfx_engine.set_slot(i, path)
                     self._sfx_refresh_btn(i)
 
-            # restaura histórico de tocadas
-            for path in raw.get('played_paths', []):
-                if isinstance(path, str):
-                    PLAYED_PATHS.add(path)
+            # ── played history ─────────────────────────────────────────────
+            PLAYED_PATHS.update(DB.load_played_history())
 
-            # restaura layout de grid — reconstrói páginas com o layout correto
-            # ANTES de carregar as playlists, para evitar reflow em páginas parciais
-            cols = settings.get('grid_cols', 3)
-            rows = settings.get('grid_rows', 3)
+            # ── grid layout ────────────────────────────────────────────────
+            cols = int(settings.get('grid_cols', 3))
+            rows = int(settings.get('grid_rows', 3))
             if (cols, rows) != (self._grid_cols, self._grid_rows):
                 for page in self._pages:
                     self._stack.removeWidget(page)
@@ -5395,12 +5872,37 @@ class MainWindow(QMainWindow):
                 self._stack.setCurrentIndex(0)
                 self._update_tab_btns(0)
 
-            # carrega playlists nas páginas já com o layout correto
-            for i, pd in enumerate(playlists[:len(self._pages)]):
-                self._pages[i].from_dict(pd)
+            # ── playlists (no file I/O — reads from DB cache) ──────────────
+            pages_data = DB.load_playlists()
+            track_names = DB.get_track_names()
+
+            per_page = self._grid_cols * self._grid_rows
+            all_panels = [p for pg in pages_data for p in pg]
+
+            for page_idx, page in enumerate(self._pages):
+                start = page_idx * per_page
+                panel_dicts = all_panels[start: start + per_page]
+                panels = page.get_panels()
+                for i, panel_obj in enumerate(panels):
+                    if i < len(panel_dicts):
+                        d = panel_dicts[i]
+                        panel_obj._name = d.get('name', panel_obj._default_name)
+                        panel_obj._lbl.setText(panel_obj._name)
+                        panel_obj._repeat = int(d.get('repeat', 0)) % 3
+                        panel_obj._apply_repeat_style()
+                        songs = d.get('songs', [])
+                        panel_obj.load_paths(songs, track_names)
+                        panel_obj._upd_count()
 
         except Exception as e:
             print(f"load data: {e}")
+            import traceback; traceback.print_exc()
+
+    def _on_validation_done(self, exists_map: dict) -> None:
+        missing = {p: not v for p, v in exists_map.items()}
+        for page in self._pages:
+            for panel in page.get_panels():
+                panel._model.update_missing(missing)
 
     def closeEvent(self, ev):
         QApplication.instance().removeEventFilter(self)
@@ -5409,7 +5911,50 @@ class MainWindow(QMainWindow):
         self._cue_engine.stop()
         if HAS_PYGAME:
             pygame.quit()
+        DB.close()
         ev.accept()
+
+
+# ── File Validator (background thread) ───────────────────────────────────────
+class FileValidator(QThread):
+    """Background thread: checks file existence and detects stale display_name cache."""
+    sig_done = pyqtSignal(dict)   # {path: bool} — exists flag per path
+
+    def __init__(self, db: 'Database', parent=None):
+        super().__init__(parent)
+        self._db = db
+
+    def run(self) -> None:
+        _backends_ready.wait(timeout=30)  # garante mutagen disponível antes de re-ler nomes
+        paths       = self._db.get_all_paths()
+        flags:   dict[str, int] = {}
+        updates: list[tuple[str, str, float]] = []
+
+        for path in paths:
+            try:
+                mt = os.path.getmtime(path)
+                flags[path] = 0
+                stored_mt = 0.0
+                # Re-read name if mtime changed
+                cur = self._db._conn.execute("SELECT mtime FROM tracks WHERE path=?", (path,)).fetchone()
+                if cur:
+                    stored_mt = cur[0]
+                if stored_mt != mt:
+                    new_name = display_name(path)
+                    updates.append((path, new_name, mt))
+            except OSError:
+                flags[path] = 1   # missing
+
+        # Batch update
+        self._db.update_missing_flags(flags)
+        if updates:
+            with self._db._conn:
+                self._db._conn.executemany(
+                    "UPDATE tracks SET display_name=?, mtime=? WHERE path=?",
+                    [(name, mt, path) for path, name, mt in updates])
+
+        # Emit {path: exists_bool} for UI update
+        self.sig_done.emit({p: (v == 0) for p, v in flags.items()})
 
 
 # ── Splash screen ─────────────────────────────────────────────────────────────
