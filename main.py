@@ -2507,10 +2507,11 @@ class PlaylistModel(QAbstractListModel):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._paths:   list[str]       = []
-        self._names:   dict[str, str]  = {}
-        self._missing: dict[str, bool] = {}
-        self._playing: str | None      = None
+        self._paths:    list[str]       = []
+        self._path_set: set[str]        = set()
+        self._names:    dict[str, str]  = {}
+        self._missing:  dict[str, bool] = {}
+        self._playing:  str | None      = None
 
     # ── QAbstractListModel interface ──────────────────────────────────────
     def rowCount(self, parent=QModelIndex()) -> int:
@@ -2538,17 +2539,19 @@ class PlaylistModel(QAbstractListModel):
     def load_paths(self, paths: list[str], names: dict[str, str],
                    missing: dict[str, bool] | None = None) -> None:
         self.beginResetModel()
-        self._paths   = list(paths)
-        self._names   = dict(names)
-        self._missing = dict(missing) if missing else {}
+        self._paths    = list(paths)
+        self._path_set = set(paths)
+        self._names    = dict(names)
+        self._missing  = dict(missing) if missing else {}
         self.endResetModel()
 
     def add_path(self, path: str, name: str = '') -> bool:
-        if path in self._paths:
+        if path in self._path_set:
             return False
         row = len(self._paths)
         self.beginInsertRows(QModelIndex(), row, row)
         self._paths.append(path)
+        self._path_set.add(path)
         if name:
             self._names[path] = name
         self.endInsertRows()
@@ -2560,6 +2563,7 @@ class PlaylistModel(QAbstractListModel):
         path = self._paths[row]
         self.beginRemoveRows(QModelIndex(), row, row)
         self._paths.pop(row)
+        self._path_set.discard(path)
         self.endRemoveRows()
         return path
 
@@ -2601,6 +2605,7 @@ class PlaylistModel(QAbstractListModel):
     def clear(self) -> None:
         self.beginResetModel()
         self._paths.clear()
+        self._path_set.clear()
         self.endResetModel()
 
     def paths(self) -> list[str]:
@@ -2616,7 +2621,83 @@ class PlaylistModel(QAbstractListModel):
         return self._names.get(p) if p else None
 
     def contains(self, path: str) -> bool:
-        return path in self._paths
+        return path in self._path_set
+
+
+# ── Bulk importer (background thread) ────────────────────────────────────────
+class BulkImporter(QThread):
+    """Lê display_name + mtime de cada arquivo em background e emite batches para a UI."""
+    sig_batch    = pyqtSignal(list)   # [(path, name), ...]
+    sig_progress = pyqtSignal(int, int)  # (done, total)
+
+    def __init__(self, paths: list[str], parent=None):
+        super().__init__(parent)
+        self._paths     = paths
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        _backends_ready.wait(timeout=30)
+        total = len(self._paths)
+        batch: list[tuple[str, str]] = []
+        for i, path in enumerate(self._paths):
+            if self._cancelled:
+                break
+            name = display_name(path)
+            mt   = _file_mtime(path)
+            try:
+                DB.ensure_track(path, name, mt)
+            except Exception:
+                pass
+            batch.append((path, name))
+            if len(batch) >= 50:
+                self.sig_batch.emit(batch)
+                batch = []
+            if (i + 1) % 10 == 0 or i == total - 1:
+                self.sig_progress.emit(i + 1, total)
+        if batch:
+            self.sig_batch.emit(batch)
+
+
+# ── Diálogo de progresso de importação ───────────────────────────────────────
+class _ImportProgressDialog(QDialog):
+    def __init__(self, total: int, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('Adicionando músicas')
+        self.setModal(True)
+        self.setFixedSize(400, 130)
+        self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+        self.setStyleSheet(f"""
+            QDialog{{background:{C['bg']};color:{C['text']};}}
+            QLabel{{color:{C['text']};font-size:13px;font-weight:bold;}}
+            QProgressBar{{background:{C['panel']};border:1px solid {C['border2']};
+                border-radius:5px;height:18px;text-align:center;color:{C['text']};
+                font-size:11px;}}
+            QProgressBar::chunk{{background:{C['accent']};border-radius:4px;}}
+            QPushButton{{background:{C['panel2']};color:{C['text_dim']};
+                border:1px solid {C['border2']};border-radius:5px;
+                font-size:12px;padding:4px 20px;}}
+            QPushButton:hover{{background:{C['hover']};color:{C['text']};}}
+        """)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(10)
+        self._lbl = QLabel(f'Preparando {total} músicas...')
+        self._bar = QProgressBar()
+        self._bar.setRange(0, total)
+        self._bar.setValue(0)
+        btn = QPushButton('Cancelar')
+        btn.setFixedHeight(30)
+        btn.clicked.connect(self.reject)
+        root.addWidget(self._lbl)
+        root.addWidget(self._bar)
+        root.addWidget(btn, alignment=Qt.AlignmentFlag.AlignRight)
+
+    def set_progress(self, done: int, total: int) -> None:
+        self._bar.setValue(done)
+        self._lbl.setText(f'Carregando {done} de {total} músicas...')
 
 
 class PlaylistPanel(QWidget):
@@ -2887,30 +2968,60 @@ class PlaylistPanel(QWidget):
             e.acceptProposedAction()
 
     def dropEvent(self, e: QDropEvent):
+        singles: list[str] = []
+        folders: list[str] = []
         for url in e.mimeData().urls():
             p = url.toLocalFile()
             if Path(p).suffix.lower() in AUDIO_EXTENSIONS:
-                self.add_song(p)
+                singles.append(p)
             elif os.path.isdir(p):
-                self._add_dir(p)
+                folders.append(p)
         e.acceptProposedAction()
+        if singles:
+            self._bulk_import(singles)
+        for folder in folders:
+            self._add_dir(folder)
 
     # ── actions ───────────────────────────────────────────────────────────
     def _add_files(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, 'Adicionar músicas', _MUSIC_FOLDER or str(Path.home()), FORMATS_FILTER)
-        for p in paths:
-            self.add_song(p)
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, 'Adicionar músicas', _MUSIC_FOLDER or str(Path.home()), FORMATS_FILTER)
+        if paths:
+            self._bulk_import(paths)
 
     def _add_folder(self):
-        d = QFileDialog.getExistingDirectory(self, 'Selecionar pasta', _MUSIC_FOLDER or str(Path.home()))
+        d = QFileDialog.getExistingDirectory(
+            self, 'Selecionar pasta', _MUSIC_FOLDER or str(Path.home()))
         if d:
             self._add_dir(d)
 
     def _add_dir(self, folder: str):
+        paths: list[str] = []
         for root, _, files in os.walk(folder):
             for f in sorted(files):
                 if Path(f).suffix.lower() in AUDIO_EXTENSIONS:
-                    self.add_song(os.path.join(root, f))
+                    paths.append(os.path.join(root, f))
+        if paths:
+            self._bulk_import(paths)
+
+    def _bulk_import(self, paths: list[str]) -> None:
+        if len(paths) <= 5:
+            for p in paths:
+                self.add_song(p)
+            return
+        dlg      = _ImportProgressDialog(len(paths), parent=self)
+        importer = BulkImporter(paths, parent=self)
+        importer.sig_batch.connect(self._on_import_batch)
+        importer.sig_progress.connect(dlg.set_progress)
+        importer.finished.connect(dlg.accept)
+        dlg.rejected.connect(importer.cancel)
+        importer.start()
+        dlg.exec()
+
+    def _on_import_batch(self, batch: list) -> None:
+        for path, name in batch:
+            self._model.add_path(path, name)
+        self._upd_count()
 
     def _apply_repeat_style(self):
         _REPEAT_STYLES = [
