@@ -395,6 +395,77 @@ C = {
     'vu_red':    '#dd2222',
 }
 
+# ── Playlist color theme ───────────────────────────────────────────────────────
+def _hex_lighten(h: str, f: float) -> str:
+    h = h.lstrip('#')
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return f'#{min(255,int(r+(255-r)*f)):02x}{min(255,int(g+(255-g)*f)):02x}{min(255,int(b+(255-b)*f)):02x}'
+
+def _hex_darken(h: str, f: float) -> str:
+    h = h.lstrip('#')
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return f'#{max(0,int(r*(1-f))):02x}{max(0,int(g*(1-f))):02x}{max(0,int(b*(1-f))):02x}'
+
+PLAYLIST_COLORS_DEFAULT: dict[str, str] = {
+    'header':        '#002d6b',
+    'header_text':   '#ffffff',
+    'body_normal':   '#111827',
+    'body_selecting':'#0d2a30',
+    'body_active':   '#0d3a7a',
+    'item_sel':      '#1e3a5f',
+    'item_text':     '#d1d5db',
+    'item_hover':    '#1a2d47',
+    'playing_text':  '#00dd55',
+}
+PLAYLIST_COLORS: dict[str, str] = dict(PLAYLIST_COLORS_DEFAULT)
+
+_SS_PANEL: dict[str, str] = {}
+
+def _rebuild_panel_ss() -> None:
+    pc  = PLAYLIST_COLORS
+    h   = pc['header'];        ht  = pc['header_text']
+    bn  = pc['body_normal'];   bs  = pc['body_selecting'];  ba  = pc['body_active']
+    sel = pc['item_sel'];      txt = pc['item_text'];       hov = pc['item_hover']
+    h_act = _hex_lighten(ba, 0.35);  h_foc = _hex_lighten(bs, 0.28)
+    _fam  = ("font-family:'Roboto','DejaVu Sans','Arial',sans-serif;"
+             "font-size:15px;font-weight:bold;outline:none;")
+    def _sc(sbg: str, sh: str) -> str:
+        return (f"QScrollBar:vertical{{background:{sbg};width:12px;border-radius:4px;margin:2px;}}"
+                f"QScrollBar::handle:vertical{{background:{sh};border-radius:4px;min-height:24px;}}"
+                f"QScrollBar::handle:vertical:hover{{background:{_hex_lighten(sh,.3)};}}"
+                "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}")
+    _SS_PANEL['inactive'] = (
+        f"QListView{{background:{bn};border:1px solid {sel};border-top:none;"
+        f"border-radius:0 0 3px 3px;color:{txt};{_fam}}}"
+        "QListView::item{height:22px;padding-left:4px;border-bottom:1px solid rgba(255,255,255,.06);}"
+        f"QListView::item:selected{{background:{sel};}}"
+        f"QListView::item:selected:active{{background:{sel};}}"
+        f"QListView::item:hover{{background:{hov};}}"
+        "QListView::item:focus{outline:none;}"
+        + _sc(_hex_darken(bn, .3), h))
+    _SS_PANEL['active'] = (
+        f"QListView{{background:{ba};border:1px solid {h_act};border-top:none;"
+        f"border-radius:0 0 3px 3px;color:{ht};{_fam}}}"
+        "QListView::item{height:22px;padding-left:4px;border-bottom:1px solid rgba(255,255,255,.12);}"
+        f"QListView::item:selected{{background:{_hex_lighten(ba,.4)};}}"
+        f"QListView::item:selected:active{{background:{_hex_lighten(ba,.4)};}}"
+        f"QListView::item:hover{{background:{_hex_lighten(ba,.22)};}}"
+        "QListView::item:focus{outline:none;}"
+        + _sc(_hex_darken(ba, .3), h_act))
+    _SS_PANEL['focused'] = (
+        f"QListView{{background:{bs};border:1px solid {h_foc};border-top:none;"
+        f"border-radius:0 0 3px 3px;color:{_hex_lighten(txt,.25)};{_fam}}}"
+        "QListView::item{height:22px;padding-left:4px;border-bottom:1px solid rgba(180,230,240,.10);}"
+        f"QListView::item:selected{{background:{_hex_lighten(bs,.45)};}}"
+        f"QListView::item:selected:active{{background:{_hex_lighten(bs,.45)};}}"
+        f"QListView::item:hover{{background:{_hex_lighten(bs,.25)};}}"
+        "QListView::item:focus{outline:none;}"
+        + _sc(_hex_darken(bs, .3), h_foc))
+    _SS_PANEL['hdr_active']  = f"background:{h_act};border-radius:3px 3px 0 0;"
+    _SS_PANEL['hdr_focused'] = f"background:{h_foc};border-radius:3px 3px 0 0;"
+
+_rebuild_panel_ss()
+
 PANEL_HEADERS = [
     '#002d6b', '#002d6b', '#002d6b',
     '#002d6b', '#002d6b', '#002d6b',
@@ -2468,8 +2539,8 @@ class SongDelegate(QStyledItemDelegate):
 
         if playing:
             painter.save()
-            painter.fillRect(option.rect, QColor('#0a2a14'))
-            painter.setPen(QColor('#00dd55'))
+            painter.fillRect(option.rect, QColor(_hex_darken(PLAYLIST_COLORS['playing_text'], .82)))
+            painter.setPen(QColor(PLAYLIST_COLORS['playing_text']))
             font = option.font
             font.setBold(True)
             painter.setFont(font)
@@ -2860,66 +2931,14 @@ class PlaylistPanel(QWidget):
     sig_cue   = pyqtSignal(str)
     sig_focus = pyqtSignal(str)
 
-    # Pre-computed list stylesheets — built once, reused forever
-    _SS_INACTIVE = (
-        "QListView{background:#111827;border:1px solid #1e3a5f;border-top:none;"
-        "border-radius:0 0 3px 3px;color:#d1d5db;"
-        "font-family:'Roboto','DejaVu Sans','Arial',sans-serif;"
-        "font-size:15px;font-weight:bold;outline:none;}"
-        "QListView::item{height:22px;padding-left:4px;"
-        "border-bottom:1px solid rgba(255,255,255,.06);}"
-        "QListView::item:selected{background:#1e3a5f;}"
-        "QListView::item:selected:active{background:#1e3a5f;}"
-        "QListView::item:hover{background:#1a2d47;}"
-        "QListView::item:focus{outline:none;}"
-        "QScrollBar:vertical{background:#0d1525;width:12px;border-radius:4px;margin:2px;}"
-        "QScrollBar::handle:vertical{background:#1464b4;border-radius:4px;min-height:24px;}"
-        "QScrollBar::handle:vertical:hover{background:#1e90ff;}"
-        "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
-    )
-    _SS_ACTIVE = (
-        "QListView{background:#0d3a7a;border:1px solid #1565c0;border-top:none;"
-        "border-radius:0 0 3px 3px;color:#ffffff;"
-        "font-family:'Roboto','DejaVu Sans','Arial',sans-serif;"
-        "font-size:15px;font-weight:bold;outline:none;}"
-        "QListView::item{height:22px;padding-left:4px;"
-        "border-bottom:1px solid rgba(255,255,255,.12);}"
-        "QListView::item:selected{background:#1976d2;}"
-        "QListView::item:selected:active{background:#1976d2;}"
-        "QListView::item:hover{background:#1565c0;}"
-        "QListView::item:focus{outline:none;}"
-        "QScrollBar:vertical{background:#0a2a5e;width:12px;border-radius:4px;margin:2px;}"
-        "QScrollBar::handle:vertical{background:#1878d4;border-radius:4px;min-height:24px;}"
-        "QScrollBar::handle:vertical:hover{background:#1e90ff;}"
-        "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
-    )
-    _SS_FOCUSED = (
-        "QListView{background:#0d2a30;border:1px solid #1a6070;border-top:none;"
-        "border-radius:0 0 3px 3px;color:#e0f4f8;"
-        "font-family:'Roboto','DejaVu Sans','Arial',sans-serif;"
-        "font-size:15px;font-weight:bold;outline:none;}"
-        "QListView::item{height:22px;padding-left:4px;"
-        "border-bottom:1px solid rgba(180,230,240,.10);}"
-        "QListView::item:selected{background:#1a5a6a;}"
-        "QListView::item:selected:active{background:#1a5a6a;}"
-        "QListView::item:hover{background:#143a44;}"
-        "QListView::item:focus{outline:none;}"
-        "QScrollBar:vertical{background:#0a1e24;width:12px;border-radius:4px;margin:2px;}"
-        "QScrollBar::handle:vertical{background:#1a6070;border-radius:4px;min-height:24px;}"
-        "QScrollBar::handle:vertical:hover{background:#1e90ff;}"
-        "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
-    )
-    _HDR_ACTIVE  = "background:#1565c0;border-radius:3px 3px 0 0;"
-    _HDR_FOCUSED = "background:#1a6070;border-radius:3px 3px 0 0;"
-
     def __init__(self, name: str, color: str, parent=None):
         super().__init__(parent)
         self._name         = name
         self._default_name = name
         self._color        = color
         self._repeat = 0   # 0=off  1=repeat one  2=repeat all
-        self._style_state  = None   # tracks current visual state to skip redundant setStyleSheet
-        self._hdr_inactive = f"background:{color};border-radius:3px 3px 0 0;"
+        self._style_state  = None
+        self._hdr_inactive = f"background:{PLAYLIST_COLORS['header']};border-radius:3px 3px 0 0;"
         self.setAcceptDrops(True)
         self._build()
 
@@ -2932,13 +2951,13 @@ class PlaylistPanel(QWidget):
         hdr = QWidget()
         self._hdr = hdr
         hdr.setFixedHeight(30)
-        hdr.setStyleSheet(f"background:{self._color}; border-radius:5px 5px 0 0;")
+        hdr.setStyleSheet(self._hdr_inactive)
         hl = QHBoxLayout(hdr)
         hl.setContentsMargins(8, 0, 4, 0)
         hl.setSpacing(3)
 
         self._lbl = QLabel(self._name.upper())
-        self._lbl.setStyleSheet("color:white; font-weight:bold; font-size:15px; font-family:'Roboto','DejaVu Sans','Arial',sans-serif; letter-spacing:1px;")
+        self._lbl.setStyleSheet(f"color:{PLAYLIST_COLORS['header_text']}; font-weight:bold; font-size:15px; font-family:'Roboto','DejaVu Sans','Arial',sans-serif; letter-spacing:1px;")
         self._lbl.mouseDoubleClickEvent = lambda _: self._rename()
         self._lbl.setCursor(Qt.CursorShape.IBeamCursor)
         self._lbl.setToolTip('Duplo clique para renomear')
@@ -2953,6 +2972,7 @@ class PlaylistPanel(QWidget):
         self._apply_repeat_style()
         hl.addWidget(self._btn_repeat)
 
+        self._hdr_action_btns: list[QPushButton] = []
         for text, tip, fn in [
             ('✎', 'Renomear playlist',  self._rename),
             ('+', 'Adicionar músicas',  self._add_files),
@@ -2963,20 +2983,18 @@ class PlaylistPanel(QWidget):
             b.setToolTip(tip)
             b.setFixedSize(20, 20)
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            b.setStyleSheet("""
-                QPushButton{background:rgba(255,255,255,.12);color:white;border:none;
-                             border-radius:3px;font-size:13px;}
-                QPushButton:hover{background:rgba(255,255,255,.28);}
-            """)
+            self._apply_hdr_btn_style(b)
             b.clicked.connect(fn)
             hl.addWidget(b)
+            self._hdr_action_btns.append(b)
 
         layout.addWidget(hdr)
 
         # ── sub-header: count + filter ────────────────────────────────────
         subhdr = QWidget()
+        self._subhdr = subhdr
         subhdr.setFixedHeight(30)
-        subhdr.setStyleSheet(f"background:{self._darker(self._color)};")
+        subhdr.setStyleSheet(f"background:{self._darker(PLAYLIST_COLORS['header'])};")
         shl = QHBoxLayout(subhdr)
         shl.setContentsMargins(6, 0, 4, 0)
         shl.setSpacing(4)
@@ -3080,32 +3098,54 @@ class PlaylistPanel(QWidget):
         self._list.keyPressEvent = self._list_key_press
         layout.addWidget(self._list)
 
+    def _apply_hdr_btn_style(self, btn: QPushButton) -> None:
+        btn.setStyleSheet(
+            f"QPushButton{{background:rgba(255,255,255,.12);color:{PLAYLIST_COLORS['header_text']};"
+            "border:none;border-radius:3px;font-size:13px;}"
+            "QPushButton:hover{background:rgba(255,255,255,.28);}"
+        )
+
     def _apply_list_style(self, active):
-        """Kept for compatibility; prefer set_active/set_focused which check state first."""
         if active == 'focused':
-            self._list.setStyleSheet(self._SS_FOCUSED)
+            self._list.setStyleSheet(_SS_PANEL['focused'])
         elif active:
-            self._list.setStyleSheet(self._SS_ACTIVE)
+            self._list.setStyleSheet(_SS_PANEL['active'])
         else:
-            self._list.setStyleSheet(self._SS_INACTIVE)
+            self._list.setStyleSheet(_SS_PANEL['inactive'])
 
     def set_active(self, active: bool):
         new_state = 'active' if active else 'inactive'
-        hdr_ss    = self._HDR_ACTIVE if active else self._hdr_inactive
-        list_ss   = self._SS_ACTIVE  if active else self._SS_INACTIVE
+        hdr_ss    = _SS_PANEL['hdr_active'] if active else self._hdr_inactive
+        list_ss   = _SS_PANEL['active']     if active else _SS_PANEL['inactive']
         if self._style_state == new_state:
-            return  # already in this state — skip expensive setStyleSheet
+            return
         self._style_state = new_state
         self._list.setStyleSheet(list_ss)
         self._hdr.setStyleSheet(hdr_ss)
 
     def set_focused(self):
-        """Estado de seleção via teclado/clique — tom teal, diferente do azul de tocando."""
         if self._style_state == 'focused':
             return
         self._style_state = 'focused'
-        self._list.setStyleSheet(self._SS_FOCUSED)
-        self._hdr.setStyleSheet(self._HDR_FOCUSED)
+        self._list.setStyleSheet(_SS_PANEL['focused'])
+        self._hdr.setStyleSheet(_SS_PANEL['hdr_focused'])
+
+    def refresh_styles(self) -> None:
+        self._hdr_inactive = f"background:{PLAYLIST_COLORS['header']};border-radius:3px 3px 0 0;"
+        self._subhdr.setStyleSheet(f"background:{self._darker(PLAYLIST_COLORS['header'])};")
+        self._lbl.setStyleSheet(
+            f"color:{PLAYLIST_COLORS['header_text']}; font-weight:bold; font-size:15px; "
+            "font-family:'Roboto','DejaVu Sans','Arial',sans-serif; letter-spacing:1px;")
+        for btn in self._hdr_action_btns:
+            self._apply_hdr_btn_style(btn)
+        old = self._style_state
+        self._style_state = None
+        if old == 'active':
+            self.set_active(True)
+        elif old == 'focused':
+            self.set_focused()
+        else:
+            self.set_active(False)
 
     def _list_key_press(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
@@ -4259,6 +4299,119 @@ class ShortcutsDialog(QDialog):
         root.addWidget(btn_close, alignment=Qt.AlignmentFlag.AlignRight)
 
 
+class ColorsDialog(QDialog):
+    _TOKENS = [
+        ('header',         'Cabeçalho da playlist'),
+        ('header_text',    'Texto e botões do cabeçalho'),
+        ('body_normal',    'Corpo — estado normal'),
+        ('body_selecting', 'Corpo — em foco / selecionando'),
+        ('body_active',    'Corpo — ativo (tocando)'),
+        ('item_sel',       'Item selecionado na lista'),
+        ('item_text',      'Texto das músicas'),
+        ('item_hover',     'Hover da música'),
+        ('playing_text',   'Música em reprodução'),
+    ]
+
+    def __init__(self, get_panels_fn, db, parent=None):
+        super().__init__(parent)
+        self._get_panels = get_panels_fn
+        self._db = db
+        self._work = dict(PLAYLIST_COLORS)
+        self.setWindowTitle('Personalizar Cores')
+        self.setModal(True)
+        self.setMinimumWidth(380)
+        self.setStyleSheet(f"""
+            QDialog{{background:{C['bg']};color:{C['text']};}}
+            QLabel{{color:{C['text']};}}
+        """)
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+        root.setContentsMargins(24, 20, 24, 20)
+
+        title = QLabel('PERSONALIZAR CORES DAS PLAYLISTS')
+        title.setStyleSheet(f"font-size:13px;font-weight:bold;color:{C['accent_lt']};letter-spacing:2px;")
+        root.addWidget(title)
+
+        sep = QWidget(); sep.setFixedHeight(1)
+        sep.setStyleSheet(f"background:{C['border2']};")
+        root.addWidget(sep)
+        root.addSpacing(4)
+
+        self._swatches: dict[str, QPushButton] = {}
+        for key, label in self._TOKENS:
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            swatch = QPushButton()
+            swatch.setFixedSize(38, 24)
+            swatch.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            swatch.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._set_swatch(swatch, self._work[key])
+            swatch.clicked.connect(lambda _, k=key: self._pick(k))
+            self._swatches[key] = swatch
+            lbl = QLabel(label)
+            lbl.setStyleSheet(f"color:{C['text']};font-size:12px;")
+            row.addWidget(swatch)
+            row.addWidget(lbl, 1)
+            root.addLayout(row)
+
+        root.addSpacing(8)
+        btn_row = QHBoxLayout(); btn_row.setSpacing(8)
+
+        btn_reset = QPushButton('Restaurar padrão')
+        btn_reset.setFixedHeight(32)
+        btn_reset.setStyleSheet(f"""
+            QPushButton{{background:{C['panel2']};color:{C['text_dim']};
+                border:1px solid {C['border2']};border-radius:5px;
+                font-size:11px;font-weight:bold;padding:0 16px;}}
+            QPushButton:hover{{background:{C['hover']};color:{C['text']};}}
+        """)
+        btn_reset.clicked.connect(self._reset)
+
+        btn_close = QPushButton('Fechar')
+        btn_close.setFixedHeight(32)
+        btn_close.setStyleSheet(f"""
+            QPushButton{{background:{C['panel2']};color:{C['text']};
+                border:1px solid {C['border2']};border-radius:5px;
+                font-size:11px;font-weight:bold;padding:0 20px;}}
+            QPushButton:hover{{background:{C['hover']};color:{C['accent_lt']};
+                border-color:{C['accent_lt']};}}
+        """)
+        btn_close.clicked.connect(self.accept)
+
+        btn_row.addWidget(btn_reset)
+        btn_row.addStretch()
+        btn_row.addWidget(btn_close)
+        root.addLayout(btn_row)
+
+    @staticmethod
+    def _set_swatch(btn: QPushButton, color: str) -> None:
+        btn.setStyleSheet(
+            f"QPushButton{{background:{color};border:2px solid #555;border-radius:4px;}}"
+            "QPushButton:hover{border-color:#aaa;}"
+        )
+
+    def _pick(self, key: str) -> None:
+        from PyQt6.QtWidgets import QColorDialog
+        color = QColorDialog.getColor(QColor(self._work[key]), self, 'Escolher cor')
+        if color.isValid():
+            self._work[key] = color.name()
+            self._set_swatch(self._swatches[key], color.name())
+            self._apply_live()
+
+    def _apply_live(self) -> None:
+        PLAYLIST_COLORS.update(self._work)
+        _rebuild_panel_ss()
+        for p in self._get_panels():
+            p.refresh_styles()
+        self._db.set_setting('playlist_colors', json.dumps(self._work))
+
+    def _reset(self) -> None:
+        self._work = dict(PLAYLIST_COLORS_DEFAULT)
+        for key, _ in self._TOKENS:
+            self._set_swatch(self._swatches[key], self._work[key])
+        self._apply_live()
+
+
 class LayoutDialog(QDialog):
     GROUPS = [
         ('1 LINHA',  [(2, 1), (3, 1), (4, 1)]),
@@ -5170,7 +5323,7 @@ class MainWindow(QMainWindow):
 
         sl.addStretch()
 
-        # Botão de atalhos
+        # Botões de utilidade
         _small_btn_style = f"""
             QPushButton{{background:{C['panel']};color:{C['text_dim']};
                 border:1px solid {C['border2']};border-radius:4px;
@@ -5178,6 +5331,15 @@ class MainWindow(QMainWindow):
             QPushButton:hover{{background:{C['hover']};color:{C['text']};
                 border-color:{C['accent_lt']};}}
         """
+        btn_colors = QPushButton('CORES')
+        btn_colors.setFixedSize(52, 28)
+        btn_colors.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_colors.setStyleSheet(_small_btn_style)
+        btn_colors.clicked.connect(lambda: ColorsDialog(self._get_all_panels, DB, self).exec())
+        sl.addWidget(btn_colors)
+
+        sl.addSpacing(4)
+
         btn_shortcuts = QPushButton('ATALHOS')
         btn_shortcuts.setFixedSize(52, 28)
         btn_shortcuts.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -5659,6 +5821,12 @@ class MainWindow(QMainWindow):
 
         self._stack.setCurrentIndex(cur_idx)
         self._update_tab_btns(cur_idx)
+
+    def _get_all_panels(self) -> list:
+        panels = []
+        for page in self._pages:
+            panels.extend(page.get_panels())
+        return panels
 
     def _open_layout_dialog(self):
         dlg = LayoutDialog(self._grid_cols, self._grid_rows, parent=self)
@@ -6181,6 +6349,17 @@ class MainWindow(QMainWindow):
         try:
             # ── settings ───────────────────────────────────────────────────
             settings = DB.get_settings()
+
+            # ── playlist colors ─────────────────────────────────────────────
+            colors_raw = settings.get('playlist_colors', '')
+            if colors_raw:
+                try:
+                    saved = json.loads(colors_raw)
+                    PLAYLIST_COLORS.update({k: v for k, v in saved.items() if k in PLAYLIST_COLORS})
+                    _rebuild_panel_ss()
+                except Exception:
+                    pass
+
             self._main_device  = settings.get('main_device', '')
             self._cue_device   = settings.get('cue_device', '')
             self._music_folder = settings.get('music_folder', '')
