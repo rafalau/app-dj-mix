@@ -415,7 +415,9 @@ PLAYLIST_COLORS_DEFAULT: dict[str, str] = {
     'item_sel':      '#1e3a5f',
     'item_text':     '#d1d5db',
     'item_hover':    '#1a2d47',
-    'playing_bg':    '#0a2a14',
+    'played_bg':     '#1a1a2a',
+    'played_text':   '#5a6a8a',
+    'playing_bg':    '#0d3d18',
     'playing_text':  '#00dd55',
 }
 PLAYLIST_COLORS: dict[str, str] = dict(PLAYLIST_COLORS_DEFAULT)
@@ -2575,14 +2577,16 @@ class SongDelegate(QStyledItemDelegate):
             painter.save()
             selected  = bool(option.state & QStyle.StateFlag.State_Selected)
             mouseover = bool(option.state & QStyle.StateFlag.State_MouseOver)
+            pb = PLAYLIST_COLORS['played_bg']
             if selected:
-                bg = QColor('#2a2a4a')
+                bg = QColor(_hex_lighten(pb, .20))
             elif mouseover:
-                bg = QColor('#222238')
+                bg = QColor(_hex_lighten(pb, .10))
             else:
-                bg = QColor('#1a1a2a')
+                bg = QColor(pb)
             painter.fillRect(option.rect, bg)
-            painter.setPen(QColor('#7a8aaa') if (selected or mouseover) else QColor('#5a6a8a'))
+            pt = PLAYLIST_COLORS['played_text']
+            painter.setPen(QColor(_hex_lighten(pt, .20)) if (selected or mouseover) else QColor(pt))
             right_pad = 50 if has_cues else 4
             painter.drawText(
                 option.rect.adjusted(8, 0, -right_pad, 0),
@@ -4310,6 +4314,8 @@ class ColorsDialog(QDialog):
         ('item_sel',       'Item selecionado na lista'),
         ('item_text',      'Texto das músicas'),
         ('item_hover',     'Hover da música'),
+        ('played_bg',      'Fundo de música já tocada'),
+        ('played_text',    'Texto de música já tocada'),
         ('playing_bg',     'Fundo da música em reprodução'),
         ('playing_text',   'Texto da música em reprodução'),
     ]
