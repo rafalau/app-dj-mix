@@ -1,18 +1,22 @@
 # djmix_windows.spec — PyInstaller spec para DJ Mix Player (Windows)
 # Para buildar: pyinstaller djmix_windows.spec
 
+from PyInstaller.utils.hooks import collect_all
+
 block_cipher = None
+
+av_datas, av_binaries, av_hiddenimports = collect_all('av')
 
 a = Analysis(
     ['main.py'],
     pathex=[],
-    binaries=[],
+    binaries=[] + av_binaries,
     datas=[
         ('fonts',      'fonts'),
         ('assets',     'assets'),
         ('version.py', '.'),
         ('updater.py', '.'),
-    ],
+    ] + av_datas,
     hiddenimports=[
         'sounddevice',
         'soundfile',
@@ -34,7 +38,7 @@ a = Analysis(
         'urllib.request',
         'version',
         'updater',
-    ],
+    ] + av_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
