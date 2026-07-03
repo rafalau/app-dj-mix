@@ -4306,18 +4306,18 @@ class ShortcutsDialog(QDialog):
 
 class ColorsDialog(QDialog):
     _TOKENS = [
-        ('header',         'Cabeçalho da playlist'),
-        ('header_text',    'Texto e botões do cabeçalho'),
-        ('body_normal',    'Corpo — estado normal'),
-        ('body_selecting', 'Corpo — em foco / selecionando'),
-        ('body_active',    'Corpo — ativo (tocando)'),
-        ('item_sel',       'Item selecionado na lista'),
-        ('item_text',      'Texto das músicas'),
-        ('item_hover',     'Hover da música'),
-        ('played_bg',      'Fundo de música já tocada'),
-        ('played_text',    'Texto de música já tocada'),
-        ('playing_bg',     'Fundo da música em reprodução'),
-        ('playing_text',   'Texto da música em reprodução'),
+        ('header',         'Barra do título da playlist'),
+        ('header_text',    'Texto e ícones da barra do título'),
+        ('body_normal',    'Fundo da lista de músicas'),
+        ('body_selecting', 'Fundo quando a playlist está selecionada'),
+        ('body_active',    'Fundo quando está tocando desta playlist'),
+        ('item_sel',       'Música clicada / selecionada'),
+        ('item_text',      'Cor do nome das músicas'),
+        ('item_hover',     'Música sob o cursor do mouse'),
+        ('played_bg',      'Fundo de música já reproduzida'),
+        ('played_text',    'Nome de música já reproduzida'),
+        ('playing_bg',     'Fundo da música tocando agora'),
+        ('playing_text',   'Nome da música tocando agora'),
     ]
 
     def __init__(self, get_panels_fn, db, parent=None):
