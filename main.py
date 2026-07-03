@@ -4215,28 +4215,30 @@ class LayoutPickerBtn(QPushButton):
 
 
 class ShortcutsDialog(QDialog):
-    _SHORTCUTS = [
+    _COL1 = [
         ('PLAYER PRINCIPAL', [
             ('Espaço',          'Play / Pause'),
             ('←  →',            'Retroceder / Avançar 2s'),
             ('F1 – F5',         'Acionar CUE 1–5'),
             ('Ctrl+F',          'Buscar música'),
         ]),
+        ('SONOPLASTIA (JANELA CUE)', [
+            ('Espaço',          'Play / Pause'),
+            ('←  →',            'Retroceder / Avançar 2s'),
+            ('F1 – F5',         'Definir / ir para CUE 1–5'),
+        ]),
+    ]
+    _COL2 = [
         ('PLAYLISTS  (aba atual)', [
             ('Ctrl+1 – Ctrl+9', 'Focar playlist 1–9'),
             ('Ctrl+Alt+0',      'Focar playlist 10'),
             ('Ctrl+Alt+1',      'Focar playlist 11'),
             ('Ctrl+Alt+2',      'Focar playlist 12'),
-            ('↑  ↓',            'Navegar nas músicas (playlist ativa)'),
+            ('↑  ↓',            'Navegar nas músicas'),
             ('Enter',           'Tocar música selecionada'),
         ]),
         ('ABAS', [
             ('Alt+1 – Alt+8',   'Mudar para aba 1–8'),
-        ]),
-        ('SONOPLASTIA (CUE)', [
-            ('Espaço',          'Play / Pause'),
-            ('←  →',            'Retroceder / Avançar 2s'),
-            ('F1 – F5',         'Definir / ir para CUE 1–5'),
         ]),
     ]
 
@@ -4244,55 +4246,61 @@ class ShortcutsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle('Atalhos do Teclado')
         self.setModal(True)
-        self.setMinimumWidth(480)
         self.setStyleSheet(f"""
             QDialog{{background:{C['bg']};color:{C['text']};}}
             QLabel{{color:{C['text']};}}
         """)
         root = QVBoxLayout(self)
-        root.setSpacing(16)
-        root.setContentsMargins(24, 20, 24, 20)
+        root.setSpacing(8)
+        root.setContentsMargins(20, 16, 20, 16)
 
         title = QLabel('ATALHOS DO TECLADO')
-        title.setStyleSheet(f"font-size:14px;font-weight:bold;color:{C['accent_lt']};letter-spacing:2px;")
+        title.setStyleSheet(f"font-size:13px;font-weight:bold;color:{C['accent_lt']};letter-spacing:2px;")
         root.addWidget(title)
 
         sep = QWidget(); sep.setFixedHeight(1)
         sep.setStyleSheet(f"background:{C['border2']};")
         root.addWidget(sep)
+        root.addSpacing(2)
 
-        for group_name, shortcuts in self._SHORTCUTS:
-            grp_lbl = QLabel(group_name)
-            grp_lbl.setStyleSheet(
-                f"font-size:10px;font-weight:bold;color:{C['text_dim']};"
-                f"letter-spacing:1px;margin-top:6px;"
-            )
-            root.addWidget(grp_lbl)
+        cols = QHBoxLayout()
+        cols.setSpacing(20)
 
-            for key, desc in shortcuts:
-                row = QHBoxLayout()
-                row.setSpacing(12)
+        key_ss = (f"background:{C['panel2']};color:{C['accent_lt']};"
+                  f"border:1px solid {C['border2']};border-radius:4px;"
+                  "font-size:10px;font-weight:bold;font-family:monospace;"
+                  "padding:2px 6px;")
+        grp_ss = (f"font-size:9px;font-weight:bold;color:{C['text_dim']};"
+                  "letter-spacing:1px;margin-top:4px;")
+        desc_ss = f"font-size:11px;color:{C['text']};"
 
-                key_lbl = QLabel(key)
-                key_lbl.setFixedWidth(155)
-                key_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                key_lbl.setStyleSheet(f"""
-                    background:{C['panel2']};color:{C['accent_lt']};
-                    border:1px solid {C['border2']};border-radius:4px;
-                    font-size:11px;font-weight:bold;font-family:monospace;
-                    padding:3px 8px;
-                """)
+        for col_groups in (self._COL1, self._COL2):
+            col = QVBoxLayout()
+            col.setSpacing(4)
+            for group_name, shortcuts in col_groups:
+                grp_lbl = QLabel(group_name)
+                grp_lbl.setStyleSheet(grp_ss)
+                col.addWidget(grp_lbl)
+                for key, desc in shortcuts:
+                    row = QHBoxLayout()
+                    row.setSpacing(8)
+                    key_lbl = QLabel(key)
+                    key_lbl.setFixedWidth(130)
+                    key_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    key_lbl.setStyleSheet(key_ss)
+                    desc_lbl = QLabel(desc)
+                    desc_lbl.setStyleSheet(desc_ss)
+                    row.addWidget(key_lbl)
+                    row.addWidget(desc_lbl, 1)
+                    col.addLayout(row)
+            col.addStretch()
+            cols.addLayout(col, 1)
 
-                desc_lbl = QLabel(desc)
-                desc_lbl.setStyleSheet(f"font-size:12px;color:{C['text']};")
-
-                row.addWidget(key_lbl)
-                row.addWidget(desc_lbl, 1)
-                root.addLayout(row)
-
+        root.addLayout(cols)
         root.addSpacing(4)
+
         btn_close = QPushButton('Fechar')
-        btn_close.setFixedHeight(32)
+        btn_close.setFixedHeight(30)
         btn_close.setStyleSheet(f"""
             QPushButton{{background:{C['panel2']};color:{C['text']};
                 border:1px solid {C['border2']};border-radius:5px;
