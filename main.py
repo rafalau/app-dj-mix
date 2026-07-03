@@ -415,6 +415,7 @@ PLAYLIST_COLORS_DEFAULT: dict[str, str] = {
     'item_sel':      '#1e3a5f',
     'item_text':     '#d1d5db',
     'item_hover':    '#1a2d47',
+    'playing_bg':    '#0a2a14',
     'playing_text':  '#00dd55',
 }
 PLAYLIST_COLORS: dict[str, str] = dict(PLAYLIST_COLORS_DEFAULT)
@@ -2539,7 +2540,7 @@ class SongDelegate(QStyledItemDelegate):
 
         if playing:
             painter.save()
-            painter.fillRect(option.rect, QColor(_hex_darken(PLAYLIST_COLORS['playing_text'], .82)))
+            painter.fillRect(option.rect, QColor(PLAYLIST_COLORS['playing_bg']))
             painter.setPen(QColor(PLAYLIST_COLORS['playing_text']))
             font = option.font
             font.setBold(True)
@@ -4309,7 +4310,8 @@ class ColorsDialog(QDialog):
         ('item_sel',       'Item selecionado na lista'),
         ('item_text',      'Texto das músicas'),
         ('item_hover',     'Hover da música'),
-        ('playing_text',   'Música em reprodução'),
+        ('playing_bg',     'Fundo da música em reprodução'),
+        ('playing_text',   'Texto da música em reprodução'),
     ]
 
     def __init__(self, get_panels_fn, db, parent=None):
