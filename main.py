@@ -1015,6 +1015,7 @@ class AudioEngine(QObject):
         self._device     = None    # None = dispositivo padrão do sistema
         self._vu_l       = 0.0
         self._vu_r       = 0.0
+        self._vu_decay_ticks = 0
 
         self._pw_node     = None   # PipeWire/PA sink name para roteamento
         self._pa_port     = None   # PA port name (Flatpak: troca porta ativa)
@@ -1302,6 +1303,7 @@ class AudioEngine(QObject):
             self._decay_vu()
 
     def _animate_vu(self):
+        self._vu_decay_ticks = 0
         t = time.time()
         base = 0.55 + 0.30 * abs(
             0.5 * (1 + math.sin(t * 4.1)) *
@@ -1312,9 +1314,17 @@ class AudioEngine(QObject):
         self.sig_vu.emit(self._vu_l, self._vu_r)
 
     def _decay_vu(self):
+        # Continua emitindo por um tempo mesmo depois do nível zerar, pra dar
+        # tempo do "pico" (peak-hold) do VU — que decai mais devagar e
+        # independente — também chegar até o zero, em vez de travar no meio.
+        self._vu_decay_ticks += 1
         if self._vu_l > 0.001 or self._vu_r > 0.001:
             self._vu_l *= 0.82
             self._vu_r *= 0.82
+        else:
+            self._vu_l = 0.0
+            self._vu_r = 0.0
+        if self._vu_decay_ticks <= 150:
             self.sig_vu.emit(self._vu_l, self._vu_r)
 
 
