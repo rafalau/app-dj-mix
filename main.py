@@ -4353,7 +4353,10 @@ class LayoutPickerBtn(QPushButton):
     def _apply_style(self):
         checked = self.isChecked()
         border  = f"2px solid {C['accent']}" if checked else f"1px solid {C['border2']}"
-        bg      = '#0c1e14' if checked else C['panel']
+        if checked:
+            bg = '#e3f7ea' if THEME_IS_LIGHT else '#0c1e14'
+        else:
+            bg = C['panel']
         hover   = '' if checked else (
             f"QPushButton:hover {{ background: {C['hover']};"
             f" border: 1px solid {C['accent_lt']}; }}")
@@ -4373,18 +4376,28 @@ class LayoutPickerBtn(QPushButton):
         checked = self.isChecked()
 
         # ── canvas da grade ────────────────────────────────────────────
-        cx = self.PAD
+        # Usa a largura REAL do widget (self.width()), não a constante BW —
+        # o botão renderiza mais largo do que BW assume (confirmado num
+        # print: sobra bem mais espaço à direita do canvas que à esquerda),
+        # então desenhar com base em BW deixa o conteúdo fixo à esquerda
+        # com a folga toda do lado direito.
+        bw = self.width()
+        cw = bw - self.PAD * 2 - 16
+        cx = (bw - cw) // 2
         cy = self.PAD
-        cw = self.BW - self.PAD * 2
         ch = self.BH - self.PAD * 2 - self.LBL_H
 
-        # fundo do canvas
+        # fundo do canvas — segue o tema, não fica escuro fixo dentro de um
+        # botão claro
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor('#0e1720'))
+        p.setBrush(QColor(C['panel2'] if THEME_IS_LIGHT else '#0e1720'))
         p.drawRoundedRect(cx, cy, cw, ch, 5, 5)
 
         # células
-        cell_color = QColor('#00cc55') if checked else QColor('#2e4860')
+        if checked:
+            cell_color = QColor('#00cc55')
+        else:
+            cell_color = QColor(C['border2'] if THEME_IS_LIGHT else '#2e4860')
         cell_w = cw / self._cols
         cell_h = ch / self._rows
 
@@ -4404,7 +4417,7 @@ class LayoutPickerBtn(QPushButton):
         p.setPen(QColor(C['accent'] if checked else C['text_dim']))
         font = QFont('Roboto', 9, QFont.Weight.Bold if checked else QFont.Weight.Normal)
         p.setFont(font)
-        p.drawText(0, lbl_y, self.BW, self.LBL_H,
+        p.drawText(0, lbl_y, bw, self.LBL_H,
                    Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
                    f'{self._cols} × {self._rows}')
         p.end()
