@@ -548,8 +548,10 @@ def _rebuild_panel_ss() -> None:
         f"QListView{{background:{bn};border:1px solid {sel};border-top:none;"
         f"border-radius:0 0 3px 3px;color:{txt};{_fam}}}"
         "QListView::item{height:22px;padding-left:4px;border-bottom:1px solid rgba(255,255,255,.06);}"
-        f"QListView::item:selected{{background:{sel};}}"
-        f"QListView::item:selected:active{{background:{sel};}}"
+        # cor do texto explícita — sem isso o Qt usa o branco padrão do tema do SO
+        # pro item selecionado, que fica ilegível num fundo claro
+        f"QListView::item:selected{{background:{sel};color:{txt};}}"
+        f"QListView::item:selected:active{{background:{sel};color:{txt};}}"
         f"QListView::item:hover{{background:{hov};}}"
         "QListView::item:focus{outline:none;}"
         + _sc(_hex_darken(bn, .3), h))
@@ -557,8 +559,8 @@ def _rebuild_panel_ss() -> None:
         f"QListView{{background:{ba};border:1px solid {h_act};border-top:none;"
         f"border-radius:0 0 3px 3px;color:{ht};{_fam}}}"
         "QListView::item{height:22px;padding-left:4px;border-bottom:1px solid rgba(255,255,255,.12);}"
-        f"QListView::item:selected{{background:{_hex_emphasize(ba,.4)};}}"
-        f"QListView::item:selected:active{{background:{_hex_emphasize(ba,.4)};}}"
+        f"QListView::item:selected{{background:{_hex_emphasize(ba,.4)};color:{ht};}}"
+        f"QListView::item:selected:active{{background:{_hex_emphasize(ba,.4)};color:{ht};}}"
         f"QListView::item:hover{{background:{_hex_emphasize(ba,.22)};}}"
         "QListView::item:focus{outline:none;}"
         + _sc(_hex_darken(ba, .3), h_act))
@@ -566,8 +568,8 @@ def _rebuild_panel_ss() -> None:
         f"QListView{{background:{bs};border:1px solid {h_foc};border-top:none;"
         f"border-radius:0 0 3px 3px;color:{_hex_emphasize(txt,.25)};{_fam}}}"
         "QListView::item{height:22px;padding-left:4px;border-bottom:1px solid rgba(180,230,240,.10);}"
-        f"QListView::item:selected{{background:{_hex_emphasize(bs,.45)};}}"
-        f"QListView::item:selected:active{{background:{_hex_emphasize(bs,.45)};}}"
+        f"QListView::item:selected{{background:{_hex_emphasize(bs,.45)};color:{_hex_emphasize(txt,.25)};}}"
+        f"QListView::item:selected:active{{background:{_hex_emphasize(bs,.45)};color:{_hex_emphasize(txt,.25)};}}"
         f"QListView::item:hover{{background:{_hex_emphasize(bs,.25)};}}"
         "QListView::item:focus{outline:none;}"
         + _sc(_hex_darken(bs, .3), h_foc))
@@ -2281,7 +2283,7 @@ class CueWindow(QDialog):
                     QPushButton{{background:{col};color:white;
                         border:2px solid {clt};border-radius:6px;
                         font-size:11px;font-weight:bold;text-align:center;padding:4px;}}
-                    QPushButton:hover{{background:{clt};border-color:white;}}
+                    QPushButton:hover{{background:{clt};border-color:white;color:#1b1f24;}}
                 """)
 
     def _on_pos(self, frac: float):
@@ -5961,10 +5963,10 @@ class MainWindow(QMainWindow):
             return
         for col, clt in zip(self._CUE_COLORS, self._CUE_COLORS_LT):
             MainWindow._CUE_SS_ON.append(
-                f"QPushButton{{background:{col};color:{clt};border:1px solid {clt};"
+                f"QPushButton{{background:{col};color:#ffffff;border:1px solid {clt};"
                 f"border-radius:5px;font-size:11px;font-weight:bold;"
                 f"letter-spacing:1px;padding:0 10px;min-width:48px;}}"
-                f"QPushButton:hover{{background:{clt};color:white;}}"
+                f"QPushButton:hover{{background:{clt};color:#1b1f24;}}"
             )
         MainWindow._CUE_SS_OFF = (
             f"QPushButton{{background:{C['panel']};color:{C['text_dim']};"
