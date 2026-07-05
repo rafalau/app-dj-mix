@@ -195,6 +195,22 @@ def _flat_icon(kind: str, size: int = 16, color: str = '#ffffff') -> QIcon:
             p.drawEllipse(int(x - size * 0.12), int(size * ky_f - size * 0.12),
                            int(size * 0.24), int(size * 0.24))
 
+    elif kind == 'reset':
+        # seta circular (arco quase completo + ponta de flecha no topo)
+        stroke = QPen(QColor(color), max(1.5, size * 0.14))
+        stroke.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(stroke)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        m = size * 0.14
+        d = size - 2 * m
+        p.drawArc(int(m), int(m), int(d), int(d), 90 * 16, -300 * 16)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color))
+        ax = size * 0.5
+        p.drawPolygon(QPoint(int(ax), int(m - size * 0.08)),
+                       QPoint(int(ax - size * 0.20), int(m + size * 0.16)),
+                       QPoint(int(ax + size * 0.20), int(m + size * 0.16)))
+
     p.end()
     return QIcon(px)
 
@@ -5375,6 +5391,20 @@ class MainWindow(QMainWindow):
         tbl.setContentsMargins(18, 0, 18, 0)
         tbl.setSpacing(14)
 
+        logo = QLabel()
+        logo.setStyleSheet('background:transparent;')
+        _base_path = Path(sys._MEIPASS) if hasattr(sys, '_MEIPASS') else Path(__file__).parent
+        for _name in ('icon_256.png', 'icon_256.ico', 'icon.png', 'icon.ico'):
+            _icon_path = _base_path / 'assets' / _name
+            if _icon_path.exists():
+                logo.setPixmap(QPixmap(str(_icon_path)).scaled(
+                    36, 36, Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation))
+                break
+        tbl.addWidget(logo)
+
+        tbl.addSpacing(16)
+
         _cue_btn_style = f"""
             QPushButton{{
                 background:{C['panel']};
@@ -5439,21 +5469,20 @@ class MainWindow(QMainWindow):
         tbl.addSpacing(8)
 
         # Limpar tocadas button
-        btn_clear_played = QPushButton('  LIMPAR TOCADAS')
-        btn_clear_played.setIcon(_flat_icon('x', 13, '#cccccc'))
+        btn_clear_played = QPushButton('  RESET')
+        btn_clear_played.setIcon(_flat_icon('reset', 13, '#ffaa22'))
         btn_clear_played.setIconSize(QSize(13, 13))
         btn_clear_played.setFixedHeight(34)
         btn_clear_played.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn_clear_played.setToolTip('Limpar o histórico de músicas tocadas em todas as playlists')
         btn_clear_played.setStyleSheet(f"""
             QPushButton{{
-                background:{C['panel2']};color:{C['text']};
-                border:1px solid {C['border2']};border-radius:5px;
+                background:#2a1e08;color:#ffaa22;
+                border:1px solid #664d00;border-radius:5px;
                 font-size:11px;font-weight:bold;letter-spacing:1px;padding:0 14px;
             }}
             QPushButton:hover{{
-                background:{C['hover']};color:{C['accent_lt']};
-                border-color:{C['accent_lt']};
+                background:#352510;border-color:#ffaa22;
             }}
         """)
         btn_clear_played.clicked.connect(self._clear_played)
