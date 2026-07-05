@@ -5,10 +5,12 @@ pip install PyQt6 pygame mutagen sounddevice soundfile
 """
 import sys
 import os
+import io
 import json
 import math
 import time
 import random
+import hashlib
 import threading
 import unicodedata
 import urllib.request
@@ -220,6 +222,28 @@ CUE_POINTS:   dict[str, list] = {}  # path → [frac_or_None] × 5
 CUE_FADEIN:   dict[str, list] = {}  # path → [bool] × 5, True = fade-in ativo
 CUE_DEFAULT_START: dict[str, int] = {}  # path → slot (0-4) de onde tocar por padrão; ausente = do início
 PLAYED_PATHS: set[str]        = set()  # paths que já foram tocados
+
+# path → {'in':0-1, 'out':0-1, 'fade_in':segundos, 'fade_out':segundos} — recorte
+# e fade do trecho de sonoplastia tocado para esse arquivo (ver SFXEngine)
+SFX_TRIM: dict[str, dict] = {}
+SFX_FADE_DEFAULT = 0.25   # fade in/out ligado por padrão; usuário desliga se quiser
+DEFAULT_SFX_TRIM = {'in': 0.0, 'out': 1.0, 'fade_in': SFX_FADE_DEFAULT, 'fade_out': SFX_FADE_DEFAULT}
+
+def get_sfx_trim(path: str) -> dict:
+    if path not in SFX_TRIM:
+        SFX_TRIM[path] = dict(DEFAULT_SFX_TRIM)
+    return SFX_TRIM[path]
+
+def _sfx_trim_is_default(t: dict) -> bool:
+    """Não foi customizado pelo usuário — não precisa persistir no banco."""
+    return (t['in'] <= 0.0 and t['out'] >= 1.0
+            and t['fade_in'] == SFX_FADE_DEFAULT and t['fade_out'] == SFX_FADE_DEFAULT)
+
+def _sfx_trim_needs_processing(t: dict) -> bool:
+    """Precisa gerar áudio recortado/com fade — só falso quando não há recorte
+    nenhum e os dois fades estão desligados de propósito."""
+    return not (t['in'] <= 0.0 and t['out'] >= 1.0
+                and t['fade_in'] <= 0.0 and t['fade_out'] <= 0.0)
 _MUSIC_FOLDER: str            = ''   # pasta padrão para diálogos de arquivo
 
 
@@ -586,6 +610,7 @@ PANEL_HEADERS = [
 
 DATA_FILE = Path.home() / '.djmixplayer' / 'playlists.json'
 DB_FILE   = Path.home() / '.djmixplayer' / 'library.db'
+SFX_CACHE_DIR = Path.home() / '.djmixplayer' / 'sfx_cache'
 
 
 class Database:
@@ -623,6 +648,13 @@ class Database:
     CREATE TABLE IF NOT EXISTS sfx_slots (
         slot     INTEGER PRIMARY KEY CHECK(slot BETWEEN 0 AND 49),
         track_id INTEGER REFERENCES tracks(id)
+    );
+    CREATE TABLE IF NOT EXISTS sfx_trim (
+        track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+        in_frac  REAL DEFAULT 0,
+        out_frac REAL DEFAULT 1,
+        fade_in  REAL DEFAULT 0,
+        fade_out REAL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS played_history (
         track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE
@@ -804,6 +836,30 @@ class Database:
             for path, idx in defaults.items():
                 self._conn.execute(
                     "UPDATE tracks SET default_cue=? WHERE path=?", (idx, path))
+
+    # ── sfx in/out + fade ────────────────────────────────────────────────
+    def load_sfx_trim(self) -> dict[str, dict]:
+        rows = self._conn.execute(
+            "SELECT t.path, st.in_frac, st.out_frac, st.fade_in, st.fade_out "
+            "FROM sfx_trim st JOIN tracks t ON t.id=st.track_id").fetchall()
+        return {path: {'in': i, 'out': o, 'fade_in': fi, 'fade_out': fo}
+                for path, i, o, fi, fo in rows}
+
+    def save_sfx_trim(self, trims: dict[str, dict]) -> None:
+        with self._conn:
+            for path, t in trims.items():
+                if _sfx_trim_is_default(t):
+                    continue
+                track_id = self._conn.execute(
+                    "SELECT id FROM tracks WHERE path=?", (path,)).fetchone()
+                if not track_id:
+                    continue
+                self._conn.execute(
+                    "INSERT INTO sfx_trim(track_id,in_frac,out_frac,fade_in,fade_out) "
+                    "VALUES(?,?,?,?,?) ON CONFLICT(track_id) DO UPDATE SET "
+                    "in_frac=excluded.in_frac, out_frac=excluded.out_frac, "
+                    "fade_in=excluded.fade_in, fade_out=excluded.fade_out",
+                    (track_id[0], t['in'], t['out'], t['fade_in'], t['fade_out']))
 
     # ── sfx slots ──────────────────────────────────────────────────────────
     def load_sfx_slots(self) -> list[str | None]:
@@ -999,6 +1055,57 @@ def _file_mtime(path: str) -> float:
         return os.path.getmtime(path)
     except OSError:
         return 0.0
+
+
+def _sfx_cache_key(path: str, mtime: float, in_frac: float, out_frac: float,
+                    fade_in: float, fade_out: float) -> str:
+    raw = f"{path}|{mtime:.3f}|{in_frac:.6f}|{out_frac:.6f}|{fade_in:.4f}|{fade_out:.4f}"
+    return hashlib.sha1(raw.encode('utf-8')).hexdigest()
+
+
+def _render_sfx_segment(path: str, in_frac: float, out_frac: float,
+                         fade_in: float, fade_out: float) -> bytes:
+    """Lê o arquivo, recorta [in_frac,out_frac] e aplica fade nas bordas.
+    Devolve os bytes de um WAV (mesma taxa nativa do arquivo original)."""
+    import numpy as np
+    data, sr = sf.read(path, dtype='float32', always_2d=True)
+    n = len(data)
+    i0 = int(max(0.0, min(1.0, in_frac)) * n)
+    i1 = int(max(0.0, min(1.0, out_frac)) * n)
+    if i1 <= i0:
+        i0, i1 = 0, n   # intervalo inválido -> toca o arquivo inteiro
+    seg = data[i0:i1].copy()
+    if fade_in > 0:
+        n_fi = min(len(seg), max(1, int(fade_in * sr)))
+        seg[:n_fi] *= np.linspace(0.0, 1.0, n_fi, dtype='float32').reshape(-1, 1)
+    if fade_out > 0:
+        n_fo = min(len(seg), max(1, int(fade_out * sr)))
+        seg[-n_fo:] *= np.linspace(1.0, 0.0, n_fo, dtype='float32').reshape(-1, 1)
+    buf = io.BytesIO()
+    sf.write(buf, seg, int(sr), format='WAV', subtype='PCM_16')
+    return buf.getvalue()
+
+
+def _prune_sfx_cache() -> None:
+    """Remove do cache de sonoplastia arquivos que não correspondem a nenhuma
+    combinação atual de trim, e restos de escrita interrompida (.tmp-*)."""
+    if not SFX_CACHE_DIR.is_dir():
+        return
+    valid_keys = set()
+    for path, trim in SFX_TRIM.items():
+        if _sfx_trim_is_default(trim):
+            continue
+        mtime = _file_mtime(path)
+        valid_keys.add(_sfx_cache_key(path, mtime, trim['in'], trim['out'],
+                                       trim['fade_in'], trim['fade_out']))
+    try:
+        for f in SFX_CACHE_DIR.iterdir():
+            if f.name.endswith('.tmp') or '.tmp-' in f.name:
+                f.unlink(missing_ok=True)
+            elif f.suffix == '.wav' and f.stem not in valid_keys:
+                f.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _normalize(s: str) -> str:
@@ -1842,6 +1949,80 @@ class WaveformWidget(QWidget):
         self.set_zoom(factor)
 
 
+def _load_waveform_async(path: str, on_ready, on_error) -> None:
+    """Carrega os picos do waveform em thread separada (tenta soundfile, depois
+    pyav, pygame e ffmpeg, nessa ordem). on_ready(list[float])/on_error(str)
+    devem ser thread-safe — normalmente o .emit de um pyqtSignal do chamador,
+    que o Qt entrega na thread principal automaticamente. Compartilhado entre
+    CueWindow e SFXTrimDialog."""
+    def _run():
+        import numpy as np
+        data = None
+        if HAS_SF:
+            try:
+                raw, _ = sf.read(path, dtype='float32', always_2d=True)
+                data = raw
+            except Exception:
+                pass
+        if data is None and HAS_AV:
+            try:
+                container = _av.open(path)
+                ast = next((s for s in container.streams if s.type == 'audio'), None)
+                if ast:
+                    rs = _av.AudioResampler(format='fltp', layout='stereo', rate=ast.sample_rate or 44100)
+                    frs: list = []
+                    for frame in container.decode(audio=0):
+                        for rf in rs.resample(frame):
+                            frs.append(rf.to_ndarray().T.astype('float32'))
+                    container.close()
+                    if frs:
+                        data = np.concatenate(frs, axis=0)
+            except Exception:
+                pass
+        if data is None and HAS_PYGAME:
+            try:
+                _ensure_pygame_mixer()
+                sound = pygame.mixer.Sound(path)
+                arr   = pygame.sndarray.array(sound).astype('float32') / 32768.0
+                if arr.ndim == 1:
+                    arr = arr.reshape(-1, 1)
+                data = arr
+            except Exception:
+                pass
+        if data is None and HAS_FFMPEG:
+            try:
+                import subprocess
+                proc = subprocess.run(
+                    ['ffmpeg', '-i', path,
+                     '-f', 'f32le', '-ar', '44100', '-ac', '2', 'pipe:1'],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    data = np.frombuffer(proc.stdout, dtype='float32').reshape(-1, 2)
+            except Exception as e3:
+                print(f"waveform ffmpeg fallback: {e3}")
+        if data is None:
+            on_error('Waveform não disponível para este formato')
+            return
+        try:
+            mono     = data.mean(axis=1) if data.ndim > 1 else data
+            n_chunks = 1800
+            total    = len(mono)
+            chunk_sz = max(1, total // n_chunks)
+            peaks = []
+            for i in range(n_chunks):
+                s  = i * chunk_sz
+                e2 = min(s + chunk_sz, total)
+                peaks.append(float(np.abs(mono[s:e2]).max()) if s < total else 0.0)
+            mx = max(peaks) if peaks else 1.0
+            if mx > 0:
+                peaks = [v / mx for v in peaks]
+            on_ready(peaks)
+        except Exception as ex:
+            on_error(f'Erro ao gerar waveform: {ex}')
+    threading.Thread(target=_run, daemon=True).start()
+
+
 # ── CUE Window ────────────────────────────────────────────────────────────────
 class CueWindow(QDialog):
     sig_waveform_ready  = pyqtSignal(object)
@@ -2095,72 +2276,7 @@ class CueWindow(QDialog):
             fb.setChecked(fi[idx])
             self._apply_fade_btn_style(fb, fi[idx])
             fb.blockSignals(False)
-        def _load_wf():
-            import numpy as np
-            data = None
-            if HAS_SF:
-                try:
-                    raw, _ = sf.read(path, dtype='float32', always_2d=True)
-                    data = raw
-                except Exception:
-                    pass
-            if data is None and HAS_AV:
-                try:
-                    container = _av.open(path)
-                    ast = next((s for s in container.streams if s.type == 'audio'), None)
-                    if ast:
-                        rs = _av.AudioResampler(format='fltp', layout='stereo', rate=ast.sample_rate or 44100)
-                        frs: list = []
-                        for frame in container.decode(audio=0):
-                            for rf in rs.resample(frame):
-                                frs.append(rf.to_ndarray().T.astype('float32'))
-                        container.close()
-                        if frs:
-                            data = np.concatenate(frs, axis=0)
-                except Exception:
-                    pass
-            if data is None and HAS_PYGAME:
-                try:
-                    _ensure_pygame_mixer()
-                    sound = pygame.mixer.Sound(path)
-                    arr   = pygame.sndarray.array(sound).astype('float32') / 32768.0
-                    if arr.ndim == 1:
-                        arr = arr.reshape(-1, 1)
-                    data = arr
-                except Exception:
-                    pass
-            if data is None and HAS_FFMPEG:
-                try:
-                    import subprocess
-                    proc = subprocess.run(
-                        ['ffmpeg', '-i', path,
-                         '-f', 'f32le', '-ar', '44100', '-ac', '2', 'pipe:1'],
-                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
-                    )
-                    if proc.returncode == 0 and proc.stdout:
-                        data = np.frombuffer(proc.stdout, dtype='float32').reshape(-1, 2)
-                except Exception as e3:
-                    print(f"waveform ffmpeg fallback: {e3}")
-            if data is None:
-                self.sig_waveform_error.emit('Waveform não disponível para este formato')
-                return
-            try:
-                mono     = data.mean(axis=1) if data.ndim > 1 else data
-                n_chunks = 1800
-                total    = len(mono)
-                chunk_sz = max(1, total // n_chunks)
-                peaks = []
-                for i in range(n_chunks):
-                    s  = i * chunk_sz
-                    e2 = min(s + chunk_sz, total)
-                    peaks.append(float(np.abs(mono[s:e2]).max()) if s < total else 0.0)
-                mx = max(peaks) if peaks else 1.0
-                if mx > 0:
-                    peaks = [v / mx for v in peaks]
-                self.sig_waveform_ready.emit(peaks)
-            except Exception as ex:
-                self.sig_waveform_error.emit(f'Erro ao gerar waveform: {ex}')
-        threading.Thread(target=_load_wf, daemon=True).start()
+        _load_waveform_async(path, self.sig_waveform_ready.emit, self.sig_waveform_error.emit)
 
     def clear(self):
         self._engine.stop()
@@ -2390,6 +2506,445 @@ class CueWindow(QDialog):
         ev.ignore()
         self._engine.stop()
         self.hide()
+
+    def __del__(self):
+        try:
+            QApplication.instance().removeEventFilter(self)
+        except Exception:
+            pass
+
+
+# ── SFX In/Out Editor ──────────────────────────────────────────────────────────
+class SFXTrimDialog(QDialog):
+    """Editor de In/Out + fade para um efeito de sonoplastia — igual em espírito
+    ao Editor CUE, mas com só 2 marcadores (início/fim do trecho tocado) em vez
+    de 5, já que aqui o objetivo é recortar um trecho específico, não navegar
+    a música inteira."""
+    sig_waveform_ready = pyqtSignal(object)
+    sig_waveform_error = pyqtSignal(str)
+
+    _FADE_SECONDS = SFX_FADE_DEFAULT   # duração do fade quando o toggle está ligado
+
+    def __init__(self, path: str, engine: 'CueEngine', parent=None):
+        super().__init__(parent)
+        self._engine       = engine
+        self._path         = path
+        self._cur_pos      = 0.0
+        self._scrub_timer  = None
+        self._scrub_target = 0.0
+        # motor à parte, só pra "▶ PRÉVIA": toca exatamente como o slot real
+        # tocaria (passa pelo mesmo _resolve_play_path/cache/fade), diferente
+        # do PLAY principal, que toca o arquivo bruto pra marcar IN/OUT com
+        # precisão (sem isso não dava pra ouvir o fade nem o recorte real)
+        self._preview_engine = SFXEngine()
+        self.setWindowTitle('Editor In/Out — Sonoplastia')
+        self.setMinimumSize(760, 420)
+        self.resize(820, 440)
+        self.setModal(True)
+        self._build()
+        self._connect()
+        QApplication.instance().installEventFilter(self)
+        self._load(path)
+
+    def _build(self):
+        self.setStyleSheet(f"""
+            QDialog{{
+                background:{C['bg']};
+                color:{C['text']};
+                font-family:'Roboto','DejaVu Sans','Arial',sans-serif;
+            }}
+            QLabel{{color:{C['text']};font-size:12px;font-weight:bold;}}
+            QPushButton{{
+                background:{C['panel2']};
+                color:{C['text']};
+                border:1px solid {C['border2']};
+                border-radius:5px;
+                padding:6px 16px;
+                font-size:12px;
+                font-weight:bold;
+            }}
+            QPushButton:hover{{background:{C['hover']};border:1px solid {C['accent']};}}
+        """)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 16, 20, 16)
+        root.setSpacing(10)
+
+        hdr_row = QHBoxLayout()
+        hdr_lbl = QLabel('EDITOR IN/OUT — SONOPLASTIA')
+        hdr_lbl.setStyleSheet(
+            f"color:{C['accent_lt']};font-size:14px;font-weight:bold;letter-spacing:2px;")
+        self._track_lbl = QLabel('—')
+        self._track_lbl.setStyleSheet(f"color:{C['text_dim']};font-size:12px;")
+        self._track_lbl.setWordWrap(False)
+        hdr_row.addWidget(hdr_lbl)
+        hdr_row.addSpacing(16)
+        hdr_row.addWidget(self._track_lbl, 1)
+        root.addLayout(hdr_row)
+
+        self._waveform = WaveformWidget()
+        self._waveform.setMinimumHeight(130)
+        root.addWidget(self._waveform)
+
+        zoom_row = QHBoxLayout()
+        zoom_row.setSpacing(6)
+        zoom_lbl = QLabel('ZOOM:')
+        zoom_lbl.setStyleSheet(f"color:{C['text_dim']};font-size:11px;letter-spacing:1px;")
+        zoom_row.addWidget(zoom_lbl)
+        _zoom_btn_style = f"""
+            QPushButton{{background:{C['panel']};color:{C['text_dim']};
+                border:1px solid {C['border']};border-radius:4px;
+                font-size:11px;font-weight:bold;padding:2px 10px;}}
+            QPushButton:hover{{color:{C['text']};border-color:{C['border2']};}}
+        """
+        for label, factor in [('1×', 1.0), ('2×', 2.0), ('4×', 4.0), ('8×', 8.0), ('16×', 16.0)]:
+            b = QPushButton(label)
+            b.setFixedHeight(24)
+            b.setStyleSheet(_zoom_btn_style)
+            b.clicked.connect(lambda _, f=factor: self._waveform.set_zoom(f))
+            zoom_row.addWidget(b)
+        zoom_row.addSpacing(12)
+        self._time_lbl = QLabel('00:00')
+        self._time_lbl.setStyleSheet(
+            f"color:{C['text']};font-size:18px;font-weight:bold;font-family:'Courier New',monospace;")
+        zoom_row.addWidget(self._time_lbl)
+        zoom_row.addStretch()
+        self._dur_lbl = QLabel('/ 00:00')
+        self._dur_lbl.setStyleSheet(
+            f"color:{C['text_dim']};font-size:13px;font-family:'Courier New',monospace;")
+        zoom_row.addWidget(self._dur_lbl)
+        root.addLayout(zoom_row)
+
+        trans_row = QHBoxLayout()
+        trans_row.setSpacing(8)
+        self._btn_play = QPushButton('▶  PLAY')
+        self._btn_play.setFixedHeight(36)
+        self._btn_play.setStyleSheet(
+            f"QPushButton{{background:{C['accent']};color:white;border:none;"
+            f"border-radius:5px;padding:0 22px;font-weight:bold;font-size:13px;}}"
+            f"QPushButton:hover{{background:{C['accent_lt']};}}"
+        )
+        self._btn_stop = QPushButton('■  STOP')
+        self._btn_stop.setFixedHeight(36)
+        vol_lbl = QLabel('VOL')
+        vol_lbl.setStyleSheet(f"color:{C['text_dim']};font-size:11px;letter-spacing:1px;")
+        self._vol = VolumeSlider()
+        self._vol.set_value(0.8)
+        self._btn_preview = QPushButton('▶  PRÉVIA DO TRECHO')
+        self._btn_preview.setFixedHeight(36)
+        self._btn_preview.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_preview.setToolTip('Toca o trecho já recortado, com o fade aplicado — igual vai soar no slot real')
+        self._btn_preview.setStyleSheet(
+            f"QPushButton{{background:{C['panel2']};color:{C['accent_lt']};"
+            f"border:1px solid {C['accent']};border-radius:5px;"
+            f"padding:0 16px;font-weight:bold;font-size:12px;}}"
+            f"QPushButton:hover{{background:{C['hover']};}}"
+        )
+        self._btn_preview.clicked.connect(self._play_preview)
+        trans_row.addWidget(self._btn_play)
+        trans_row.addWidget(self._btn_stop)
+        trans_row.addSpacing(16)
+        trans_row.addWidget(vol_lbl)
+        trans_row.addWidget(self._vol)
+        trans_row.addStretch()
+        trans_row.addWidget(self._btn_preview)
+        root.addLayout(trans_row)
+
+        # ── IN / OUT ──────────────────────────────────────────────────────
+        hdr_row2 = QHBoxLayout()
+        section_lbl = QLabel('IN / OUT  —  clique para marcar/atualizar a posição atual  ·  clique direito para ir até ou resetar')
+        section_lbl.setStyleSheet(
+            f"color:{C['text_dim']};font-size:10px;letter-spacing:1px;margin-top:6px;")
+        hdr_row2.addWidget(section_lbl, 1)
+        self._btn_clear_all = QPushButton('  LIMPAR')
+        self._btn_clear_all.setIcon(_flat_icon('x', 12, '#ffffff'))
+        self._btn_clear_all.setIconSize(QSize(12, 12))
+        self._btn_clear_all.setFixedHeight(22)
+        self._btn_clear_all.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_clear_all.setStyleSheet(
+            f"QPushButton{{background:#8a1414;color:white;"
+            f"border:1px solid #c22222;border-radius:4px;"
+            f"font-size:10px;font-weight:bold;padding:0 10px;}}"
+            f"QPushButton:hover{{background:#b81c1c;border-color:#ff4444;}}"
+            f"QPushButton:disabled{{background:{C['panel2']};color:{C['text_dim']};border-color:{C['border']};}}"
+        )
+        self._btn_clear_all.clicked.connect(self._clear_all)
+        hdr_row2.addWidget(self._btn_clear_all)
+        root.addLayout(hdr_row2)
+
+        io_row = QHBoxLayout()
+        io_row.setSpacing(8)
+        self._io_btns: list[QPushButton] = []
+        self._fade_btns: list[QPushButton] = []
+        for i, label in enumerate(('IN', 'OUT')):
+            col_layout = QVBoxLayout()
+            col_layout.setSpacing(3)
+
+            btn = QPushButton(f'{label}\n  — : —  ')
+            btn.setFixedHeight(54)
+            btn.setMinimumWidth(150)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.clicked.connect(lambda _, idx=i: self._mark(idx))
+            btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            btn.customContextMenuRequested.connect(lambda pos, idx=i: self._ctx(idx))
+            self._io_btns.append(btn)
+            col_layout.addWidget(btn)
+
+            fade_btn = QPushButton(f'FADE {label}  ✗')
+            fade_btn.setFixedHeight(20)
+            fade_btn.setCheckable(True)
+            fade_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            fade_btn.toggled.connect(lambda checked, idx=i: self._fade_toggled(idx, checked))
+            self._fade_btns.append(fade_btn)
+            col_layout.addWidget(fade_btn)
+
+            io_row.addLayout(col_layout)
+        io_row.addStretch()
+        root.addLayout(io_row)
+        root.addSpacing(10)
+
+        bot_row = QHBoxLayout()
+        info_lbl = QLabel('Espaço = play/pause  ·  ← / → = navegar  ·  Shift+← / → = 5s  ·  Scroll = zoom')
+        info_lbl.setStyleSheet(f"color:{C['text_dim']};font-size:10px;")
+        bot_row.addWidget(info_lbl, 1)
+        btn_ok = QPushButton('  OK')
+        btn_ok.setFixedHeight(32)
+        btn_ok.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_ok.setStyleSheet(
+            f"QPushButton{{background:#0d7a3d;color:white;border:none;"
+            f"border-radius:5px;padding:0 26px;font-weight:bold;font-size:13px;}}"
+            f"QPushButton:hover{{background:#12a352;}}"
+        )
+        btn_ok.clicked.connect(self._on_close)
+        bot_row.addWidget(btn_ok)
+        root.addLayout(bot_row)
+
+    def _connect(self):
+        e = self._engine
+        e.sig_pos  .connect(self._on_pos)
+        e.sig_state.connect(self._on_state)
+        e.sig_dur  .connect(self._on_dur)
+        self._waveform.seeked.connect(self._on_seeked)
+        self._waveform.scrubbed.connect(self._on_scrubbed)
+        self._vol.changed.connect(e.set_volume)
+        self._btn_play.clicked.connect(self._toggle)
+        self._btn_stop.clicked.connect(self._stop_all)
+        self.sig_waveform_ready.connect(self._waveform.set_data)
+        self.sig_waveform_error.connect(self._waveform.set_error)
+
+    def _stop_all(self):
+        self._engine.stop()
+        self._preview_engine.stop()
+
+    # ── public ────────────────────────────────────────────────────────────
+    def _load(self, path: str):
+        self._path = path
+        self._track_lbl.setText(display_name(path))
+        self._engine.load(path)
+        self._waveform.set_data(None)
+        self._waveform.set_zoom(1.0)
+        trim = get_sfx_trim(path)
+        self._waveform.set_cues([trim['in'], trim['out'], None, None, None])
+        for idx, fb in enumerate(self._fade_btns):
+            checked = trim['fade_in' if idx == 0 else 'fade_out'] > 0
+            fb.blockSignals(True)
+            fb.setChecked(checked)
+            fb.blockSignals(False)
+            self._apply_fade_btn_style(fb, checked, idx)
+        self._refresh_buttons()
+        _load_waveform_async(path, self.sig_waveform_ready.emit, self.sig_waveform_error.emit)
+
+    # ── slots / handlers ──────────────────────────────────────────────────
+    def _toggle(self):
+        self._preview_engine.stop()
+        if self._engine.state == 'playing':
+            self._engine.pause()
+        else:
+            self._engine.play()
+
+    def _play_preview(self):
+        """Toca o trecho já recortado/com fade — passa pelo mesmo
+        _resolve_play_path que o slot real usa, então é garantido soar
+        igual ao que vai tocar de verdade na grade."""
+        self._engine.pause()
+        self._preview_engine.set_slot(0, self._path)
+        self._preview_engine.play(0, self._vol._val)
+
+    def _on_seeked(self, frac: float):
+        self._engine.seek(frac)
+
+    def _on_scrubbed(self, frac: float):
+        self._scrub_target = frac
+        self._engine.seek_instant(frac)
+        if self._scrub_timer is None:
+            self._scrub_timer = QTimer(self)
+            self._scrub_timer.setSingleShot(True)
+            self._scrub_timer.timeout.connect(self._scrub_stop)
+        self._scrub_timer.start(350)
+
+    def _scrub_stop(self):
+        self._engine.pause()
+        self._engine.seek(self._scrub_target)
+
+    def _mark(self, idx: int):
+        if not self._path:
+            return
+        trim = get_sfx_trim(self._path)
+        key = 'in' if idx == 0 else 'out'
+        trim[key] = self._cur_pos
+        self._waveform.set_cues([trim['in'], trim['out'], None, None, None])
+        self._refresh_buttons()
+
+    def _ctx(self, idx: int):
+        if not self._path:
+            return
+        trim = get_sfx_trim(self._path)
+        key = 'in' if idx == 0 else 'out'
+        default_val = 0.0 if idx == 0 else 1.0
+        menu = QMenu(self)
+        menu.setStyleSheet(f"""
+            QMenu{{background:{C['panel2']};border:1px solid {C['border2']};
+                   color:{C['text']};padding:4px;}}
+            QMenu::item{{padding:5px 18px;border-radius:3px;}}
+            QMenu::item:selected{{background:{C['sel']};}}
+        """)
+        label = 'IN' if idx == 0 else 'OUT'
+        a_goto  = menu.addAction(f'▶  Ir até {label}')
+        a_reset = menu.addAction(f'✕  Resetar {label} para {"início" if idx==0 else "fim"}')
+        action = menu.exec(self._io_btns[idx].mapToGlobal(self._io_btns[idx].rect().center()))
+        if action == a_goto:
+            self._engine.seek(trim[key])
+            if self._engine.state != 'playing':
+                self._engine.play()
+        elif action == a_reset:
+            trim[key] = default_val
+            self._waveform.set_cues([trim['in'], trim['out'], None, None, None])
+            self._refresh_buttons()
+
+    def _refresh_buttons(self):
+        if not self._path:
+            self._btn_clear_all.setEnabled(False)
+            return
+        trim = get_sfx_trim(self._path)
+        self._btn_clear_all.setEnabled(not _sfx_trim_is_default(trim))
+        dur = self._engine.duration
+        for i, btn in enumerate(self._io_btns):
+            frac = trim['in'] if i == 0 else trim['out']
+            label = 'IN' if i == 0 else 'OUT'
+            secs = int(frac * dur) if dur else 0
+            m, s = secs // 60, secs % 60
+            btn.setText(f"{label}\n  {m:02d}:{s:02d}  ")
+            btn.setStyleSheet(self._slot_style(i))
+
+    def _slot_style(self, idx: int) -> str:
+        col = CUE_SLOT_HUES_DIM[idx]
+        clt = CUE_SLOT_HUES[idx]
+        return f"""
+            QPushButton{{background:{col};color:white;
+                border:2px solid {clt};border-radius:6px;
+                font-size:11px;font-weight:bold;text-align:center;padding:4px;}}
+            QPushButton:hover{{background:{clt};border-color:white;color:#1b1f24;}}
+        """
+
+    def _on_pos(self, frac: float):
+        self._cur_pos = frac
+        self._waveform.set_pos(frac)
+        dur = self._engine.duration
+        secs = int(frac * dur)
+        m, s = secs // 60, secs % 60
+        self._time_lbl.setText(f"{m:02d}:{s:02d}")
+
+    def _on_state(self, state: str):
+        self._btn_play.setText('⏸  PAUSE' if state == 'playing' else '▶  PLAY')
+
+    def _on_dur(self, secs: int):
+        m, s = secs // 60, secs % 60
+        self._dur_lbl.setText(f"/ {m:02d}:{s:02d}")
+        self._refresh_buttons()
+
+    def _apply_fade_btn_style(self, btn: QPushButton, checked: bool, idx: int):
+        label = 'IN' if idx == 0 else 'OUT'
+        if checked:
+            bg, hover, border, fg = (
+                ('#e0f5e4', '#cceed2', '#2a8a3a', '#1a7a30') if THEME_IS_LIGHT else
+                ('#1a3a1a', '#224422', '#2a6a2a', '#44dd88')
+            )
+            btn.setText(f'FADE {label}  ✓')
+            btn.setStyleSheet(f"""
+                QPushButton{{background:{bg};color:{fg};
+                    border:1px solid {border};border-radius:3px;
+                    font-size:9px;font-weight:bold;letter-spacing:1px;}}
+                QPushButton:hover{{background:{hover};}}
+            """)
+        else:
+            btn.setText(f'FADE {label}  ✗')
+            btn.setStyleSheet(f"""
+                QPushButton{{background:{C['panel']};color:{C['text_dim']};
+                    border:1px solid {C['border']};border-radius:3px;
+                    font-size:9px;font-weight:bold;letter-spacing:1px;}}
+                QPushButton:hover{{background:{C['hover']};color:{C['text']};}}
+            """)
+
+    def _fade_toggled(self, idx: int, checked: bool):
+        if self._path:
+            trim = get_sfx_trim(self._path)
+            trim['fade_in' if idx == 0 else 'fade_out'] = self._FADE_SECONDS if checked else 0.0
+        self._apply_fade_btn_style(self._fade_btns[idx], checked, idx)
+
+    def _clear_all(self):
+        if not self._path:
+            return
+        if QMessageBox.question(
+            self, 'Limpar In/Out', 'Voltar ao padrão (arquivo inteiro, fade in/out ligado)?',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        SFX_TRIM[self._path] = dict(DEFAULT_SFX_TRIM)
+        self._waveform.set_cues([0.0, 1.0, None, None, None])
+        for idx, fb in enumerate(self._fade_btns):
+            fb.blockSignals(True)
+            fb.setChecked(True)
+            fb.blockSignals(False)
+            self._apply_fade_btn_style(fb, True, idx)
+        self._refresh_buttons()
+
+    def eventFilter(self, obj, event):
+        from PyQt6.QtCore import QEvent
+        if (self.isVisible()
+                and QApplication.activeWindow() is self
+                and event.type() == QEvent.Type.KeyPress):
+            key  = event.key()
+            mods = event.modifiers()
+            ctrl  = bool(mods & Qt.KeyboardModifier.ControlModifier)
+            shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            if key == Qt.Key.Key_Space:
+                self._toggle()
+                return True
+            dur = self._engine.duration
+            if dur > 0 and key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+                if ctrl:
+                    step = 5.0
+                elif shift:
+                    step = 1.0
+                else:
+                    step = 0.1
+                delta = step / dur
+                if key == Qt.Key.Key_Left:
+                    new_frac = max(0.0, self._cur_pos - delta)
+                else:
+                    new_frac = min(1.0, self._cur_pos + delta)
+                self._on_scrubbed(new_frac)
+                return True
+        return False
+
+    def _on_close(self):
+        self._stop_all()
+        self.accept()
+
+    def closeEvent(self, ev):
+        self._stop_all()
+        ev.accept()
 
     def __del__(self):
         try:
@@ -4061,7 +4616,7 @@ class SFXEngine:
             return 0.0
         _ensure_pygame_mixer()
         try:
-            sound = pygame.mixer.Sound(path)
+            sound = pygame.mixer.Sound(self._resolve_play_path(path))
             sound.set_volume(max(0.0, min(1.0, volume)))
             sound.play()
             self._active_sound = sound
@@ -4070,6 +4625,32 @@ class SFXEngine:
         except Exception as e:
             print(f"SFX: {e}")
             return 0.0
+
+    def _resolve_play_path(self, path: str) -> str:
+        """Dado o arquivo de origem, devolve o caminho que deve ser carregado:
+        o próprio path se não houver in/out ou fade configurado (ou se algo
+        falhar), senão o caminho de um WAV recortado/com fade em cache.
+        Arquivos nunca editados usam o padrão (fade in/out ligado) — por isso
+        cai no DEFAULT_SFX_TRIM em vez de pular direto pro path original."""
+        trim = SFX_TRIM.get(path, DEFAULT_SFX_TRIM)
+        if not _sfx_trim_needs_processing(trim) or not HAS_SF:
+            return path
+        try:
+            mtime  = _file_mtime(path)
+            key    = _sfx_cache_key(path, mtime, trim['in'], trim['out'],
+                                     trim['fade_in'], trim['fade_out'])
+            cached = SFX_CACHE_DIR / f"{key}.wav"
+            if not cached.exists():
+                wav_bytes = _render_sfx_segment(
+                    path, trim['in'], trim['out'], trim['fade_in'], trim['fade_out'])
+                SFX_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                tmp = cached.with_name(cached.name + f'.tmp-{os.getpid()}-{threading.get_ident()}')
+                tmp.write_bytes(wav_bytes)
+                os.replace(tmp, cached)
+            return str(cached)
+        except Exception as e:
+            print(f"SFX trim render: {e}")
+            return path
 
 
 # ── Settings Dialog ───────────────────────────────────────────────────────────
@@ -5354,6 +5935,7 @@ class MainWindow(QMainWindow):
         self._splash_msg('Inicializando áudio...', 20)
         self._engine        = AudioEngine()
         self._cue_engine    = CueEngine()
+        self._sfx_trim_engine = CueEngine()   # pré-escuta própria do editor In/Out da sonoplastia
         self._current: str | None = None
         self._pages:   list[TabPage] = []
         self._cur_panel     = None   # PlaylistPanel com a música atual
@@ -6565,17 +7147,26 @@ class MainWindow(QMainWindow):
             QMenu{{background:{C['panel2']};border:1px solid {C['border2']};
                    color:{C['text']};padding:4px;}}
             QMenu::item{{padding:6px 18px;border-radius:3px;}}
-            QMenu::item:selected{{background:{C['sel']};}}
+            QMenu::item:selected{{background:{C['sel']};color:#ffffff;}}
         """)
+        current_path = self._sfx_engine.get_slot(abs_idx)
         a_set   = menu.addAction(f'Escolher arquivo para slot {slot_lbl}')
+        a_edit  = menu.addAction('Editar In/Out')
+        a_edit.setEnabled(bool(current_path))
         a_clear = menu.addAction(f'✕  Limpar slot {slot_lbl}')
-        action  = menu.exec(btn.mapToGlobal(btn.rect().bottomLeft()))
+        # abre para cima (o slot fica perto do rodapé da tela) em vez de para baixo
+        pos = btn.mapToGlobal(btn.rect().topLeft())
+        pos.setY(pos.y() - menu.sizeHint().height())
+        action  = menu.exec(pos)
         if action == a_set:
             path, _ = QFileDialog.getOpenFileName(
                 self, f'Escolher som para slot {slot_lbl}',
                 self._music_folder or str(Path.home()), FORMATS_FILTER)
             if path:
                 self._sfx_set_slot(abs_idx, path)
+        elif action == a_edit:
+            if current_path:
+                SFXTrimDialog(current_path, self._sfx_trim_engine, self).exec()
         elif action == a_clear:
             self._sfx_set_slot(abs_idx, None)
 
@@ -6734,6 +7325,7 @@ class MainWindow(QMainWindow):
             DB.save_cue_points(CUE_POINTS, CUE_FADEIN)
             DB.save_default_cues(CUE_DEFAULT_START)
             DB.save_sfx_slots([self._sfx_engine.get_slot(i) for i in range(50)])
+            DB.save_sfx_trim(SFX_TRIM)
             DB.save_played_history(PLAYED_PATHS)
 
         except Exception as e:
@@ -6790,6 +7382,9 @@ class MainWindow(QMainWindow):
                 if path:
                     self._sfx_engine.set_slot(i, path)
                     self._sfx_refresh_btn(i)
+
+            SFX_TRIM.update(DB.load_sfx_trim())
+            _prune_sfx_cache()
 
             # ── played history ─────────────────────────────────────────────
             PLAYED_PATHS.update(DB.load_played_history())
