@@ -16,12 +16,14 @@ import sqlite3
 from pathlib import Path
 
 try:
-    from version import APP_VERSION, APP_NAME, GITHUB_REPO, APP_URL
+    from version import APP_VERSION, APP_NAME, GITHUB_REPO, APP_URL, APP_AUTHOR
     from updater import check_for_update
     HAS_UPDATER = True
 except Exception:
     APP_VERSION = '1.0.0'
     APP_NAME    = 'DJ Mix Player'
+    APP_AUTHOR  = 'Rafael Lauriano'
+    APP_URL     = 'https://github.com/rafalau/app-dj-mix'
     HAS_UPDATER = False
 
 from PyQt6.QtWidgets import (
@@ -4824,7 +4826,7 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle('Configurações')
         self.setModal(True)
-        self.setFixedSize(520, 420)
+        self.setFixedSize(520, 450)
         self._save_callback  = save_callback
         self._reset_all      = False
         self._import_file    = ''
@@ -4940,6 +4942,16 @@ class SettingsDialog(QDialog):
         row2.addWidget(btn_reset_all)
         row2.addWidget(btn_update)
         root.addLayout(row2)
+
+        info_lbl = QLabel(
+            f'{APP_NAME} v{APP_VERSION}  ·  desenvolvido por {APP_AUTHOR}  ·  '
+            f'<a href="{APP_URL}" style="color:{C["accent_lt"]};text-decoration:none;">'
+            f'código aberto (MIT)</a>'
+        )
+        info_lbl.setOpenExternalLinks(True)
+        info_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        info_lbl.setStyleSheet(f"color:{C['text_dim']};font-size:11px;")
+        root.addWidget(info_lbl)
 
         _btn_style_cancel = f"""
             QPushButton{{background:{C['panel']};color:{C['text']};
