@@ -5491,8 +5491,8 @@ class MainWindow(QMainWindow):
         tbl.addStretch()
 
         # Settings gear button
-        self._btn_settings = QPushButton('⚙  CONFIG.')
-        self._btn_settings.setFixedHeight(36)
+        self._btn_settings = QPushButton('⚙')
+        self._btn_settings.setFixedSize(36, 36)
         self._btn_settings.setToolTip('Configurações')
         self._btn_settings.setStyleSheet(f"""
             QPushButton{{
@@ -5500,10 +5500,9 @@ class MainWindow(QMainWindow):
                 color:{C['text_dim']};
                 border:1px solid {C['border']};
                 border-radius:5px;
-                font-size:12px;
+                font-size:16px;
                 font-weight:bold;
-                letter-spacing:1px;
-                padding:0 12px;
+                padding:0;
             }}
             QPushButton:hover{{
                 color:{C['accent_lt']};
