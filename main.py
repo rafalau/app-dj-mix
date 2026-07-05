@@ -200,6 +200,7 @@ def _flat_icon(kind: str, size: int = 16, color: str = '#ffffff') -> QIcon:
 
 CUE_POINTS:   dict[str, list] = {}  # path → [frac_or_None] × 5
 CUE_FADEIN:   dict[str, list] = {}  # path → [bool] × 5, True = fade-in ativo
+CUE_DEFAULT_START: dict[str, int] = {}  # path → slot (0-4) de onde tocar por padrão; ausente = do início
 PLAYED_PATHS: set[str]        = set()  # paths que já foram tocados
 _MUSIC_FOLDER: str            = ''   # pasta padrão para diálogos de arquivo
 
@@ -544,6 +545,10 @@ class Database:
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(self._SCHEMA)
+        try:
+            self._conn.execute("ALTER TABLE tracks ADD COLUMN default_cue INTEGER DEFAULT -1")
+        except sqlite3.OperationalError:
+            pass   # coluna já existe
         self._conn.commit()
 
     def close(self) -> None:
@@ -686,6 +691,19 @@ class Database:
                         self._conn.execute(
                             "INSERT INTO cue_points(track_id,slot,position,fade_in) VALUES(?,?,?,?)",
                             (tid, slot, pos, int(fi_list[slot])))
+
+    # ── cue de início padrão ─────────────────────────────────────────────
+    def load_default_cues(self) -> dict[str, int]:
+        rows = self._conn.execute(
+            "SELECT path, default_cue FROM tracks WHERE default_cue >= 0").fetchall()
+        return {r[0]: r[1] for r in rows}
+
+    def save_default_cues(self, defaults: dict[str, int]) -> None:
+        with self._conn:
+            self._conn.execute("UPDATE tracks SET default_cue=-1 WHERE default_cue>=0")
+            for path, idx in defaults.items():
+                self._conn.execute(
+                    "UPDATE tracks SET default_cue=? WHERE path=?", (idx, path))
 
     # ── sfx slots ──────────────────────────────────────────────────────────
     def load_sfx_slots(self) -> list[str | None]:
@@ -1724,6 +1742,7 @@ class CueWindow(QDialog):
         self._path        = None
         self._cur_pos     = 0.0
         self._scrub_timer = None   # created lazily, but reused after first scrub
+        self._scrub_target = 0.0  # último frac pedido durante o scrub (mouse/setas)
         self.setWindowTitle('Editor CUE — Pré-escuta')
         self.setMinimumSize(860, 540)
         self.resize(960, 600)
@@ -1757,7 +1776,7 @@ class CueWindow(QDialog):
         root.setContentsMargins(20, 16, 20, 16)
         root.setSpacing(10)
 
-        # Header row: title + track name + close
+        # Header row: title + track name
         hdr_row = QHBoxLayout()
         hdr_lbl = QLabel('🎧  EDITOR CUE — PRÉ-ESCUTA')
         hdr_lbl.setStyleSheet(
@@ -1769,10 +1788,6 @@ class CueWindow(QDialog):
         hdr_row.addWidget(hdr_lbl)
         hdr_row.addSpacing(16)
         hdr_row.addWidget(self._track_lbl, 1)
-        btn_close = QPushButton('✕  FECHAR')
-        btn_close.setFixedHeight(30)
-        btn_close.clicked.connect(self._on_close)
-        hdr_row.addWidget(btn_close)
         root.addLayout(hdr_row)
 
         # Waveform
@@ -1841,10 +1856,30 @@ class CueWindow(QDialog):
         root.addLayout(trans_row)
 
         # ── CUE Slots (5 buttons) ─────────────────────────────────────────
-        cue_section_lbl = QLabel('PONTOS CUE  —  clique num slot vazio para marcar a posição atual · clique num slot marcado para ir até ele')
+        cue_hdr_row = QHBoxLayout()
+        cue_section_lbl = QLabel('PONTOS CUE  —  clique num slot para marcar/atualizar a posição atual · clique direito para ir até ele ou limpar')
         cue_section_lbl.setStyleSheet(
             f"color:{C['text_dim']};font-size:10px;letter-spacing:1px;margin-top:6px;")
-        root.addWidget(cue_section_lbl)
+        cue_hdr_row.addWidget(cue_section_lbl, 1)
+
+        # "Limpar cues" fica acima dos slots (não perto do fechar/OK,
+        # pra evitar clique acidental por hábito de fechar/salvar)
+        self._btn_clear_all = QPushButton('  LIMPAR CUES')
+        self._btn_clear_all.setIcon(_flat_icon('x', 12, '#ffffff'))
+        self._btn_clear_all.setIconSize(QSize(12, 12))
+        self._btn_clear_all.setFixedHeight(22)
+        self._btn_clear_all.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_clear_all.setStyleSheet(
+            f"QPushButton{{background:#8a1414;color:white;"
+            f"border:1px solid #c22222;border-radius:4px;"
+            f"font-size:10px;font-weight:bold;padding:0 10px;}}"
+            f"QPushButton:hover{{background:#b81c1c;border-color:#ff4444;}}"
+            f"QPushButton:disabled{{background:{C['panel2']};color:{C['text_dim']};border-color:{C['border']};}}"
+        )
+        self._btn_clear_all.setEnabled(False)
+        self._btn_clear_all.clicked.connect(self._clear_all_cues)
+        cue_hdr_row.addWidget(self._btn_clear_all)
+        root.addLayout(cue_hdr_row)
 
         cue_row = QHBoxLayout()
         cue_row.setSpacing(8)
@@ -1897,35 +1932,23 @@ class CueWindow(QDialog):
 
             cue_row.addLayout(col_layout)
         root.addLayout(cue_row)
+        root.addSpacing(10)
 
-        # bottom row: info + limpar todos
+        # bottom row: info + OK (fecha a janela, no rodapé como é comum nos apps)
         bot_row = QHBoxLayout()
         info_lbl = QLabel('Espaço = play/pause  ·  ← / → = navegar  ·  Shift+← / → = 5s  ·  Clique direito no slot → limpar  ·  Scroll = zoom')
         info_lbl.setStyleSheet(f"color:{C['text_dim']};font-size:10px;")
         bot_row.addWidget(info_lbl, 1)
-        self._btn_clear_all = QPushButton('  LIMPAR TODOS OS CUEs')
-        _ico_x_gray = _flat_icon('x', 14, '#888888')
-        _ico_x_red  = _flat_icon('x', 14, '#ff6666')
-        self._btn_clear_all.setIcon(_ico_x_gray)
-        self._btn_clear_all.setIconSize(QSize(14, 14))
-        self._btn_clear_all.setFixedHeight(28)
-        self._btn_clear_all.setStyleSheet(
-            f"QPushButton{{background:transparent;color:{C['text_dim']};"
-            f"border:1px solid {C['border']};border-radius:4px;"
-            f"font-size:10px;font-weight:bold;padding:0 10px;}}"
-            f"QPushButton:hover{{color:#ff6666;border-color:#ff6666;}}"
+        btn_ok = QPushButton('  OK')
+        btn_ok.setFixedHeight(32)
+        btn_ok.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_ok.setStyleSheet(
+            f"QPushButton{{background:#0d7a3d;color:white;border:none;"
+            f"border-radius:5px;padding:0 26px;font-weight:bold;font-size:13px;}}"
+            f"QPushButton:hover{{background:#12a352;}}"
         )
-        _b = self._btn_clear_all
-        def _btn_enter(e, b=_b, i=_ico_x_red):
-            b.setIcon(i)
-            QPushButton.enterEvent(b, e)
-        def _btn_leave(e, b=_b, i=_ico_x_gray):
-            b.setIcon(i)
-            QPushButton.leaveEvent(b, e)
-        _b.enterEvent = _btn_enter
-        _b.leaveEvent = _btn_leave
-        self._btn_clear_all.clicked.connect(self._clear_all_cues)
-        bot_row.addWidget(self._btn_clear_all)
+        btn_ok.clicked.connect(self._on_close)
+        bot_row.addWidget(btn_ok)
         root.addLayout(bot_row)
 
     def _connect(self):
@@ -2052,6 +2075,7 @@ class CueWindow(QDialog):
 
     def _on_scrubbed(self, frac: float):
         """Real-time scrub: move cursor only, stream stays open for scratch audio."""
+        self._scrub_target = frac
         self._engine.seek_instant(frac)
         if self._scrub_timer is None:
             self._scrub_timer = QTimer(self)
@@ -2061,24 +2085,23 @@ class CueWindow(QDialog):
 
     def _scrub_stop(self):
         self._engine.pause()
+        # o áudio continuou avançando durante os 350ms de espera — trava a
+        # agulha exatamente no ponto pedido (último frac), não onde a
+        # reprodução real chegou, pra marcar o CUE com precisão
+        self._engine.seek(self._scrub_target)
         # keep timer object alive for reuse — just don't null it
 
     def _slot_clicked(self, idx: int):
         if not self._path:
             return
+        # Sempre marca/atualiza no ponto atual, mesmo se já havia um CUE aqui —
+        # clicar de novo durante a edição não deve "voltar" pro ponto antigo.
         slots = _cue_slots(self._path)
-        if slots[idx] is None:
-            # Mark current position
-            slots[idx] = self._cur_pos
-            CUE_POINTS[self._path] = slots
-            self._waveform.set_cues(slots)
-            self._refresh_slot_buttons()
-            self.sig_cue_changed.emit(self._path)
-        else:
-            # Seek to this CUE
-            self._engine.seek(slots[idx])
-            if self._engine.state != 'playing':
-                self._engine.play()
+        slots[idx] = self._cur_pos
+        CUE_POINTS[self._path] = slots
+        self._waveform.set_cues(slots)
+        self._refresh_slot_buttons()
+        self.sig_cue_changed.emit(self._path)
 
     def _slot_ctx(self, idx: int):
         if not self._path:
@@ -2093,12 +2116,19 @@ class CueWindow(QDialog):
             QMenu::item{{padding:5px 18px;border-radius:3px;}}
             QMenu::item:selected{{background:{C['sel']};}}
         """)
+        a_goto  = menu.addAction(f'▶  Ir até CUE {idx+1}')
         a_clear = menu.addAction(f'✕  Limpar CUE {idx+1}')
         action = menu.exec(self._cue_slot_btns[idx].mapToGlobal(
             self._cue_slot_btns[idx].rect().center()))
-        if action == a_clear:
+        if action == a_goto:
+            self._engine.seek(slots[idx])
+            if self._engine.state != 'playing':
+                self._engine.play()
+        elif action == a_clear:
             slots[idx] = None
             CUE_POINTS[self._path] = slots
+            if CUE_DEFAULT_START.get(self._path) == idx:
+                CUE_DEFAULT_START.pop(self._path, None)
             self._waveform.set_cues(slots)
             self._refresh_slot_buttons()
             self.sig_cue_changed.emit(self._path)
@@ -2116,8 +2146,10 @@ class CueWindow(QDialog):
                         font-size:11px;font-weight:bold;text-align:center;padding:4px;}}
                     QPushButton:hover{{background:{C['hover']};border-color:{col};color:{C['text']};}}
                 """)
+            self._btn_clear_all.setEnabled(False)
             return
         slots = _cue_slots(self._path)
+        self._btn_clear_all.setEnabled(any(v is not None for v in slots))
         dur = self._engine.duration
         for i, btn in enumerate(self._cue_slot_btns):
             frac = slots[i]
@@ -2190,7 +2222,14 @@ class CueWindow(QDialog):
     def _clear_all_cues(self):
         if not self._path:
             return
+        if QMessageBox.question(
+            self, 'Limpar CUEs', 'Limpar todos os pontos CUE desta música?',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        ) != QMessageBox.StandardButton.Yes:
+            return
         CUE_POINTS[self._path] = [None] * 5
+        CUE_DEFAULT_START.pop(self._path, None)
         self._waveform.set_cues([None] * 5)
         self._refresh_slot_buttons()
         self.sig_cue_changed.emit(self._path)
@@ -2221,7 +2260,9 @@ class CueWindow(QDialog):
                     new_frac = max(0.0, self._cur_pos - delta)
                 else:
                     new_frac = min(1.0, self._cur_pos + delta)
-                self._engine.seek(new_frac)
+                # toca um trecho no novo ponto (scrub), igual arrastar no waveform —
+                # ajuda a localizar a posição de ouvido, como no Audacity
+                self._on_scrubbed(new_frac)
                 return True
         return False
 
@@ -3314,10 +3355,26 @@ class PlaylistPanel(QWidget):
                    color:{C['text']};padding:4px;font-size:14px;font-weight:bold;}}
             QMenu::item{{padding:7px 20px;border-radius:3px;}}
             QMenu::item:selected{{background:{C['sel']};}}
+            QMenu::item:disabled{{color:{C['text_dim']};}}
         """)
         if path:
             a_play   = menu.addAction('▶  Reproduzir')
             a_cue    = menu.addAction('🎧  CUE')
+
+            m_start = menu.addMenu('⏵  Iniciar tocando...')
+            cue_slots   = CUE_POINTS.get(path, [None] * 5)
+            cur_default = CUE_DEFAULT_START.get(path)
+            a_start_begin = m_start.addAction('Do início')
+            a_start_begin.setCheckable(True)
+            a_start_begin.setChecked(cur_default is None)
+            a_start_cues = []
+            for i in range(5):
+                a = m_start.addAction(f'Cue{i+1}')
+                a.setCheckable(True)
+                a.setEnabled(cue_slots[i] is not None)
+                a.setChecked(cur_default == i)
+                a_start_cues.append(a)
+
             menu.addSeparator()
             a_top    = menu.addAction('⏫  Mover para o topo')
             a_up     = menu.addAction('▲  Mover para cima')
@@ -3335,6 +3392,8 @@ class PlaylistPanel(QWidget):
             action = menu.exec(self._list.mapToGlobal(pos))
             if   action == a_play:   self.sig_play.emit(path)
             elif action == a_cue:    self.sig_cue.emit(path)
+            elif action == a_start_begin: CUE_DEFAULT_START.pop(path, None)
+            elif action in a_start_cues:  CUE_DEFAULT_START[path] = a_start_cues.index(action)
             elif action == a_top:    self._move_to_top()
             elif action == a_up:     self._move_song(-1)
             elif action == a_down:   self._move_song(+1)
@@ -6036,7 +6095,14 @@ class MainWindow(QMainWindow):
         # autoplay: sempre executado na thread principal via este slot
         if getattr(self, '_load_autoplay', False):
             self._load_autoplay = False
-            self._engine.play()
+            path        = getattr(self, '_pending_path', None) or self._current
+            default_idx = CUE_DEFAULT_START.get(path) if path else None
+            slots       = CUE_POINTS.get(path) if path else None
+            if default_idx is not None and slots and slots[default_idx] is not None:
+                # começa direto do CUE marcado como padrão, em vez do início
+                self._apply_cue(path, default_idx, slots[default_idx])
+            else:
+                self._engine.play()
         # ação de CUE pendente (quando _on_cue_btn carregou nova música)
         cb = getattr(self, '_pending_cue', None)
         if cb:
@@ -6499,6 +6565,7 @@ class MainWindow(QMainWindow):
 
             DB.save_playlists(pages_data)
             DB.save_cue_points(CUE_POINTS, CUE_FADEIN)
+            DB.save_default_cues(CUE_DEFAULT_START)
             DB.save_sfx_slots([self._sfx_engine.get_slot(i) for i in range(50)])
             DB.save_played_history(PLAYED_PATHS)
 
@@ -6558,6 +6625,7 @@ class MainWindow(QMainWindow):
             cue_pts, cue_fi = DB.load_cue_points()
             CUE_POINTS.update(cue_pts)
             CUE_FADEIN.update(cue_fi)
+            CUE_DEFAULT_START.update(DB.load_default_cues())
 
             # ── sfx slots ──────────────────────────────────────────────────
             sfx_slots = DB.load_sfx_slots()
