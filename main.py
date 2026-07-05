@@ -185,6 +185,16 @@ def _flat_icon(kind: str, size: int = 16, color: str = '#ffffff') -> QIcon:
         m = int(size * 0.22)
         p.drawRect(m, m, size - m * 2, size - m * 2)
 
+    elif kind == 'sliders':
+        pen.setWidthF(size * 0.14)
+        p.setPen(pen)
+        for i, kx_f, ky_f in ((0, 0.28, 0.62), (1, 0.72, 0.38)):
+            x = size * kx_f
+            p.drawLine(int(x), int(size * 0.08), int(x), int(size * 0.92))
+            p.setBrush(QColor(color))
+            p.drawEllipse(int(x - size * 0.12), int(size * ky_f - size * 0.12),
+                           int(size * 0.24), int(size * 0.24))
+
     p.end()
     return QIcon(px)
 
@@ -3846,6 +3856,14 @@ class SFXEngine:
     def get_slot(self, idx: int) -> str | None:
         return self._slots[idx]
 
+    def set_volume(self, volume: float) -> None:
+        """Ajusta ao vivo o volume do som ativo, se houver."""
+        if self._active_sound is not None:
+            try:
+                self._active_sound.set_volume(max(0.0, min(1.0, volume)))
+            except Exception:
+                pass
+
     @property
     def active_idx(self) -> int | None:
         return self._active_idx
@@ -3860,7 +3878,7 @@ class SFXEngine:
         self._active_sound = None
         self._active_idx   = None
 
-    def play(self, idx: int) -> float:
+    def play(self, idx: int, volume: float = 1.0) -> float:
         """Para qualquer som ativo, toca o slot idx e retorna duração (0 se falhar)."""
         self.stop()
         path = self._slots[idx]
@@ -3869,6 +3887,7 @@ class SFXEngine:
         _ensure_pygame_mixer()
         try:
             sound = pygame.mixer.Sound(path)
+            sound.set_volume(max(0.0, min(1.0, volume)))
             sound.play()
             self._active_sound = sound
             self._active_idx   = idx
@@ -5055,6 +5074,116 @@ class SettingsDialog(QDialog):
         return self._folder_edit.text()
 
 
+class SFXVolumeDialog(QDialog):
+    """Ajusta o volume da sonoplastia e o quanto a música principal é abaixada ao tocá-la."""
+    sig_sfx_volume  = pyqtSignal(float)
+    sig_duck_level  = pyqtSignal(float)
+
+    def __init__(self, sfx_volume: float, duck_level: float, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('Volume da Sonoplastia')
+        self.setModal(True)
+        self.setMinimumWidth(360)
+        self.setStyleSheet(f"""
+            QDialog{{background:{C['bg']};color:{C['text']};}}
+            QLabel{{color:{C['text']};}}
+        """)
+        root = QVBoxLayout(self)
+        root.setSpacing(10)
+        root.setContentsMargins(24, 20, 24, 20)
+
+        title = QLabel('VOLUME DA SONOPLASTIA')
+        title.setStyleSheet(f"font-size:13px;font-weight:bold;color:{C['accent_lt']};letter-spacing:2px;")
+        root.addWidget(title)
+
+        sep = QWidget(); sep.setFixedHeight(1)
+        sep.setStyleSheet(f"background:{C['border2']};")
+        root.addWidget(sep)
+        root.addSpacing(4)
+
+        self._sfx_slider = self._make_row(
+            root, 'Sonoplastia',
+            'Volume do efeito sonoro tocado (0 mudo, 100 volume máximo).',
+            sfx_volume, self._on_sfx_volume)
+
+        self._duck_slider = self._make_row(
+            root, 'Música principal (ao tocar)',
+            'Volume da música principal enquanto a sonoplastia toca por cima dela '
+            '(0 silencia a música, 100 mantém no volume normal).',
+            duck_level, self._on_duck_level)
+
+        root.addSpacing(6)
+        btn_row = QHBoxLayout(); btn_row.setSpacing(8)
+
+        btn_reset = QPushButton('Restaurar padrão')
+        btn_reset.setFixedHeight(32)
+        btn_reset.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_reset.setStyleSheet(f"""
+            QPushButton{{background:{C['panel2']};color:{C['text_dim']};
+                border:1px solid {C['border2']};border-radius:5px;
+                font-size:11px;font-weight:bold;padding:0 16px;}}
+            QPushButton:hover{{background:{C['hover']};color:{C['text']};}}
+        """)
+        btn_reset.clicked.connect(self._reset)
+
+        btn_close = QPushButton('Fechar')
+        btn_close.setFixedHeight(32)
+        btn_close.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_close.setStyleSheet(f"""
+            QPushButton{{background:{C['panel2']};color:{C['text']};
+                border:1px solid {C['border2']};border-radius:5px;
+                font-size:11px;font-weight:bold;padding:0 20px;}}
+            QPushButton:hover{{background:{C['hover']};color:{C['accent_lt']};
+                border-color:{C['accent_lt']};}}
+        """)
+        btn_close.clicked.connect(self.accept)
+
+        btn_row.addWidget(btn_reset)
+        btn_row.addStretch()
+        btn_row.addWidget(btn_close)
+        root.addLayout(btn_row)
+
+    def _make_row(self, root: QVBoxLayout, label: str, help_text: str,
+                   value: float, on_change) -> VolumeSlider:
+        lbl_row = QHBoxLayout(); lbl_row.setSpacing(8)
+        lbl = QLabel(label)
+        lbl.setStyleSheet(f"color:{C['text']};font-size:12px;font-weight:bold;")
+        pct = QLabel(f'{int(round(value * 100))}%')
+        pct.setStyleSheet(f"color:{C['accent_lt']};font-size:12px;font-weight:bold;")
+        pct.setFixedWidth(40)
+        pct.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        lbl_row.addWidget(lbl, 1)
+        lbl_row.addWidget(pct)
+        root.addLayout(lbl_row)
+
+        slider = VolumeSlider()
+        slider.setFixedWidth(312)
+        slider.set_value(value)
+        slider.changed.connect(lambda v: (pct.setText(f'{int(round(v * 100))}%'), on_change(v)))
+        root.addWidget(slider)
+        slider._pct_lbl = pct
+
+        help_lbl = QLabel(help_text)
+        help_lbl.setWordWrap(True)
+        help_lbl.setStyleSheet(f"color:{C['text_dim']};font-size:10px;")
+        root.addWidget(help_lbl)
+        root.addSpacing(6)
+        return slider
+
+    def _on_sfx_volume(self, v: float):
+        self.sig_sfx_volume.emit(v)
+
+    def _on_duck_level(self, v: float):
+        self.sig_duck_level.emit(v)
+
+    def _reset(self):
+        for slider, val in ((self._sfx_slider, 1.0), (self._duck_slider, 0.25)):
+            slider.set_value(val)
+            slider._pct_lbl.setText(f'{int(round(val * 100))}%')
+        self.sig_sfx_volume.emit(1.0)
+        self.sig_duck_level.emit(0.25)
+
+
 # ── Main Window ───────────────────────────────────────────────────────────────
 class MainWindow(QMainWindow):
     _sig_update = pyqtSignal(str, str, str)   # tag, dl_url, body
@@ -5078,6 +5207,8 @@ class MainWindow(QMainWindow):
         self._sfx_engine      = SFXEngine()
         self._sfx_orig_vol: float = 0.8
         self._sfx_ducked:   bool  = False
+        self._sfx_volume:     float = 1.0   # volume de reprodução da sonoplastia (0-1)
+        self._sfx_duck_level: float = 0.25  # % do volume principal mantido durante a sonoplastia
         self._sfx_btns:     list  = []
         self._sfx_tab_btns: list  = []
         self._sfx_page:     int   = 0
@@ -5445,6 +5576,19 @@ class MainWindow(QMainWindow):
             f"QPushButton:hover{{background:#7a0000;border-color:#ff4444;}}")
         btn_stop.clicked.connect(self._sfx_stop_all)
         sfx_h.addWidget(btn_stop)
+        sfx_h.addSpacing(4)
+        btn_sfx_vol = QPushButton()
+        btn_sfx_vol.setIcon(_flat_icon('sliders', 11, C['text_dim']))
+        btn_sfx_vol.setIconSize(QSize(11, 11))
+        btn_sfx_vol.setFixedSize(20, 16)
+        btn_sfx_vol.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_sfx_vol.setToolTip('Ajustar volume da sonoplastia e da música principal')
+        btn_sfx_vol.setStyleSheet(
+            f"QPushButton{{background:{C['panel2']};"
+            f"border:1px solid {C['border2']};border-radius:3px;padding:0;}}"
+            f"QPushButton:hover{{background:{C['hover']};border-color:{C['accent_lt']};}}")
+        btn_sfx_vol.clicked.connect(self._open_sfx_volume_dialog)
+        sfx_h.addWidget(btn_sfx_vol)
         sfx_h.addSpacing(4)
         self._sfx_tab_btns = []
         for pi, letter in enumerate('ABCDE'):
@@ -6119,6 +6263,23 @@ class MainWindow(QMainWindow):
             self._sfx_refresh_btn(prev)
         self._sfx_start_fade_in()
 
+    def _open_sfx_volume_dialog(self):
+        dlg = SFXVolumeDialog(self._sfx_volume, self._sfx_duck_level, parent=self)
+        dlg.sig_sfx_volume.connect(self._on_sfx_volume_change)
+        dlg.sig_duck_level.connect(self._on_sfx_duck_level_change)
+        dlg.exec()
+        DB.set_setting('sfx_volume', str(self._sfx_volume))
+        DB.set_setting('sfx_duck_level', str(self._sfx_duck_level))
+
+    def _on_sfx_volume_change(self, v: float):
+        self._sfx_volume = v
+        self._sfx_engine.set_volume(v)
+
+    def _on_sfx_duck_level_change(self, v: float):
+        self._sfx_duck_level = v
+        if self._sfx_ducked and not self._sfx_fade_timer.isActive():
+            self._engine.set_volume(self._sfx_orig_vol * v)
+
     def _sfx_page_switch(self, page: int):
         self._sfx_page = page
         for i, tb in enumerate(self._sfx_tab_btns):
@@ -6229,7 +6390,7 @@ class MainWindow(QMainWindow):
 
     def _sfx_start_fade_out(self):
         cur    = self._engine._volume
-        target = self._sfx_orig_vol * 0.25
+        target = self._sfx_orig_vol * self._sfx_duck_level
         diff   = cur - target
         self._sfx_fade_target = target
         self._sfx_fade_step   = diff / self._SFX_FADE_OUT_STEPS if diff > 0 else 0
@@ -6254,7 +6415,7 @@ class MainWindow(QMainWindow):
                 self._sfx_fade_timer.stop()
                 self._engine.set_volume(self._sfx_fade_target)
                 idx = self._sfx_pending_idx
-                dur = self._sfx_engine.play(idx)
+                dur = self._sfx_engine.play(idx, self._sfx_volume)
                 self._sfx_refresh_btn(idx)
                 if dur <= 0:
                     self._sfx_start_fade_in()
@@ -6386,6 +6547,12 @@ class MainWindow(QMainWindow):
             if self._cue_device:
                 self._cue_engine.set_device(self._cue_device)
             self._refresh_search_btn()
+
+            try:
+                self._sfx_volume     = max(0.0, min(1.0, float(settings.get('sfx_volume', 1.0))))
+                self._sfx_duck_level = max(0.0, min(1.0, float(settings.get('sfx_duck_level', 0.25))))
+            except (TypeError, ValueError):
+                pass
 
             # ── cue points ─────────────────────────────────────────────────
             cue_pts, cue_fi = DB.load_cue_points()
