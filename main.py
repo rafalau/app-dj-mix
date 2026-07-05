@@ -5460,7 +5460,7 @@ class MainWindow(QMainWindow):
         tbl.addSpacing(12)
 
         # Buscar música button
-        self._btn_search = QPushButton('  BUSCAR MÚSICA  (Ctrl+F)')
+        self._btn_search = QPushButton('  BUSCAR MÚSICA')
         self._btn_search.setIcon(_flat_icon('lupa', 15, '#cccccc'))
         self._btn_search.setIconSize(QSize(15, 15))
         self._btn_search.setFixedHeight(34)
@@ -5729,14 +5729,20 @@ class MainWindow(QMainWindow):
         from PyQt6.QtCore import QEvent
         if (event.type() == QEvent.Type.KeyPress
                 and QApplication.activeWindow() is self):
-            focused = QApplication.focusWidget()
-            if isinstance(focused, QLineEdit):
-                return False
             key   = event.key()
             mods  = event.modifiers()
             ctrl  = bool(mods & Qt.KeyboardModifier.ControlModifier)
             alt   = bool(mods & Qt.KeyboardModifier.AltModifier)
             shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+
+            # Ctrl+F abre a busca mesmo com o foco no campo de filtrar da playlist
+            if ctrl and not alt and not shift and key == Qt.Key.Key_F and self._btn_search.isEnabled():
+                self._open_search()
+                return True
+
+            focused = QApplication.focusWidget()
+            if isinstance(focused, QLineEdit):
+                return False
             plain = not ctrl and not alt and not shift
 
             _NUM = {
@@ -5759,11 +5765,8 @@ class MainWindow(QMainWindow):
                     self._focus_playlist(0)
                 return True
 
-            # Ctrl+F → busca  |  Ctrl+1…9 → playlists 1–9
+            # Ctrl+1…9 → playlists 1–9  (Ctrl+F já tratado acima)
             if ctrl and not alt and not shift:
-                if key == Qt.Key.Key_F and self._btn_search.isEnabled():
-                    self._open_search()
-                    return True
                 if key in _NUM and _NUM[key] >= 1:
                     self._focus_playlist(_NUM[key] - 1)
                     return True
