@@ -1160,7 +1160,8 @@ class AudioEngine(QObject):
             return
         import numpy as np
         new_cursor = int(max(0.0, min(1.0, pos)) * len(self._data))
-        n = max(1, self._samplerate // 100)
+        # ~20ms de fade-in anti-estalo, sempre aplicado (independe do fade-in do CUE)
+        n = max(1, self._samplerate // 50)
         ramp = np.linspace(0.0, 1.0, n, dtype='float32').reshape(-1, 1)
         with self._lock:
             self._cursor      = new_cursor
@@ -1192,8 +1193,9 @@ class AudioEngine(QObject):
         if not HAS_SD or self._data is None:
             return
         import numpy as np
-        # pré-computa ramp de fade-in de ~10 ms para eliminar estalo na entrada
-        n = max(1, self._samplerate // 100)
+        # pré-computa ramp de fade-in de ~20 ms para eliminar estalo na entrada
+        # (sempre aplicado, mesmo com o fade-in do CUE desativado)
+        n = max(1, self._samplerate // 50)
         self._fade_ramp   = np.linspace(0.0, 1.0, n, dtype='float32').reshape(-1, 1)
         self._fade_frames = n
         # pré-computa ramp de fade-out de ~5 ms para eliminar estalo na saída
