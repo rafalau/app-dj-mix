@@ -4589,12 +4589,11 @@ class LayoutDialog(QDialog):
 
 class _FlatBtn(QPushButton):
     """Botão flat padronizado com ícone geométrico.
-    kind: 'export' | 'import' | 'reset_played' | 'reset_all' | 'update'
+    kind: 'export' | 'import' | 'reset_all' | 'update'
     """
     _THEMES = {
         'export':       ('#0d2a1a', '#163520', '#1a6632', '#00cc55', '#ccffdd'),
         'import':       ('#0d1a2a', '#132035', '#1a3366', '#4499ff', '#cce0ff'),
-        'reset_played': ('#2a1e08', '#352510', '#664d00', '#ffaa22', '#fff0cc'),
         'reset_all':    ('#2a0a0a', '#380e0e', '#8b0000', '#ff4444', '#ffcccc'),
         'update':       ('#0d1a2a', '#132035', '#1a3366', '#00ccff', '#ccf0ff'),
     }
@@ -4644,20 +4643,6 @@ class _FlatBtn(QPushButton):
             p.drawRect(ix, iy, 16, 3)
             p.drawRect(ix + 6, iy + 3, 4, 7)
             p.drawPolygon(QPoint(ix + 8, iy + 16), QPoint(ix + 2, iy + 8), QPoint(ix + 14, iy + 8))
-        elif self._kind == 'reset_played':
-            # seta circular (arco + ponta)
-            from PyQt6.QtGui import QPainterPath
-            path = QPainterPath()
-            path.moveTo(ix + 8, iy + 1)
-            path.arcTo(ix + 1, iy + 1, 14, 14, 90, -270)
-            stroke = QPen(QColor(icon_c), 3)
-            stroke.setCapStyle(Qt.PenCapStyle.RoundCap)
-            p.setPen(stroke)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawArc(ix + 1, iy + 1, 14, 14, 90 * 16, -300 * 16)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(icon_c))
-            p.drawPolygon(QPoint(ix + 8, iy), QPoint(ix + 3, iy + 5), QPoint(ix + 13, iy + 5))
         elif self._kind == 'update':
             # seta circular dupla (sync/refresh)
             from PyQt6.QtGui import QPainterPath
@@ -4825,7 +4810,6 @@ class SettingsDialog(QDialog):
         self.setModal(True)
         self.setFixedSize(520, 420)
         self._save_callback  = save_callback
-        self._reset_played   = False
         self._reset_all      = False
         self._import_file    = ''
         self._update_btn_ref = None
@@ -4933,20 +4917,13 @@ class SettingsDialog(QDialog):
 
         row2 = QHBoxLayout()
         row2.setSpacing(8)
-        btn_reset_played = _FlatBtn('reset_played', 'Resetar Tocadas')
-        btn_reset_played.clicked.connect(self._do_reset_played)
         btn_reset_all = _FlatBtn('reset_all', 'Resetar Configurações')
         btn_reset_all.clicked.connect(self._do_reset_all)
-        row2.addWidget(btn_reset_played)
-        row2.addWidget(btn_reset_all)
-        root.addLayout(row2)
-
-        row3 = QHBoxLayout()
-        row3.setSpacing(8)
         btn_update = _FlatBtn('update', f'Verificar Atualização  (v{APP_VERSION})')
         btn_update.clicked.connect(self._do_check_update)
-        row3.addWidget(btn_update)
-        root.addLayout(row3)
+        row2.addWidget(btn_reset_all)
+        row2.addWidget(btn_update)
+        root.addLayout(row2)
 
         _btn_style_cancel = f"""
             QPushButton{{background:{C['panel']};color:{C['text']};
@@ -4974,25 +4951,6 @@ class SettingsDialog(QDialog):
         btn_row.addSpacing(8)
         btn_row.addWidget(btn_ok)
         root.addLayout(btn_row)
-
-    def _do_reset_played(self):
-        msg = QMessageBox(self)
-        msg.setWindowTitle('Resetar tocadas')
-        msg.setText('Limpar o histórico de músicas tocadas em todas as playlists?')
-        msg.setStandardButtons(
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-        msg.setDefaultButton(QMessageBox.StandardButton.No)
-        msg.setStyleSheet(f"""
-            QMessageBox{{background:{C['bg']};color:{C['text']};}}
-            QLabel{{color:{C['text']};font-size:13px;}}
-            QPushButton{{background:{C['panel']};color:{C['text']};
-                border:1px solid {C['border2']};border-radius:5px;
-                font-size:12px;padding:5px 18px;min-width:70px;}}
-            QPushButton:hover{{background:{C['hover']};border-color:{C['accent_lt']};}}
-            QPushButton:default{{background:{C['accent']};color:#000;border:none;font-weight:bold;}}
-        """)
-        if msg.exec() == QMessageBox.StandardButton.Yes:
-            self._reset_played = True
 
     def _do_reset_all(self):
         msg = QMessageBox(self)
@@ -5417,9 +5375,16 @@ class MainWindow(QMainWindow):
         tbl.setContentsMargins(18, 0, 18, 0)
         tbl.setSpacing(14)
 
-        logo = QLabel('DJ MIX')
-        logo.setStyleSheet(
-            f"color:{C['accent_lt']};font-family:'Courier New',Courier,monospace;font-size:16px;font-weight:bold;letter-spacing:3px;")
+        logo = QLabel()
+        logo.setStyleSheet('background:transparent;')
+        _base_path = Path(sys._MEIPASS) if hasattr(sys, '_MEIPASS') else Path(__file__).parent
+        for _name in ('icon_256.png', 'icon_256.ico', 'icon.png', 'icon.ico'):
+            _icon_path = _base_path / 'assets' / _name
+            if _icon_path.exists():
+                logo.setPixmap(QPixmap(str(_icon_path)).scaled(
+                    36, 36, Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation))
+                break
         tbl.addWidget(logo)
 
         tbl.addSpacing(16)
@@ -5484,6 +5449,29 @@ class MainWindow(QMainWindow):
         """)
         self._btn_search.clicked.connect(self._open_search)
         tbl.addWidget(self._btn_search)
+
+        tbl.addSpacing(8)
+
+        # Limpar tocadas button
+        btn_clear_played = QPushButton('  LIMPAR TOCADAS')
+        btn_clear_played.setIcon(_flat_icon('x', 13, '#cccccc'))
+        btn_clear_played.setIconSize(QSize(13, 13))
+        btn_clear_played.setFixedHeight(34)
+        btn_clear_played.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_clear_played.setToolTip('Limpar o histórico de músicas tocadas em todas as playlists')
+        btn_clear_played.setStyleSheet(f"""
+            QPushButton{{
+                background:{C['panel2']};color:{C['text']};
+                border:1px solid {C['border2']};border-radius:5px;
+                font-size:11px;font-weight:bold;letter-spacing:1px;padding:0 14px;
+            }}
+            QPushButton:hover{{
+                background:{C['hover']};color:{C['accent_lt']};
+                border-color:{C['accent_lt']};
+            }}
+        """)
+        btn_clear_played.clicked.connect(self._clear_played)
+        tbl.addWidget(btn_clear_played)
 
         tbl.addStretch()
 
@@ -6281,6 +6269,20 @@ class MainWindow(QMainWindow):
             print(f"reset/db: {e}")
         self._save()
 
+    def _clear_played(self):
+        msg = QMessageBox(self)
+        msg.setWindowTitle('Limpar tocadas')
+        msg.setText('Limpar o histórico de músicas tocadas em todas as playlists?')
+        msg.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        msg.setDefaultButton(QMessageBox.StandardButton.No)
+        msg.setStyleSheet(self._msg_style())
+        if msg.exec() == QMessageBox.StandardButton.Yes:
+            PLAYED_PATHS.clear()
+            for pg in self._pages:
+                for panel in pg.get_panels():
+                    panel._list.viewport().update()
+
     def _open_settings(self):
         dlg = SettingsDialog(
             devices=self._cue_engine.get_devices(),
@@ -6303,11 +6305,6 @@ class MainWindow(QMainWindow):
                 return
             self._start_json_import(data)
             return
-        if dlg._reset_played:
-            PLAYED_PATHS.clear()
-            for pg in self._pages:
-                for panel in pg.get_panels():
-                    panel._list.viewport().update()
         if dlg.result() == QDialog.DialogCode.Accepted:
             self._main_device  = dlg.main_device()
             self._cue_device   = dlg.cue_device()
