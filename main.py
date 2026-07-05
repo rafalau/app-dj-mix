@@ -3271,6 +3271,12 @@ class PlaylistPanel(QWidget):
             lambda idx: self.sig_play.emit(self._model.path_at(idx.row()) or '') if idx.isValid() else None)
         self._list.selectionModel().currentChanged.connect(
             lambda cur, _: self.sig_focus.emit(self._model.path_at(cur.row()) or '') if cur.isValid() else None)
+        # clicked() dispara mesmo clicando na música que já era a "atual" do
+        # modelo (voltar pra uma playlist e clicar na mesma música de antes) —
+        # currentChanged sozinho não refaz o CUE nesse caso, pois o índice
+        # não mudou de verdade.
+        self._list.clicked.connect(
+            lambda idx: self.sig_focus.emit(self._model.path_at(idx.row()) or '') if idx.isValid() else None)
         self._list.keyPressEvent = self._list_key_press
         layout.addWidget(self._list)
 
@@ -5908,6 +5914,10 @@ class MainWindow(QMainWindow):
         if idx >= len(panels):
             return
         target = panels[idx]
+        # mesma razão do _switch_tab: sem limpar, o CUE ficava com o estado
+        # da música focada na playlist anterior até um clique novo
+        self._focused = None
+        self._refresh_cue_buttons()
         for p in panels:
             is_playing = bool(self._current and self._current in p._model.paths())
             if is_playing:
@@ -6060,6 +6070,11 @@ class MainWindow(QMainWindow):
     def _switch_tab(self, idx: int):
         self._stack.setCurrentIndex(idx)
         self._update_tab_btns(idx)
+        # Limpa o foco ao trocar de aba — sem isso, o botão de CUE ficava
+        # mostrando o estado da música focada na aba anterior (ou nem
+        # atualizava) até clicar em outra música e voltar.
+        self._focused = None
+        self._refresh_cue_buttons()
 
     def _update_tab_btns(self, active: int):
         for i, b in enumerate(self._tab_btns):
