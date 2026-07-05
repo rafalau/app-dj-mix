@@ -4613,7 +4613,7 @@ class _FlatBtn(QPushButton):
         'export':       ('#0d2a1a', '#163520', '#1a6632', '#00cc55', '#ccffdd'),
         'import':       ('#0d1a2a', '#132035', '#1a3366', '#4499ff', '#cce0ff'),
         'reset_all':    ('#2a0a0a', '#380e0e', '#8b0000', '#ff4444', '#ffcccc'),
-        'update':       ('#0d1a2a', '#132035', '#1a3366', '#00ccff', '#ccf0ff'),
+        'update':       ('#1e0d2a', '#281035', '#4d1a66', '#aa66ff', '#e8ccff'),
     }
 
     def __init__(self, kind: str, label: str, parent=None):
