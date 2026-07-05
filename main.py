@@ -5375,20 +5375,6 @@ class MainWindow(QMainWindow):
         tbl.setContentsMargins(18, 0, 18, 0)
         tbl.setSpacing(14)
 
-        logo = QLabel()
-        logo.setStyleSheet('background:transparent;')
-        _base_path = Path(sys._MEIPASS) if hasattr(sys, '_MEIPASS') else Path(__file__).parent
-        for _name in ('icon_256.png', 'icon_256.ico', 'icon.png', 'icon.ico'):
-            _icon_path = _base_path / 'assets' / _name
-            if _icon_path.exists():
-                logo.setPixmap(QPixmap(str(_icon_path)).scaled(
-                    36, 36, Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation))
-                break
-        tbl.addWidget(logo)
-
-        tbl.addSpacing(16)
-
         _cue_btn_style = f"""
             QPushButton{{
                 background:{C['panel']};
@@ -6276,7 +6262,15 @@ class MainWindow(QMainWindow):
         msg.setStandardButtons(
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         msg.setDefaultButton(QMessageBox.StandardButton.No)
-        msg.setStyleSheet(self._msg_style())
+        msg.setStyleSheet(f"""
+            QMessageBox{{background:{C['bg']};color:{C['text']};}}
+            QLabel{{color:{C['text']};font-size:13px;}}
+            QPushButton{{background:{C['panel']};color:{C['text']};
+                border:1px solid {C['border2']};border-radius:5px;
+                font-size:12px;padding:5px 18px;min-width:70px;}}
+            QPushButton:hover{{background:{C['hover']};border-color:{C['accent_lt']};}}
+            QPushButton:default{{background:{C['accent']};color:#000;border:none;font-weight:bold;}}
+        """)
         if msg.exec() == QMessageBox.StandardButton.Yes:
             PLAYED_PATHS.clear()
             for pg in self._pages:
