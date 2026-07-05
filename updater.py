@@ -3,6 +3,7 @@ Verificador de atualizações via GitHub Releases.
 Roda em thread separada para não travar a UI.
 """
 import json
+import sys
 import threading
 import urllib.request
 import urllib.error
@@ -48,9 +49,15 @@ def check_for_update(on_update_found, on_no_update=None):
             return
         if is_newer:
             assets = data.get("assets", [])
+            if sys.platform.startswith("win"):
+                ext = ".exe"
+            elif sys.platform.startswith("linux"):
+                ext = ".deb"
+            else:
+                ext = None
             dl_url = next(
                 (a["browser_download_url"] for a in assets
-                 if a["name"].endswith(".exe")),
+                 if ext and a["name"].endswith(ext)),
                 data.get("html_url", APP_URL),
             )
             body = data.get("body", "")

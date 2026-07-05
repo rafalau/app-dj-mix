@@ -404,26 +404,6 @@ def _cue_fadein(path: str) -> list:
         CUE_FADEIN[path] = (CUE_FADEIN[path] + [True] * 5)[:5]
     return CUE_FADEIN[path]
 
-C = {
-    'bg':        '#111111',
-    'panel':     '#1a1a1a',
-    'panel2':    '#202020',
-    'header':    '#0d0d0d',
-    'border':    '#2a2a2a',
-    'border2':   '#383838',
-    'accent':    '#1464b4',
-    'accent2':   '#0d4f9e',
-    'accent_lt': '#1878d4',
-    'text':      '#ffffff',
-    'text_dim':  '#888888',
-    'playing':   '#00dd55',
-    'hover':     '#1a2a3a',
-    'sel':       '#1464b4',
-    'vu_green':  '#00bb44',
-    'vu_yellow': '#ddaa00',
-    'vu_red':    '#dd2222',
-}
-
 # ── Playlist color theme ───────────────────────────────────────────────────────
 def _hex_lighten(h: str, f: float) -> str:
     h = h.lstrip('#')
@@ -435,21 +415,118 @@ def _hex_darken(h: str, f: float) -> str:
     r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
     return f'#{max(0,int(r*(1-f))):02x}{max(0,int(g*(1-f))):02x}{max(0,int(b*(1-f))):02x}'
 
-PLAYLIST_COLORS_DEFAULT: dict[str, str] = {
-    'header':        '#002d6b',
-    'header_text':   '#ffffff',
-    'body_normal':   '#111827',
-    'body_selecting':'#0d2a30',
-    'body_active':   '#0d3a7a',
-    'item_sel':      '#1e3a5f',
-    'item_text':     '#d1d5db',
-    'item_hover':    '#1a2d47',
-    'played_bg':     '#1a1a2a',
-    'played_text':   '#5a6a8a',
-    'playing_bg':    '#0d3d18',
-    'playing_text':  '#00dd55',
+def _hex_emphasize(h: str, f: float) -> str:
+    """Destaca uma cor (hover/ativo/foco): clareia em temas escuros, escurece em claros —
+    clarear uma cor que já é clara lava pra branco e perde contraste."""
+    return _hex_darken(h, f) if THEME_IS_LIGHT else _hex_lighten(h, f)
+
+# ── Temas (presets de layout) ───────────────────────────────────────────────────
+# Cada tema define dois grupos de tokens:
+#   'ui'       → equivalente ao antigo dict C (chrome geral do app)
+#   'playlist' → equivalente ao antigo PLAYLIST_COLORS (cores das playlists)
+# 'header' significa coisas diferentes em cada grupo (chrome vs. cabeçalho da
+# playlist) — por isso ficam em sub-dicionários separados, não um único dict achatado.
+THEMES: dict[str, dict] = {
+    'dark': {
+        'ui': {
+            'bg':          '#111111',
+            'panel':       '#1a1a1a',
+            'panel2':      '#202020',
+            'header':      '#0d0d0d',
+            'border':      '#2a2a2a',
+            'border2':     '#383838',
+            'accent':      '#1464b4',
+            'accent2':     '#0d4f9e',
+            'accent_lt':   '#1878d4',
+            'text':        '#ffffff',
+            'text_dim':    '#888888',
+            'playing':     '#00dd55',
+            'hover':       '#1a2a3a',
+            'sel':         '#1464b4',
+            'vu_green':    '#00bb44',
+            'vu_yellow':   '#ddaa00',
+            'vu_red':      '#dd2222',
+            'waveform_bg':   '#0a0e14',
+            'tooltip_bg':    '#0d1e3a',
+            'tooltip_text':  '#ffffff',
+        },
+        'playlist': {
+            'header':        '#002d6b',
+            'header_text':   '#ffffff',
+            'body_normal':   '#111827',
+            'body_selecting':'#0d2a4a',
+            'body_active':   '#0d3a7a',
+            'item_sel':      '#1e3a5f',
+            'item_text':     '#d1d5db',
+            'item_hover':    '#1a2d47',
+            'played_bg':     '#1a1a2a',
+            'played_text':   '#5a6a8a',
+            'playing_bg':    '#0d3d18',
+            'playing_text':  '#00dd55',
+        },
+    },
+    'claro': {
+        'ui': {
+            'bg':          '#eef1f5',
+            'panel':       '#ffffff',
+            'panel2':      '#f3f5f8',
+            'header':      '#dbe1ea',
+            'border':      '#c7cdd6',
+            'border2':     '#aeb6c2',
+            'accent':      '#1464b4',
+            'accent2':     '#0d4f9e',
+            'accent_lt':   '#1878d4',
+            'text':        '#1b1f24',
+            'text_dim':    '#5b6472',
+            'playing':     '#0a9a46',
+            'hover':       '#dceaff',
+            'sel':         '#1464b4',
+            'vu_green':    '#009944',
+            'vu_yellow':   '#cc9900',
+            'vu_red':      '#cc2222',
+            'waveform_bg':   '#e2e6ec',
+            'tooltip_bg':    '#2b3a55',
+            'tooltip_text':  '#ffffff',
+        },
+        'playlist': {
+            'header':        '#c7dcff',
+            'header_text':   '#0a2a55',
+            'body_normal':   '#f7f9fc',
+            'body_selecting':'#dcebfa',
+            'body_active':   '#d6e8ff',
+            'item_sel':      '#bcd6f7',
+            'item_text':     '#1c232c',
+            'item_hover':    '#e8f0fb',
+            'played_bg':     '#eef0f6',
+            'played_text':   '#8f97a8',
+            'playing_bg':    '#dcf5e2',
+            'playing_text':  '#0a7a35',
+            # cor do header quando a playlist está tocando/selecionada — fixas
+            # (não derivadas de body_active/body_selecting por math de clarear/
+            # escurecer, porque isso dá um azul acinzentado sem graça)
+            'header_active':  '#6fa0d8',
+            'header_focused': '#a9c9ec',
+        },
+    },
 }
-PLAYLIST_COLORS: dict[str, str] = dict(PLAYLIST_COLORS_DEFAULT)
+THEME_LABELS: dict[str, str] = {'dark': 'Escuro', 'claro': 'Claro'}   # ordem de exibição
+
+# Paleta dos 5 slots de CUE — identificadores de slot, não cor de superfície,
+# então não variam por tema. Usada nos botões CUE 1-5 (janela principal e editor).
+CUE_SLOT_HUES     = ['#ffcc00', '#ff6600', '#00dd88', '#cc44ff', '#ff4466']   # vivo
+CUE_SLOT_HUES_DIM  = ['#b8860b', '#b85000', '#007744', '#6600aa', '#aa0033']  # opaco
+
+C: dict[str, str] = {}
+PLAYLIST_COLORS: dict[str, str] = {}
+THEME_IS_LIGHT: bool = False
+
+def _apply_theme(name: str) -> None:
+    global C, PLAYLIST_COLORS, THEME_IS_LIGHT
+    t = THEMES.get(name, THEMES['dark'])
+    C = t['ui']
+    PLAYLIST_COLORS = dict(t['playlist'])
+    THEME_IS_LIGHT = (name != 'dark')
+    _rebuild_panel_ss()
 
 _SS_PANEL: dict[str, str] = {}
 
@@ -458,13 +535,14 @@ def _rebuild_panel_ss() -> None:
     h   = pc['header'];        ht  = pc['header_text']
     bn  = pc['body_normal'];   bs  = pc['body_selecting'];  ba  = pc['body_active']
     sel = pc['item_sel'];      txt = pc['item_text'];       hov = pc['item_hover']
-    h_act = _hex_lighten(ba, 0.35);  h_foc = _hex_lighten(bs, 0.28)
+    h_act = pc.get('header_active')  or _hex_emphasize(ba, 0.35)
+    h_foc = pc.get('header_focused') or _hex_emphasize(bs, 0.28)
     _fam  = ("font-family:'Roboto','DejaVu Sans','Arial',sans-serif;"
              "font-size:15px;font-weight:bold;outline:none;")
     def _sc(sbg: str, sh: str) -> str:
         return (f"QScrollBar:vertical{{background:{sbg};width:12px;border-radius:4px;margin:2px;}}"
                 f"QScrollBar::handle:vertical{{background:{sh};border-radius:4px;min-height:24px;}}"
-                f"QScrollBar::handle:vertical:hover{{background:{_hex_lighten(sh,.3)};}}"
+                f"QScrollBar::handle:vertical:hover{{background:{_hex_emphasize(sh,.3)};}}"
                 "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}")
     _SS_PANEL['inactive'] = (
         f"QListView{{background:{bn};border:1px solid {sel};border-top:none;"
@@ -479,24 +557,24 @@ def _rebuild_panel_ss() -> None:
         f"QListView{{background:{ba};border:1px solid {h_act};border-top:none;"
         f"border-radius:0 0 3px 3px;color:{ht};{_fam}}}"
         "QListView::item{height:22px;padding-left:4px;border-bottom:1px solid rgba(255,255,255,.12);}"
-        f"QListView::item:selected{{background:{_hex_lighten(ba,.4)};}}"
-        f"QListView::item:selected:active{{background:{_hex_lighten(ba,.4)};}}"
-        f"QListView::item:hover{{background:{_hex_lighten(ba,.22)};}}"
+        f"QListView::item:selected{{background:{_hex_emphasize(ba,.4)};}}"
+        f"QListView::item:selected:active{{background:{_hex_emphasize(ba,.4)};}}"
+        f"QListView::item:hover{{background:{_hex_emphasize(ba,.22)};}}"
         "QListView::item:focus{outline:none;}"
         + _sc(_hex_darken(ba, .3), h_act))
     _SS_PANEL['focused'] = (
         f"QListView{{background:{bs};border:1px solid {h_foc};border-top:none;"
-        f"border-radius:0 0 3px 3px;color:{_hex_lighten(txt,.25)};{_fam}}}"
+        f"border-radius:0 0 3px 3px;color:{_hex_emphasize(txt,.25)};{_fam}}}"
         "QListView::item{height:22px;padding-left:4px;border-bottom:1px solid rgba(180,230,240,.10);}"
-        f"QListView::item:selected{{background:{_hex_lighten(bs,.45)};}}"
-        f"QListView::item:selected:active{{background:{_hex_lighten(bs,.45)};}}"
-        f"QListView::item:hover{{background:{_hex_lighten(bs,.25)};}}"
+        f"QListView::item:selected{{background:{_hex_emphasize(bs,.45)};}}"
+        f"QListView::item:selected:active{{background:{_hex_emphasize(bs,.45)};}}"
+        f"QListView::item:hover{{background:{_hex_emphasize(bs,.25)};}}"
         "QListView::item:focus{outline:none;}"
         + _sc(_hex_darken(bs, .3), h_foc))
     _SS_PANEL['hdr_active']  = f"background:{h_act};border-radius:3px 3px 0 0;"
     _SS_PANEL['hdr_focused'] = f"background:{h_foc};border-radius:3px 3px 0 0;"
 
-_rebuild_panel_ss()
+_apply_theme('dark')
 
 PANEL_HEADERS = [
     '#002d6b', '#002d6b', '#002d6b',
@@ -557,6 +635,8 @@ class Database:
         self._conn: sqlite3.Connection | None = None
 
     def open(self) -> None:
+        if self._conn is not None:
+            return
         DB_FILE.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(DB_FILE), check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -1657,7 +1737,7 @@ class WaveformWidget(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.width(), self.height()
 
-        p.fillRect(0, 0, w, h, QColor('#0a0e14'))
+        p.fillRect(0, 0, w, h, QColor(C['waveform_bg']))
 
         if self._peaks is None or len(self._peaks) == 0:
             p.setPen(QColor(C['text_dim']))
@@ -1688,7 +1768,7 @@ class WaveformWidget(QWidget):
             p.fillRect(x, int(cy - bar_h / 2), 1, bar_h, col)
 
         # CUE markers
-        CUE_COLORS = ['#ffcc00', '#ff6600', '#00dd88', '#cc44ff', '#ff4466']
+        CUE_COLORS = CUE_SLOT_HUES
         for i, frac in enumerate(self._cues):
             if frac is None:
                 continue
@@ -1808,7 +1888,7 @@ class CueWindow(QDialog):
 
         # Header row: title + track name
         hdr_row = QHBoxLayout()
-        hdr_lbl = QLabel('🎧  EDITOR CUE — PRÉ-ESCUTA')
+        hdr_lbl = QLabel('EDITOR CUE — PRÉ-ESCUTA')
         hdr_lbl.setStyleSheet(
             f"color:{C['accent_lt']};font-size:14px;font-weight:bold;letter-spacing:2px;")
         self._track_lbl = QLabel('—')
@@ -1915,7 +1995,7 @@ class CueWindow(QDialog):
         cue_row.setSpacing(8)
         self._cue_slot_btns:  list[QPushButton] = []
         self._cue_fade_btns:  list[QPushButton] = []
-        CUE_SLOT_COLORS = ['#b8860b', '#b85000', '#007744', '#6600aa', '#aa0033']
+        CUE_SLOT_COLORS = CUE_SLOT_HUES_DIM
         for i in range(5):
             col = CUE_SLOT_COLORS[i]
 
@@ -2164,8 +2244,8 @@ class CueWindow(QDialog):
             self.sig_cue_changed.emit(self._path)
 
     def _refresh_slot_buttons(self):
-        CUE_SLOT_COLORS = ['#b8860b', '#b85000', '#007744', '#6600aa', '#aa0033']
-        CUE_SLOT_COLORS_LT = ['#ffcc00', '#ff6600', '#00dd88', '#cc44ff', '#ff4466']
+        CUE_SLOT_COLORS = CUE_SLOT_HUES_DIM
+        CUE_SLOT_COLORS_LT = CUE_SLOT_HUES
         if not self._path:
             for i, btn in enumerate(self._cue_slot_btns):
                 col = CUE_SLOT_COLORS[i]
@@ -2222,14 +2302,18 @@ class CueWindow(QDialog):
 
     def _apply_fade_btn_style(self, btn: QPushButton, checked: bool):
         if checked:
+            bg, hover, border, fg = (
+                ('#e0f5e4', '#cceed2', '#2a8a3a', '#1a7a30') if THEME_IS_LIGHT else
+                ('#1a3a1a', '#224422', '#2a6a2a', '#44dd88')
+            )
             btn.setText('FADE IN  ✓')
             btn.setStyleSheet(f"""
                 QPushButton{{
-                    background:#1a3a1a;color:#44dd88;
-                    border:1px solid #2a6a2a;border-radius:3px;
+                    background:{bg};color:{fg};
+                    border:1px solid {border};border-radius:3px;
                     font-size:9px;font-weight:bold;letter-spacing:1px;
                 }}
-                QPushButton:hover{{background:#224422;}}
+                QPushButton:hover{{background:{hover};}}
             """)
         else:
             btn.setText('FADE IN  ✗')
@@ -2639,14 +2723,18 @@ class SongDelegate(QStyledItemDelegate):
             painter.save()
             selected  = bool(option.state & QStyle.StateFlag.State_Selected)
             mouseover = bool(option.state & QStyle.StateFlag.State_MouseOver)
-            if selected:
-                bg = QColor('#2a1a1a')
-            elif mouseover:
-                bg = QColor('#221818')
+            if THEME_IS_LIGHT:
+                bg_sel, bg_hov, bg_norm, fg = '#f5e3e3', '#f8ecec', '#faf2f2', '#9a8a8a'
             else:
-                bg = QColor('#1a1218')
+                bg_sel, bg_hov, bg_norm, fg = '#2a1a1a', '#221818', '#1a1218', '#555566'
+            if selected:
+                bg = QColor(bg_sel)
+            elif mouseover:
+                bg = QColor(bg_hov)
+            else:
+                bg = QColor(bg_norm)
             painter.fillRect(option.rect, bg)
-            painter.setPen(QColor('#555566'))
+            painter.setPen(QColor(fg))
             right_pad = 50 if has_cues else 4
             painter.drawText(
                 option.rect.adjusted(8, 0, -right_pad, 0),
@@ -2660,14 +2748,14 @@ class SongDelegate(QStyledItemDelegate):
             mouseover = bool(option.state & QStyle.StateFlag.State_MouseOver)
             pb = PLAYLIST_COLORS['played_bg']
             if selected:
-                bg = QColor(_hex_lighten(pb, .20))
+                bg = QColor(_hex_emphasize(pb, .20))
             elif mouseover:
-                bg = QColor(_hex_lighten(pb, .10))
+                bg = QColor(_hex_emphasize(pb, .10))
             else:
                 bg = QColor(pb)
             painter.fillRect(option.rect, bg)
             pt = PLAYLIST_COLORS['played_text']
-            painter.setPen(QColor(_hex_lighten(pt, .20)) if (selected or mouseover) else QColor(pt))
+            painter.setPen(QColor(_hex_emphasize(pt, .20)) if (selected or mouseover) else QColor(pt))
             right_pad = 50 if has_cues else 4
             painter.drawText(
                 option.rect.adjusted(8, 0, -right_pad, 0),
@@ -3087,7 +3175,7 @@ class PlaylistPanel(QWidget):
 
         self._count = QLabel("0 músicas")
         self._count.setStyleSheet(
-            "color:rgba(255,255,255,.5);font-size:11px;")
+            "color:rgba(255,255,255,.7);font-size:11px;")
         shl.addWidget(self._count)
         shl.addStretch()
 
@@ -3127,26 +3215,26 @@ class PlaylistPanel(QWidget):
         self._btn_clear.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._btn_clear.setStyleSheet("""
             QPushButton{
-                background:rgba(255,255,255,.08);
-                color:rgba(255,255,255,.4);
+                background:rgba(255,255,255,.18);
+                color:rgba(255,255,255,.8);
                 border:none;
                 border-radius:3px;
                 font-size:9px;
                 font-weight:bold;
             }
             QPushButton:hover{
-                background:rgba(255,255,255,.2);
-                color:rgba(255,255,255,.9);
+                background:rgba(255,255,255,.32);
+                color:white;
             }
         """)
         self._btn_clear.clicked.connect(self._filter_edit.clear)
         shl.addWidget(self._btn_clear)
 
         _arrow_style = """
-            QPushButton{background:rgba(255,255,255,.08);color:rgba(255,255,255,.5);
+            QPushButton{background:rgba(255,255,255,.10);color:rgba(255,255,255,.7);
                         border:none;border-radius:3px;font-size:10px;font-weight:bold;}
-            QPushButton:hover{background:rgba(255,255,255,.22);color:white;}
-            QPushButton:disabled{color:rgba(255,255,255,.15);}
+            QPushButton:hover{background:rgba(255,255,255,.24);color:white;}
+            QPushButton:disabled{color:rgba(255,255,255,.25);}
         """
         shl.addSpacing(4)
         for arrow, tip, fn in [
@@ -3215,23 +3303,6 @@ class PlaylistPanel(QWidget):
         self._style_state = 'focused'
         self._list.setStyleSheet(_SS_PANEL['focused'])
         self._hdr.setStyleSheet(_SS_PANEL['hdr_focused'])
-
-    def refresh_styles(self) -> None:
-        self._hdr_inactive = f"background:{PLAYLIST_COLORS['header']};border-radius:3px 3px 0 0;"
-        self._subhdr.setStyleSheet(f"background:{self._darker(PLAYLIST_COLORS['header'])};")
-        self._lbl.setStyleSheet(
-            f"color:{PLAYLIST_COLORS['header_text']}; font-weight:bold; font-size:15px; "
-            "font-family:'Roboto','DejaVu Sans','Arial',sans-serif; letter-spacing:1px;")
-        for btn in self._hdr_action_btns:
-            self._apply_hdr_btn_style(btn)
-        old = self._style_state
-        self._style_state = None
-        if old == 'active':
-            self.set_active(True)
-        elif old == 'focused':
-            self.set_focused()
-        else:
-            self.set_active(False)
 
     def _list_key_press(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
@@ -3306,11 +3377,11 @@ class PlaylistPanel(QWidget):
 
     def _apply_repeat_style(self):
         _REPEAT_STYLES = [
-            # off — transparente/dim
+            # off — mesma cor dos outros ícones do cabeçalho (renomear/add/limpar)
             ("↻",  'Repetir: OFF',
-             "QPushButton{background:rgba(255,255,255,.10);color:rgba(255,255,255,.40);"
-             "border:none;border-radius:3px;font-size:13px;font-weight:bold;}"
-             "QPushButton:hover{background:rgba(255,255,255,.22);color:white;}"),
+             f"QPushButton{{background:rgba(255,255,255,.12);color:{PLAYLIST_COLORS['header_text']};"
+             f"border:none;border-radius:3px;font-size:13px;font-weight:bold;}}"
+             f"QPushButton:hover{{background:rgba(255,255,255,.28);}}"),
             # repeat 1 — azul accent
             ("↻1", 'Repetir: 1 música',
              "QPushButton{background:#1464b4;color:white;"
@@ -3389,7 +3460,7 @@ class PlaylistPanel(QWidget):
         """)
         if path:
             a_play   = menu.addAction('▶  Reproduzir')
-            a_cue    = menu.addAction('🎧  CUE')
+            a_cue    = menu.addAction('CUE')
 
             m_start = menu.addMenu('⏵  Iniciar tocando...')
             cue_slots   = CUE_POINTS.get(path, [None] * 5)
@@ -3584,14 +3655,21 @@ class TransportButton(QWidget):
             r -= 1.5
 
         # --- glow externo ---
+        # Gradiente radial único (em vez de vários anéis sólidos empilhados —
+        # ficava com bordas serrilhadas e vazava/cortava no limite do widget).
+        # O raio cabe dentro da margem de 3px já reservada acima do círculo.
         if self._hovered:
-            gc = QColor(C['accent_lt'] if self._accent else '#3a4a6a')
-            for i in range(7, 0, -1):
-                gc.setAlpha(i * 9)
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(gc)
-                ri = r + i
-                p.drawEllipse(QRectF(cx - ri, cy - ri, ri * 2, ri * 2))
+            glow_r = r + 3.0
+            gc_in  = QColor(C['accent_lt'] if self._accent else '#3a4a6a')
+            gc_in.setAlpha(110)
+            gc_out = QColor(gc_in)
+            gc_out.setAlpha(0)
+            glow = QRadialGradient(cx, cy, glow_r)
+            glow.setColorAt(0.72, gc_in)
+            glow.setColorAt(1.0, gc_out)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(glow)
+            p.drawEllipse(QRectF(cx - glow_r, cy - glow_r, glow_r * 2, glow_r * 2))
 
         # --- fundo do círculo ---
         p.setPen(Qt.PenStyle.NoPen)
@@ -4218,7 +4296,7 @@ class MusicSearchDialog(QDialog):
             QMenu::separator{{height:1px;background:{C['border2']};margin:3px 0;}}
         """
         for tab_i, tab_letter in enumerate('ABCDE'):
-            sub = menu.addMenu(f'🎵  Sonoplastia {tab_letter}')
+            sub = menu.addMenu(f'Sonoplastia {tab_letter}')
             sub.setStyleSheet(mnu_style)
             for local in range(10):
                 abs_i = tab_i * 10 + local
@@ -4312,7 +4390,9 @@ class LayoutPickerBtn(QPushButton):
                 p.drawRoundedRect(x, y, w, h, 2, 2)
 
         # ── legenda ────────────────────────────────────────────────────
-        lbl_y = self.BH - self.LBL_H
+        # logo abaixo do canvas, com a mesma margem (PAD) usada em cima —
+        # antes ficava colada na borda inferior, sem espaço embaixo
+        lbl_y = cy + ch
         p.setPen(QColor(C['accent'] if checked else C['text_dim']))
         font = QFont('Roboto', 9, QFont.Weight.Bold if checked else QFont.Weight.Normal)
         p.setFont(font)
@@ -4420,39 +4500,25 @@ class ShortcutsDialog(QDialog):
         root.addWidget(btn_close, alignment=Qt.AlignmentFlag.AlignRight)
 
 
-class ColorsDialog(QDialog):
-    _TOKENS = [
-        ('header',         'Barra do título da playlist'),
-        ('header_text',    'Texto e ícones da barra do título'),
-        ('body_normal',    'Fundo da lista de músicas'),
-        ('body_selecting', 'Fundo quando a playlist está selecionada'),
-        ('body_active',    'Fundo quando está tocando desta playlist'),
-        ('item_sel',       'Música clicada / selecionada'),
-        ('item_text',      'Cor do nome das músicas'),
-        ('item_hover',     'Música sob o cursor do mouse'),
-        ('played_bg',      'Fundo de música já reproduzida'),
-        ('played_text',    'Nome de música já reproduzida'),
-        ('playing_bg',     'Fundo da música tocando agora'),
-        ('playing_text',   'Nome da música tocando agora'),
-    ]
+class _ThemeDialog(QDialog):
+    """Escolhe o preset de tema (layout) do app. A troca é aplicada ao reiniciar."""
 
-    def __init__(self, get_panels_fn, db, parent=None):
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self._get_panels = get_panels_fn
-        self._db = db
-        self._work = dict(PLAYLIST_COLORS)
-        self.setWindowTitle('Personalizar Cores')
+        self.setWindowTitle('Tema')
         self.setModal(True)
-        self.setMinimumWidth(380)
+        self.setMinimumWidth(340)
         self.setStyleSheet(f"""
             QDialog{{background:{C['bg']};color:{C['text']};}}
             QLabel{{color:{C['text']};}}
         """)
+        self._current = DB.get_settings().get('theme', 'dark')
+
         root = QVBoxLayout(self)
         root.setSpacing(10)
         root.setContentsMargins(24, 20, 24, 20)
 
-        title = QLabel('PERSONALIZAR CORES DAS PLAYLISTS')
+        title = QLabel('TEMA')
         title.setStyleSheet(f"font-size:13px;font-weight:bold;color:{C['accent_lt']};letter-spacing:2px;")
         root.addWidget(title)
 
@@ -4461,36 +4527,24 @@ class ColorsDialog(QDialog):
         root.addWidget(sep)
         root.addSpacing(4)
 
-        self._swatches: dict[str, QPushButton] = {}
-        for key, label in self._TOKENS:
-            row = QHBoxLayout()
-            row.setSpacing(10)
-            swatch = QPushButton()
-            swatch.setFixedSize(38, 24)
-            swatch.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            swatch.setCursor(Qt.CursorShape.PointingHandCursor)
-            self._set_swatch(swatch, self._work[key])
-            swatch.clicked.connect(lambda _, k=key: self._pick(k))
-            self._swatches[key] = swatch
-            lbl = QLabel(label)
-            lbl.setStyleSheet(f"color:{C['text']};font-size:12px;")
-            row.addWidget(swatch)
-            row.addWidget(lbl, 1)
-            root.addLayout(row)
+        info = QLabel('Escolha o visual do app. A mudança é aplicada ao reiniciar.')
+        info.setWordWrap(True)
+        info.setStyleSheet(f"color:{C['text_dim']};font-size:11px;")
+        root.addWidget(info)
+        root.addSpacing(4)
+
+        self._btns: dict[str, QPushButton] = {}
+        for key, label in THEME_LABELS.items():
+            btn = QPushButton(label)
+            btn.setFixedHeight(40)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.clicked.connect(lambda _, k=key: self._select(k))
+            self._btns[key] = btn
+            root.addWidget(btn)
+        self._refresh_btns()
 
         root.addSpacing(8)
-        btn_row = QHBoxLayout(); btn_row.setSpacing(8)
-
-        btn_reset = QPushButton('Restaurar padrão')
-        btn_reset.setFixedHeight(32)
-        btn_reset.setStyleSheet(f"""
-            QPushButton{{background:{C['panel2']};color:{C['text_dim']};
-                border:1px solid {C['border2']};border-radius:5px;
-                font-size:11px;font-weight:bold;padding:0 16px;}}
-            QPushButton:hover{{background:{C['hover']};color:{C['text']};}}
-        """)
-        btn_reset.clicked.connect(self._reset)
-
         btn_close = QPushButton('Fechar')
         btn_close.setFixedHeight(32)
         btn_close.setStyleSheet(f"""
@@ -4501,39 +4555,52 @@ class ColorsDialog(QDialog):
                 border-color:{C['accent_lt']};}}
         """)
         btn_close.clicked.connect(self.accept)
+        root.addWidget(btn_close, alignment=Qt.AlignmentFlag.AlignRight)
 
-        btn_row.addWidget(btn_reset)
-        btn_row.addStretch()
-        btn_row.addWidget(btn_close)
-        root.addLayout(btn_row)
+    def _refresh_btns(self) -> None:
+        for key, btn in self._btns.items():
+            if key == self._current:
+                btn.setStyleSheet(f"""
+                    QPushButton{{background:{C['accent']};color:white;
+                        border:2px solid {C['accent_lt']};border-radius:6px;
+                        font-size:12px;font-weight:bold;}}
+                """)
+            else:
+                btn.setStyleSheet(f"""
+                    QPushButton{{background:{C['panel2']};color:{C['text']};
+                        border:2px solid {C['border2']};border-radius:6px;
+                        font-size:12px;font-weight:bold;}}
+                    QPushButton:hover{{border-color:{C['accent_lt']};}}
+                """)
 
-    @staticmethod
-    def _set_swatch(btn: QPushButton, color: str) -> None:
-        btn.setStyleSheet(
-            f"QPushButton{{background:{color};border:2px solid #555;border-radius:4px;}}"
-            "QPushButton:hover{border-color:#aaa;}"
-        )
+    def _select(self, key: str) -> None:
+        if key == self._current:
+            return
+        DB.set_setting('theme', key)
+        self._current = key
+        self._refresh_btns()
 
-    def _pick(self, key: str) -> None:
-        from PyQt6.QtWidgets import QColorDialog
-        color = QColorDialog.getColor(QColor(self._work[key]), self, 'Escolher cor')
-        if color.isValid():
-            self._work[key] = color.name()
-            self._set_swatch(self._swatches[key], color.name())
-            self._apply_live()
-
-    def _apply_live(self) -> None:
-        PLAYLIST_COLORS.update(self._work)
-        _rebuild_panel_ss()
-        for p in self._get_panels():
-            p.refresh_styles()
-        self._db.set_setting('playlist_colors', json.dumps(self._work))
-
-    def _reset(self) -> None:
-        self._work = dict(PLAYLIST_COLORS_DEFAULT)
-        for key, _ in self._TOKENS:
-            self._set_swatch(self._swatches[key], self._work[key])
-        self._apply_live()
+        msg = QMessageBox(self)
+        msg.setWindowTitle('Tema alterado')
+        msg.setText(f'Tema "{THEME_LABELS[key]}" salvo. Reinicie o app para aplicar.')
+        msg.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        msg.button(QMessageBox.StandardButton.Yes).setText('Reiniciar agora')
+        msg.button(QMessageBox.StandardButton.No).setText('Depois')
+        msg.setDefaultButton(QMessageBox.StandardButton.No)
+        msg.setStyleSheet(f"""
+            QMessageBox{{background:{C['bg']};color:{C['text']};}}
+            QLabel{{color:{C['text']};font-size:13px;}}
+            QPushButton{{background:{C['panel']};color:{C['text']};
+                border:1px solid {C['border2']};border-radius:5px;
+                font-size:12px;padding:5px 18px;min-width:70px;}}
+            QPushButton:hover{{background:{C['hover']};border-color:{C['accent_lt']};}}
+            QPushButton:default{{background:{C['accent']};color:#fff;border:none;font-weight:bold;}}
+        """)
+        if msg.exec() == QMessageBox.StandardButton.Yes:
+            parent = self.parent()
+            self.accept()
+            if parent is not None and hasattr(parent, '_restart_app'):
+                parent._restart_app()
 
 
 class LayoutDialog(QDialog):
@@ -4611,12 +4678,26 @@ class _FlatBtn(QPushButton):
     """Botão flat padronizado com ícone geométrico.
     kind: 'export' | 'import' | 'reset_all' | 'update'
     """
-    _THEMES = {
-        'export':       ('#0d2a1a', '#163520', '#1a6632', '#00cc55', '#ccffdd'),
-        'import':       ('#0d1a2a', '#132035', '#1a3366', '#4499ff', '#cce0ff'),
-        'reset_all':    ('#2a0a0a', '#380e0e', '#8b0000', '#ff4444', '#ffcccc'),
-        'update':       ('#1e0d2a', '#281035', '#4d1a66', '#aa66ff', '#e8ccff'),
+    # (background, hover, borda, ícone, texto) — por modo, pra não virar um
+    # retângulo quase preto dentro de um diálogo de fundo claro.
+    _THEMES_BY_MODE = {
+        'dark': {
+            'export':       ('#0d2a1a', '#163520', '#1a6632', '#00cc55', '#ccffdd'),
+            'import':       ('#0d1a2a', '#132035', '#1a3366', '#4499ff', '#cce0ff'),
+            'reset_all':    ('#2a0a0a', '#380e0e', '#8b0000', '#ff4444', '#ffcccc'),
+            'update':       ('#1e0d2a', '#281035', '#4d1a66', '#aa66ff', '#e8ccff'),
+        },
+        'claro': {
+            'export':       ('#e3f7ea', '#d0f0dc', '#1a6632', '#0a8a3d', '#0a5c29'),
+            'import':       ('#e3edfb', '#d2e3f9', '#1a3366', '#1464b4', '#0d3d73'),
+            'reset_all':    ('#fbe3e3', '#f8d0d0', '#8b0000', '#c62828', '#7a1414'),
+            'update':       ('#efe3fb', '#e6d2f8', '#4d1a66', '#7a3fc4', '#4a2170'),
+        },
     }
+
+    @property
+    def _THEMES(self):
+        return self._THEMES_BY_MODE['claro' if THEME_IS_LIGHT else 'dark']
 
     def __init__(self, kind: str, label: str, parent=None):
         super().__init__(parent)
@@ -4962,7 +5043,7 @@ class SettingsDialog(QDialog):
             QPushButton:hover{{background:{C['hover']};border-color:{C['accent_lt']};}}
         """
         _btn_style_ok = f"""
-            QPushButton{{background:{C['accent']};color:#000000;
+            QPushButton{{background:{C['accent']};color:#ffffff;
                 border:none;border-radius:5px;
                 font-size:12px;font-weight:bold;padding:0 18px;}}
             QPushButton:hover{{background:{C['accent_lt']};}}
@@ -5044,7 +5125,7 @@ class SettingsDialog(QDialog):
                 border:1px solid {C['border2']};border-radius:5px;
                 font-size:12px;padding:5px 18px;min-width:70px;}}
             QPushButton:hover{{background:{C['hover']};border-color:{C['accent_lt']};}}
-            QPushButton:default{{background:{C['accent']};color:#000;border:none;font-weight:bold;}}
+            QPushButton:default{{background:{C['accent']};color:#fff;border:none;font-weight:bold;}}
         """)
         if msg.exec() == QMessageBox.StandardButton.Yes:
             self._import_file = src
@@ -5380,8 +5461,8 @@ class MainWindow(QMainWindow):
                 background:{C['accent_lt']};
             }}
             QToolTip{{
-                color: #ffffff;
-                background-color: #0d1e3a;
+                color: {C['tooltip_text']};
+                background-color: {C['tooltip_bg']};
                 border: 1px solid {C['accent']};
                 padding: 4px 8px;
                 border-radius: 4px;
@@ -5483,20 +5564,24 @@ class MainWindow(QMainWindow):
         tbl.addSpacing(8)
 
         # Limpar tocadas button
+        _reset_bg, _reset_hover, _reset_border, _reset_fg = (
+            ('#fdf0dc', '#fae6c2', '#cc9933', '#8a5a00') if THEME_IS_LIGHT else
+            ('#2a1e08', '#352510', '#664d00', '#ffaa22')
+        )
         btn_clear_played = QPushButton('  RESET')
-        btn_clear_played.setIcon(_flat_icon('reset', 13, '#ffaa22'))
+        btn_clear_played.setIcon(_flat_icon('reset', 13, _reset_fg))
         btn_clear_played.setIconSize(QSize(13, 13))
         btn_clear_played.setFixedHeight(34)
         btn_clear_played.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn_clear_played.setToolTip('Limpar o histórico de músicas tocadas em todas as playlists')
         btn_clear_played.setStyleSheet(f"""
             QPushButton{{
-                background:#2a1e08;color:#ffaa22;
-                border:1px solid #664d00;border-radius:5px;
+                background:{_reset_bg};color:{_reset_fg};
+                border:1px solid {_reset_border};border-radius:5px;
                 font-size:11px;font-weight:bold;letter-spacing:1px;padding:0 14px;
             }}
             QPushButton:hover{{
-                background:#352510;border-color:#ffaa22;
+                background:{_reset_hover};border-color:{_reset_fg};
             }}
         """)
         btn_clear_played.clicked.connect(self._clear_played)
@@ -5563,12 +5648,12 @@ class MainWindow(QMainWindow):
             QPushButton:hover{{background:{C['hover']};color:{C['text']};
                 border-color:{C['accent_lt']};}}
         """
-        btn_colors = QPushButton('CORES')
-        btn_colors.setFixedSize(52, 28)
-        btn_colors.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        btn_colors.setStyleSheet(_small_btn_style)
-        btn_colors.clicked.connect(lambda: ColorsDialog(self._get_all_panels, DB, self).exec())
-        sl.addWidget(btn_colors)
+        btn_theme = QPushButton('TEMA')
+        btn_theme.setFixedSize(52, 28)
+        btn_theme.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_theme.setStyleSheet(_small_btn_style)
+        btn_theme.clicked.connect(lambda: _ThemeDialog(self).exec())
+        sl.addWidget(btn_theme)
 
         sl.addSpacing(4)
 
@@ -5649,16 +5734,20 @@ class MainWindow(QMainWindow):
             f"color:{C['text_dim']};font-size:9px;font-weight:bold;letter-spacing:2px;")
         sfx_h.addWidget(sfx_lbl)
         sfx_h.addStretch()
+        _stop_bg, _stop_hover, _stop_border, _stop_fg = (
+            ('#fbe0e0', '#f6c9c9', '#e6432a', '#c62828') if THEME_IS_LIGHT else
+            ('#5a0000', '#7a0000', '#aa0000', '#ff4444')
+        )
         btn_stop = QPushButton(' STOP')
-        btn_stop.setIcon(_flat_icon('stop', 10, '#ff4444'))
+        btn_stop.setIcon(_flat_icon('stop', 10, _stop_fg))
         btn_stop.setIconSize(QSize(10, 10))
         btn_stop.setFixedSize(46, 16)
         btn_stop.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn_stop.setStyleSheet(
-            f"QPushButton{{background:#5a0000;color:#ff4444;"
-            f"border:1px solid #aa0000;border-radius:3px;"
+            f"QPushButton{{background:{_stop_bg};color:{_stop_fg};"
+            f"border:1px solid {_stop_border};border-radius:3px;"
             f"font-size:7px;font-weight:bold;padding:0;}}"
-            f"QPushButton:hover{{background:#7a0000;border-color:#ff4444;}}")
+            f"QPushButton:hover{{background:{_stop_hover};border-color:{_stop_fg};}}")
         btn_stop.clicked.connect(self._sfx_stop_all)
         sfx_h.addWidget(btn_stop)
         sfx_h.addSpacing(4)
@@ -5861,8 +5950,8 @@ class MainWindow(QMainWindow):
                     panel.set_active(False)
 
     # Pre-computed CUE button stylesheets — built once at class level
-    _CUE_COLORS    = ['#7a5800', '#7a3000', '#005533', '#440077', '#770022']
-    _CUE_COLORS_LT = ['#ffcc00', '#ff6600', '#00dd88', '#cc44ff', '#ff4466']
+    _CUE_COLORS    = CUE_SLOT_HUES_DIM
+    _CUE_COLORS_LT = CUE_SLOT_HUES
     _CUE_SS_ON: list[str] = []   # filled lazily
     _CUE_SS_OFF: str = ''        # filled lazily
     _CUE_SS_READY = False
@@ -6069,12 +6158,6 @@ class MainWindow(QMainWindow):
 
         self._stack.setCurrentIndex(cur_idx)
         self._update_tab_btns(cur_idx)
-
-    def _get_all_panels(self) -> list:
-        panels = []
-        for page in self._pages:
-            panels.extend(page.get_panels())
-        return panels
 
     def _open_layout_dialog(self):
         dlg = LayoutDialog(self._grid_cols, self._grid_rows, parent=self)
@@ -6311,7 +6394,7 @@ class MainWindow(QMainWindow):
                 border:1px solid {C['border2']};border-radius:5px;
                 font-size:12px;padding:5px 18px;min-width:70px;}}
             QPushButton:hover{{background:{C['hover']};border-color:{C['accent_lt']};}}
-            QPushButton:default{{background:{C['accent']};color:#000;border:none;font-weight:bold;}}
+            QPushButton:default{{background:{C['accent']};color:#fff;border:none;font-weight:bold;}}
         """)
         if msg.exec() == QMessageBox.StandardButton.Yes:
             PLAYED_PATHS.clear()
@@ -6357,7 +6440,7 @@ class MainWindow(QMainWindow):
 
     def _sfx_tab_style(self, active: bool) -> str:
         if active:
-            return (f"QPushButton{{background:{C['accent']};color:#000000;"
+            return (f"QPushButton{{background:{C['accent']};color:#ffffff;"
                     f"border:none;border-radius:3px;"
                     f"font-size:8px;font-weight:bold;padding:0;}}"
                     f"QPushButton:hover{{background:{C['accent']};}}")
@@ -6401,18 +6484,26 @@ class MainWindow(QMainWindow):
 
     def _sfx_btn_style(self, path: str | None, playing: bool = False) -> str:
         if playing:
+            bg, hover, border, fg = (
+                ('#fde3df', '#fbd0c9', '#e6432a', '#c23a1e') if THEME_IS_LIGHT else
+                ('#3a1a1a', '#4a2222', '#ff4422', '#ff6644')
+            )
             return (
-                f"QPushButton{{background:#3a1a1a;color:#ff6644;"
-                f"border:2px solid #ff4422;border-radius:4px;"
+                f"QPushButton{{background:{bg};color:{fg};"
+                f"border:2px solid {border};border-radius:4px;"
                 f"font-size:9px;font-weight:bold;text-align:center;padding:2px;}}"
-                f"QPushButton:hover{{background:#4a2222;border-color:#ff6644;}}"
+                f"QPushButton:hover{{background:{hover};border-color:{fg};}}"
             )
         if path:
+            bg, hover, border, fg = (
+                ('#e0f5e4', '#cceed2', '#2a8a3a', '#1a7a30') if THEME_IS_LIGHT else
+                ('#1a3a1a', '#224422', '#2a5a2a', '#44dd88')
+            )
             return (
-                f"QPushButton{{background:#1a3a1a;color:#44dd88;"
-                f"border:1px solid #2a5a2a;border-radius:4px;"
+                f"QPushButton{{background:{bg};color:{fg};"
+                f"border:1px solid {border};border-radius:4px;"
                 f"font-size:9px;font-weight:bold;text-align:center;padding:2px;}}"
-                f"QPushButton:hover{{background:#224422;border-color:#44dd88;}}"
+                f"QPushButton:hover{{background:{hover};border-color:{fg};}}"
             )
         return (
             f"QPushButton{{background:{C['panel']};color:{C['text_dim']};"
@@ -6446,7 +6537,7 @@ class MainWindow(QMainWindow):
             QMenu::item{{padding:6px 18px;border-radius:3px;}}
             QMenu::item:selected{{background:{C['sel']};}}
         """)
-        a_set   = menu.addAction(f'🎵  Escolher arquivo para slot {slot_lbl}')
+        a_set   = menu.addAction(f'Escolher arquivo para slot {slot_lbl}')
         a_clear = menu.addAction(f'✕  Limpar slot {slot_lbl}')
         action  = menu.exec(btn.mapToGlobal(btn.rect().bottomLeft()))
         if action == a_set:
@@ -6640,16 +6731,6 @@ class MainWindow(QMainWindow):
             # ── settings ───────────────────────────────────────────────────
             settings = DB.get_settings()
 
-            # ── playlist colors ─────────────────────────────────────────────
-            colors_raw = settings.get('playlist_colors', '')
-            if colors_raw:
-                try:
-                    saved = json.loads(colors_raw)
-                    PLAYLIST_COLORS.update({k: v for k, v in saved.items() if k in PLAYLIST_COLORS})
-                    _rebuild_panel_ss()
-                except Exception:
-                    pass
-
             self._main_device  = settings.get('main_device', '')
             self._cue_device   = settings.get('cue_device', '')
             self._music_folder = settings.get('music_folder', '')
@@ -6729,6 +6810,10 @@ class MainWindow(QMainWindow):
                 panel._model.update_missing(missing)
 
     def closeEvent(self, ev):
+        self._teardown()
+        ev.accept()
+
+    def _teardown(self):
         QApplication.instance().removeEventFilter(self)
         self._save()
         self._engine.stop()
@@ -6736,7 +6821,11 @@ class MainWindow(QMainWindow):
         if HAS_PYGAME:
             pygame.quit()
         DB.close()
-        ev.accept()
+
+    def _restart_app(self):
+        """Encerra tudo e reinicia o processo do zero (usado ao trocar de tema)."""
+        self._teardown()
+        os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
 # ── File Validator (background thread) ───────────────────────────────────────
@@ -6905,6 +6994,21 @@ def main():
     app.setApplicationName('DJ Mix Player')
 
     _base = Path(sys._MEIPASS) if hasattr(sys, '_MEIPASS') else Path(__file__).parent
+
+    # Traduz os textos padrão do Qt (botões Yes/No/OK/Cancel de QMessageBox,
+    # QDialogButtonBox etc.) para Português do Brasil.
+    from PyQt6.QtCore import QTranslator, QLibraryInfo
+    _translator = QTranslator(app)
+    _qm_name = 'qtbase_pt_BR'
+    _loaded = _translator.load(_qm_name, QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath))
+    if not _loaded:
+        _loaded = _translator.load(_qm_name, str(_base / 'translations'))
+    if _loaded:
+        app.installTranslator(_translator)
+
+    DB.open()
+    _apply_theme(DB.get_settings().get('theme', 'dark'))
+
     app.setWindowIcon(QIcon(str(_base / 'assets' / 'icon.ico')))
 
     splash = _SplashScreen(APP_VERSION, _base)

@@ -1,7 +1,11 @@
 # djmix_linux.spec — PyInstaller spec para DJ Mix Player (Linux / Flatpak)
 # Para buildar: pyinstaller djmix_linux.spec
 
+from PyQt6.QtCore import QLibraryInfo
+
 block_cipher = None
+
+_qt_translations = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
 
 a = Analysis(
     ['main.py'],
@@ -15,6 +19,7 @@ a = Analysis(
         ('assets',     'assets'),
         ('version.py', '.'),
         ('updater.py', '.'),
+        (f'{_qt_translations}/qtbase_pt_BR.qm', 'translations'),
     ],
     hiddenimports=[
         'sounddevice',

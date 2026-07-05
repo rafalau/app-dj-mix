@@ -2,10 +2,12 @@
 # Para buildar: pyinstaller djmix_windows.spec
 
 from PyInstaller.utils.hooks import collect_all
+from PyQt6.QtCore import QLibraryInfo
 
 block_cipher = None
 
 av_datas, av_binaries, av_hiddenimports = collect_all('av')
+_qt_translations = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
 
 a = Analysis(
     ['main.py'],
@@ -16,6 +18,7 @@ a = Analysis(
         ('assets',     'assets'),
         ('version.py', '.'),
         ('updater.py', '.'),
+        (f'{_qt_translations}/qtbase_pt_BR.qm', 'translations'),
     ] + av_datas,
     hiddenimports=[
         'sounddevice',
