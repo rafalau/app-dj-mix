@@ -7511,7 +7511,20 @@ class MainWindow(QMainWindow):
     def _restart_app(self):
         """Encerra tudo e reinicia o processo do zero (usado ao trocar de tema)."""
         self._teardown()
-        os.execv(sys.executable, [sys.executable] + sys.argv)
+        exe = sys.executable
+        if sys.platform == 'win32':
+            import subprocess
+            # os.execv no Windows cria o novo processo antes de encerrar o atual,
+            # causando conflito no banco. cmd /c timeout garante que este processo
+            # termina completamente antes do novo iniciar.
+            subprocess.Popen(
+                f'cmd /c timeout /t 1 /nobreak >nul && start "" "{exe}"',
+                shell=True,
+                creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
+            os._exit(0)
+        else:
+            os.execv(exe, [exe] + sys.argv)
 
 
 # ── File Validator (background thread) ───────────────────────────────────────
