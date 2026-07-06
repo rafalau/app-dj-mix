@@ -1065,10 +1065,54 @@ def _sfx_cache_key(path: str, mtime: float, in_frac: float, out_frac: float,
 
 def _render_sfx_segment(path: str, in_frac: float, out_frac: float,
                          fade_in: float, fade_out: float) -> bytes:
-    """Lê o arquivo, recorta [in_frac,out_frac] e aplica fade nas bordas.
-    Devolve os bytes de um WAV (mesma taxa nativa do arquivo original)."""
+    """Lê o arquivo (soundfile → pyav → ffmpeg), recorta e aplica fade.
+    Devolve bytes de WAV PCM_16. Suporta WMA, AAC, M4A e qualquer formato
+    que um dos backends conseguir decodificar."""
     import numpy as np
-    data, sr = sf.read(path, dtype='float32', always_2d=True)
+    data: 'np.ndarray | None' = None
+    sr: float = 44100.0
+
+    if HAS_SF:
+        try:
+            data, _sr = sf.read(path, dtype='float32', always_2d=True)
+            sr = float(_sr)
+        except Exception:
+            pass
+
+    if data is None and HAS_AV:
+        try:
+            container = _av.open(path)
+            ast = next((s for s in container.streams if s.type == 'audio'), None)
+            if ast:
+                native_sr = ast.sample_rate or 44100
+                rs = _av.AudioResampler(format='fltp', layout='stereo', rate=native_sr)
+                frs: list = []
+                for frame in container.decode(audio=0):
+                    for rf in rs.resample(frame):
+                        frs.append(rf.to_ndarray().T.astype('float32'))
+                container.close()
+                if frs:
+                    data = np.concatenate(frs, axis=0)
+                    sr = float(native_sr)
+        except Exception:
+            pass
+
+    if data is None and HAS_FFMPEG:
+        try:
+            import subprocess
+            proc = subprocess.run(
+                ['ffmpeg', '-i', path, '-f', 'f32le', '-ar', '44100', '-ac', '2', 'pipe:1'],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                data = np.frombuffer(proc.stdout, dtype='float32').reshape(-1, 2)
+                sr = 44100.0
+        except Exception:
+            pass
+
+    if data is None:
+        raise RuntimeError(f"Nenhum backend conseguiu decodificar: {path}")
+
     n = len(data)
     i0 = int(max(0.0, min(1.0, in_frac)) * n)
     i1 = int(max(0.0, min(1.0, out_frac)) * n)
@@ -1082,7 +1126,16 @@ def _render_sfx_segment(path: str, in_frac: float, out_frac: float,
         n_fo = min(len(seg), max(1, int(fade_out * sr)))
         seg[-n_fo:] *= np.linspace(1.0, 0.0, n_fo, dtype='float32').reshape(-1, 1)
     buf = io.BytesIO()
-    sf.write(buf, seg, int(sr), format='WAV', subtype='PCM_16')
+    if HAS_SF:
+        sf.write(buf, seg, int(sr), format='WAV', subtype='PCM_16')
+    else:
+        import wave
+        pcm = (seg * 32767.0).clip(-32768, 32767).astype('int16')
+        with wave.open(buf, 'wb') as wf:
+            wf.setnchannels(seg.shape[1])
+            wf.setsampwidth(2)
+            wf.setframerate(int(sr))
+            wf.writeframes(pcm.tobytes())
     return buf.getvalue()
 
 
@@ -4626,14 +4679,21 @@ class SFXEngine:
             print(f"SFX: {e}")
             return 0.0
 
+    # Formatos que pygame.mixer.Sound não consegue tocar de forma confiável
+    # (SDL_mixer não tem codec nativo) — sempre converte para WAV em cache.
+    _NEEDS_CONVERSION = {'.wma', '.m4a', '.aac', '.opus'}
+
     def _resolve_play_path(self, path: str) -> str:
-        """Dado o arquivo de origem, devolve o caminho que deve ser carregado:
-        o próprio path se não houver in/out ou fade configurado (ou se algo
-        falhar), senão o caminho de um WAV recortado/com fade em cache.
-        Arquivos nunca editados usam o padrão (fade in/out ligado) — por isso
-        cai no DEFAULT_SFX_TRIM em vez de pular direto pro path original."""
+        """Retorna o path a ser carregado pelo pygame: o original se for um
+        formato nativo e sem trim, ou um WAV em cache (recortado + fade)."""
         trim = SFX_TRIM.get(path, DEFAULT_SFX_TRIM)
-        if not _sfx_trim_needs_processing(trim) or not HAS_SF:
+        ext  = Path(path).suffix.lower()
+        needs_conversion = ext in self._NEEDS_CONVERSION
+        needs_processing = _sfx_trim_needs_processing(trim)
+
+        if not needs_processing and not needs_conversion:
+            return path
+        if not (HAS_SF or HAS_AV or HAS_FFMPEG):
             return path
         try:
             mtime  = _file_mtime(path)
@@ -4649,7 +4709,7 @@ class SFXEngine:
                 os.replace(tmp, cached)
             return str(cached)
         except Exception as e:
-            print(f"SFX trim render: {e}")
+            print(f"SFX render: {e}")
             return path
 
 
@@ -4731,7 +4791,8 @@ class MusicSearchDialog(QDialog):
             }}
             QListWidget::item{{padding:8px 12px;border-bottom:1px solid {C['border']};}}
             QListWidget::item:selected{{background:{C['sel']};color:white;}}
-            QListWidget::item:hover{{background:{C['hover']};}}
+            QListWidget::item:hover{{background:{C['hover']};color:{C['text']};}}
+            QListWidget::item:selected:hover{{background:{C['sel']};color:white;}}
         """)
         self._list.itemDoubleClicked.connect(self._on_item_activated)
         self._list.itemActivated.connect(self._on_item_activated)
