@@ -2395,7 +2395,7 @@ class CueWindow(QDialog):
             QMenu{{background:{C['panel2']};border:1px solid {C['border2']};
                    color:{C['text']};padding:4px;}}
             QMenu::item{{padding:5px 18px;border-radius:3px;}}
-            QMenu::item:selected{{background:{C['sel']};}}
+            QMenu::item:selected{{background:{C['sel']};color:#ffffff;}}
         """)
         a_goto  = menu.addAction(f'▶  Ir até CUE {idx+1}')
         a_clear = menu.addAction(f'✕  Limpar CUE {idx+1}')
@@ -2859,7 +2859,7 @@ class SFXTrimDialog(QDialog):
             QMenu{{background:{C['panel2']};border:1px solid {C['border2']};
                    color:{C['text']};padding:4px;}}
             QMenu::item{{padding:5px 18px;border-radius:3px;}}
-            QMenu::item:selected{{background:{C['sel']};}}
+            QMenu::item:selected{{background:{C['sel']};color:#ffffff;}}
         """)
         label = 'IN' if idx == 0 else 'OUT'
         a_goto  = menu.addAction(f'▶  Ir até {label}')
@@ -4071,7 +4071,7 @@ class PlaylistPanel(QWidget):
             QMenu{{background:{C['panel2']};border:1px solid {C['border2']};
                    color:{C['text']};padding:4px;font-size:14px;font-weight:bold;}}
             QMenu::item{{padding:7px 20px;border-radius:3px;}}
-            QMenu::item:selected{{background:{C['sel']};}}
+            QMenu::item:selected{{background:{C['sel']};color:#ffffff;}}
             QMenu::item:disabled{{color:{C['text_dim']};}}
         """)
         if path:
@@ -4928,7 +4928,7 @@ class MusicSearchDialog(QDialog):
             QMenu{{background:{C['panel2']};border:1px solid {C['border2']};
                    color:{C['text']};padding:4px;}}
             QMenu::item{{padding:6px 18px;border-radius:3px;font-size:13px;}}
-            QMenu::item:selected{{background:{C['sel']};}}
+            QMenu::item:selected{{background:{C['sel']};color:#ffffff;}}
             QMenu::separator{{height:1px;background:{C['border2']};margin:3px 0;}}
         """)
         act_play = menu.addAction('▶  Tocar agora')
@@ -4942,7 +4942,7 @@ class MusicSearchDialog(QDialog):
             QMenu{{background:{C['panel2']};border:1px solid {C['border2']};
                    color:{C['text']};padding:4px;}}
             QMenu::item{{padding:6px 18px;border-radius:3px;font-size:13px;}}
-            QMenu::item:selected{{background:{C['sel']};}}
+            QMenu::item:selected{{background:{C['sel']};color:#ffffff;}}
             QMenu::separator{{height:1px;background:{C['border2']};margin:3px 0;}}
         """
         for tab_i, tab_letter in enumerate('ABCDE'):
