@@ -25,7 +25,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install PyQt6 pygame mutagen sounddevice soundfile numpy pillow pyinstaller
+          pip install PyQt6 pygame mutagen sounddevice soundfile numpy pillow pyinstaller av
 
       - name: Generate icon
         run: py assets/create_icon.py
