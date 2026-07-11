@@ -4080,13 +4080,15 @@ class PlaylistPanel(QWidget):
             drop_pt  = e.position().toPoint() - self._list.pos()
             drop_idx = self._list.indexAt(drop_pt)
             insert_row = drop_idx.row() if drop_idx.isValid() else self._model.rowCount()
+            copy_mode = bool(e.modifiers() & Qt.KeyboardModifier.ControlModifier)
             added = self._model.insert_path_at(path, name, insert_row)
             if added:
                 self._upd_count()
-                src = _PANEL_REGISTRY.get(src_id)
-                if src is not None and src is not self:
-                    src._model.remove_path(path)
-                    src._upd_count()
+                if not copy_mode:
+                    src = _PANEL_REGISTRY.get(src_id)
+                    if src is not None and src is not self:
+                        src._model.remove_path(path)
+                        src._upd_count()
             e.acceptProposedAction()
             return
         # drop externo (arquivo/pasta)
@@ -4318,6 +4320,16 @@ class PlaylistPanel(QWidget):
                 act.setEnabled(path not in panel._model._path_set)
                 send_actions.append((act, panel))
 
+            m_copy = menu.addMenu('⧉  Copiar para')
+            m_copy.setStyleSheet(_sub_style)
+            copy_actions: list[tuple] = []   # (action, panel)
+            for pid, panel in _PANEL_REGISTRY.items():
+                if panel is self:
+                    continue
+                act = m_copy.addAction(panel._name)
+                act.setEnabled(path not in panel._model._path_set)
+                copy_actions.append((act, panel))
+
             menu.addSeparator()
             a_rename = menu.addAction('✎  Renomear playlist')
             menu.addSeparator()
@@ -4354,6 +4366,12 @@ class PlaylistPanel(QWidget):
                         dest_panel._upd_count()
                         self._model.remove_row(idx.row())
                         self._upd_count()
+                        break
+                for act, dest_panel in copy_actions:
+                    if action == act:
+                        name = self._model._names.get(path, '')
+                        dest_panel._model.add_path(path, name)
+                        dest_panel._upd_count()
                         break
         else:
             a1 = menu.addAction('＋  Adicionar músicas')
