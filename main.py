@@ -5870,37 +5870,34 @@ class _SFXBtn(QPushButton):
 
 
 # ── Play Deck ─────────────────────────────────────────────────────────────────
-class PlayDeckWindow(QWidget):
-    """Janela flutuante com 64 botões (8×8) de efeitos — idêntica à sonoplastia."""
-    sig_play   = pyqtSignal(int)         # abs slot idx
-    sig_stop   = pyqtSignal()
-    sig_ctx    = pyqtSignal(int, object) # (abs_idx, btn)
-    sig_drop   = pyqtSignal(int, str)    # (abs_idx, path)
-    sig_volume = pyqtSignal(float)
+class PlayDeckPanel(QWidget):
+    """Painel 8×8 (64 slots) — funciona como aba ou janela flutuante."""
+    sig_play = pyqtSignal(int)         # abs slot idx
+    sig_stop = pyqtSignal()
+    sig_ctx  = pyqtSignal(int, object) # (abs_idx, btn)
+    sig_drop = pyqtSignal(int, str)    # (abs_idx, path)
+    sig_dock_requested   = pyqtSignal()
+    sig_undock_requested = pyqtSignal()
 
     _COLS = 8
     _ROWS = 8
 
     def __init__(self, engine: 'SFXEngine', parent=None):
-        super().__init__(None, Qt.WindowType.Window)
+        super().__init__(parent)
         self._engine  = engine
-        self._pinned  = False
+        self._docked  = True
         self._btns: list[_SFXBtn] = []
-        self.setWindowTitle('Play Deck')
-        self.resize(600, 400)
         self._build()
 
     # ── build ─────────────────────────────────────────────────────────────
     def _build(self):
-        self.setStyleSheet(f"background:{C['bg']};color:{C['text']};")
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 8, 10, 10)
         root.setSpacing(6)
 
-        # ── header ──────────────────────────────────────────────────────
+        # header
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
-
         lbl = QLabel('PLAY DECK')
         lbl.setStyleSheet(
             f"color:{C['accent_lt']};font-size:11px;font-weight:bold;letter-spacing:2px;")
@@ -5924,27 +5921,28 @@ class PlayDeckWindow(QWidget):
         btn_stop.clicked.connect(self.sig_stop)
         hdr.addWidget(btn_stop)
 
-        self._btn_pin = QPushButton('📌  PRENDER')
-        self._btn_pin.setCheckable(True)
-        self._btn_pin.setFixedHeight(20)
-        self._btn_pin.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._btn_pin.setStyleSheet(
+        _pin_ss = (
             f"QPushButton{{background:{C['panel2']};color:{C['text_dim']};"
             f"border:1px solid {C['border2']};border-radius:3px;"
             f"font-size:8px;font-weight:bold;padding:0 8px;}}"
             f"QPushButton:checked{{background:{C['accent']};color:#fff;"
             f"border-color:{C['accent_lt']};}}"
-            f"QPushButton:hover{{border-color:{C['accent_lt']};color:{C['text']};}}")
-        self._btn_pin.clicked.connect(self._toggle_pin)
-        hdr.addWidget(self._btn_pin)
-
+            f"QPushButton:hover{{border-color:{C['accent_lt']};color:{C['text']};}}"
+        )
+        self._btn_float = QPushButton('🔓 SOLTAR')
+        self._btn_float.setCheckable(True)
+        self._btn_float.setFixedHeight(20)
+        self._btn_float.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_float.setStyleSheet(_pin_ss)
+        self._btn_float.clicked.connect(self._on_float_clicked)
+        hdr.addWidget(self._btn_float)
         root.addLayout(hdr)
 
         sep = QWidget(); sep.setFixedHeight(1)
         sep.setStyleSheet(f"background:{C['border2']};")
         root.addWidget(sep)
 
-        # ── 8×8 grid ────────────────────────────────────────────────────
+        # 8×8 grid
         grid = QGridLayout()
         grid.setSpacing(3)
         grid.setContentsMargins(0, 4, 0, 0)
@@ -5964,7 +5962,7 @@ class PlayDeckWindow(QWidget):
             grid.addWidget(btn, r, c)
         root.addLayout(grid)
 
-    # ── public ────────────────────────────────────────────────────────────
+    # ── público ───────────────────────────────────────────────────────────
     def refresh_btn(self, abs_idx: int, path: str | None, playing: bool = False):
         if abs_idx < 0 or abs_idx >= len(self._btns):
             return
@@ -5975,17 +5973,23 @@ class PlayDeckWindow(QWidget):
         btn.setText(f'{abs_idx + 1}\n{name}')
         btn.setStyleSheet(self._btn_style(path, playing))
 
-    def refresh_all(self):
-        for i in range(len(self._btns)):
-            self.refresh_btn(i, self._engine.get_slot(i),
-                             self._engine.active_idx == i)
+    def set_docked(self, docked: bool):
+        self._docked = docked
+        if docked:
+            self._btn_float.setChecked(False)
+            self._btn_float.setText('🔓 SOLTAR')
+            self.setWindowTitle('')
+        else:
+            self._btn_float.setChecked(True)
+            self._btn_float.setText('📌 PRENDER')
+            self.setWindowTitle('Play Deck')
 
-    # ── internos ──────────────────────────────────────────────────────────
-    def _toggle_pin(self):
-        self._pinned = self._btn_pin.isChecked()
-        self._btn_pin.setText('📌  PRESO' if self._pinned else '📌  PRENDER')
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self._pinned)
-        self.show()
+    # ── interno ───────────────────────────────────────────────────────────
+    def _on_float_clicked(self):
+        if self._docked:
+            self.sig_undock_requested.emit()
+        else:
+            self.sig_dock_requested.emit()
 
     def _btn_style(self, path: str | None, playing: bool = False) -> str:
         if playing:
@@ -6012,10 +6016,9 @@ class PlayDeckWindow(QWidget):
                 f"QPushButton:hover{{background:{C['hover']};color:{C['text']};}}")
 
     def closeEvent(self, e):
+        # Quando fecha como janela flutuante, volta a ser aba
         e.ignore()
-        self.hide()
-        if hasattr(self, '_on_hidden'):
-            self._on_hidden()
+        self.sig_dock_requested.emit()
 
 
 # ── Diálogo de atualização disponível ────────────────────────────────────────
@@ -6564,7 +6567,7 @@ class MainWindow(QMainWindow):
         self._active_panel: 'PlaylistPanel | None' = None  # último painel clicado
         self._sfx_engine      = SFXEngine()
         self._play_deck_engine = SFXEngine(size=64)
-        self._play_deck_win:  'PlayDeckWindow | None' = None
+        self._deck_panel:     'PlayDeckPanel | None' = None   # set in _build
         self._play_deck_vol:  float = 1.0
         self._sfx_orig_vol: float = 0.8
         self._sfx_ducked:   bool  = False
@@ -6842,6 +6845,14 @@ class MainWindow(QMainWindow):
             self._tab_btns.append(b)
             sl.addWidget(b)
 
+        sl.addSpacing(4)
+        self._btn_deck = QPushButton('DECK')
+        self._btn_deck.setFixedSize(52, 36)
+        self._btn_deck.setCheckable(True)
+        self._btn_deck.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_deck.clicked.connect(self._on_deck_btn)
+        sl.addWidget(self._btn_deck)
+
         sl.addStretch()
 
         # Botões de utilidade
@@ -6868,16 +6879,6 @@ class MainWindow(QMainWindow):
         btn_shortcuts.clicked.connect(lambda: ShortcutsDialog(self).exec())
         sl.addWidget(btn_shortcuts)
 
-        sl.addSpacing(4)
-
-        self._btn_play_deck = QPushButton('▶ DECK')
-        self._btn_play_deck.setFixedSize(52, 28)
-        self._btn_play_deck.setCheckable(True)
-        self._btn_play_deck.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._btn_play_deck.setStyleSheet(_small_btn_style)
-        self._btn_play_deck.clicked.connect(self._toggle_play_deck)
-        sl.addWidget(self._btn_play_deck)
-
         self._update_tab_btns(0)
         cl.addWidget(sidebar)
 
@@ -6895,6 +6896,16 @@ class MainWindow(QMainWindow):
             page.sig_activated.connect(self._set_active_panel)
             self._pages.append(page)
             self._stack.addWidget(page)
+
+        self._deck_panel = PlayDeckPanel(self._play_deck_engine)
+        self._deck_panel.sig_play.connect(self._pd_play)
+        self._deck_panel.sig_stop.connect(self._pd_stop_all)
+        self._deck_panel.sig_ctx.connect(self._pd_ctx)
+        self._deck_panel.sig_drop.connect(self._pd_set_slot)
+        self._deck_panel.sig_undock_requested.connect(self._pd_undock)
+        self._deck_panel.sig_dock_requested.connect(self._pd_dock)
+        self._stack.addWidget(self._deck_panel)
+
         cl.addWidget(self._stack, 1)
 
         root.addWidget(content, 1)
@@ -7355,34 +7366,39 @@ class MainWindow(QMainWindow):
         self._active_panel = panel
 
     def _update_tab_btns(self, active: int):
+        _active_ss = f"""
+            QPushButton{{
+                background:{C['accent']};
+                color:white;
+                border:none;
+                border-radius:8px;
+                font-size:17px;
+                font-weight:bold;
+            }}
+        """
+        _inactive_ss = f"""
+            QPushButton{{
+                background:{C['panel2']};
+                color:{C['text_dim']};
+                border:1px solid {C['border2']};
+                border-radius:8px;
+                font-size:17px;
+                font-weight:bold;
+            }}
+            QPushButton:hover{{
+                background:{C['hover']};
+                color:{C['text']};
+                border:1px solid {C['accent']};
+            }}
+        """
         for i, b in enumerate(self._tab_btns):
-            if i == active:
-                b.setStyleSheet(f"""
-                    QPushButton{{
-                        background:{C['accent']};
-                        color:white;
-                        border:none;
-                        border-radius:8px;
-                        font-size:17px;
-                        font-weight:bold;
-                    }}
-                """)
-            else:
-                b.setStyleSheet(f"""
-                    QPushButton{{
-                        background:{C['panel2']};
-                        color:{C['text_dim']};
-                        border:1px solid {C['border2']};
-                        border-radius:8px;
-                        font-size:17px;
-                        font-weight:bold;
-                    }}
-                    QPushButton:hover{{
-                        background:{C['hover']};
-                        color:{C['text']};
-                        border:1px solid {C['accent']};
-                    }}
-                """)
+            b.setStyleSheet(_active_ss if i == active else _inactive_ss)
+        deck_active = (active == 8)
+        self._btn_deck.setChecked(deck_active)
+        self._btn_deck.setStyleSheet(
+            _active_ss.replace('font-size:17px;', 'font-size:10px;') if deck_active
+            else _inactive_ss.replace('font-size:17px;', 'font-size:10px;')
+        )
 
     def _tab_layout_ctx_menu(self, tab_idx: int):
         _ctx_style = f"""
@@ -7615,28 +7631,39 @@ class MainWindow(QMainWindow):
         pass
 
     # ── Play Deck ─────────────────────────────────────────────────────────────
-    def _toggle_play_deck(self):
-        if self._play_deck_win is None:
-            self._play_deck_win = PlayDeckWindow(self._play_deck_engine)
-            self._play_deck_win.sig_play  .connect(self._pd_play)
-            self._play_deck_win.sig_stop  .connect(self._pd_stop_all)
-            self._play_deck_win.sig_ctx   .connect(self._pd_ctx)
-            self._play_deck_win.sig_drop  .connect(self._pd_set_slot)
-            self._play_deck_win._on_hidden = lambda: self._btn_play_deck.setChecked(False)
-            # load slot labels
-            for i in range(64):
-                self._play_deck_win.refresh_btn(i, self._play_deck_engine.get_slot(i))
-            # position next to main window
-            geo = self.geometry()
-            self._play_deck_win.move(geo.right() + 10, geo.top())
-
-        if self._play_deck_win.isVisible():
-            self._play_deck_win.hide()
-            self._btn_play_deck.setChecked(False)
+    def _on_deck_btn(self):
+        if self._deck_panel._docked:
+            self._stack.setCurrentIndex(8)
+            self._update_tab_btns(8)
+            self._focused = None
+            self._refresh_cue_buttons()
         else:
-            self._play_deck_win.show()
-            self._play_deck_win.raise_()
-            self._btn_play_deck.setChecked(True)
+            self._deck_panel.show()
+            self._deck_panel.raise_()
+
+    def _pd_undock(self):
+        self._stack.removeWidget(self._deck_panel)
+        self._deck_panel.setParent(None)
+        self._deck_panel.set_docked(False)
+        self._deck_panel.setWindowFlags(
+            Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
+        geo = self.geometry()
+        self._deck_panel.move(geo.right() + 10, geo.top())
+        self._deck_panel.show()
+        # update tab buttons back to whichever was previously active
+        cur = self._stack.currentIndex()
+        self._update_tab_btns(cur)
+
+    def _pd_dock(self):
+        self._deck_panel.hide()
+        self._deck_panel.setWindowFlags(Qt.WindowType.Widget)
+        self._deck_panel.setParent(self._stack)
+        self._stack.insertWidget(8, self._deck_panel)
+        self._deck_panel.set_docked(True)
+        self._stack.setCurrentIndex(8)
+        self._update_tab_btns(8)
+        self._focused = None
+        self._refresh_cue_buttons()
 
     def _pd_play(self, abs_idx: int):
         if not self._play_deck_engine.get_slot(abs_idx):
@@ -7646,19 +7673,19 @@ class MainWindow(QMainWindow):
             self._play_deck_engine.stop()
         else:
             if prev is not None:
-                self._play_deck_win.refresh_btn(prev, self._play_deck_engine.get_slot(prev), False)
+                self._deck_panel.refresh_btn(prev, self._play_deck_engine.get_slot(prev), False)
             self._play_deck_engine.play(abs_idx, self._play_deck_vol)
-        self._play_deck_win.refresh_btn(abs_idx, self._play_deck_engine.get_slot(abs_idx),
-                                        self._play_deck_engine.active_idx == abs_idx)
+        self._deck_panel.refresh_btn(abs_idx, self._play_deck_engine.get_slot(abs_idx),
+                                     self._play_deck_engine.active_idx == abs_idx)
 
     def _pd_stop_all(self):
         prev = self._play_deck_engine.active_idx
         self._play_deck_engine.stop()
-        if prev is not None and self._play_deck_win:
-            self._play_deck_win.refresh_btn(prev, self._play_deck_engine.get_slot(prev), False)
+        if prev is not None and self._deck_panel:
+            self._deck_panel.refresh_btn(prev, self._play_deck_engine.get_slot(prev), False)
 
     def _pd_ctx(self, abs_idx: int, btn):
-        menu = QMenu(self._play_deck_win)
+        menu = QMenu(self)
         menu.setStyleSheet(f"""
             QMenu{{background:{C['panel2']};border:1px solid {C['border2']};
                    color:{C['text']};padding:4px;}}
@@ -7676,20 +7703,20 @@ class MainWindow(QMainWindow):
         action = menu.exec(pos)
         if action == a_set:
             path, _ = QFileDialog.getOpenFileName(
-                self._play_deck_win, f'Escolher som para slot {slot_lbl}',
+                self, f'Escolher som para slot {slot_lbl}',
                 self._music_folder or str(Path.home()), FORMATS_FILTER)
             if path:
                 self._pd_set_slot(abs_idx, path)
         elif action == a_edit and current_path:
-            SFXTrimDialog(current_path, self._sfx_trim_engine, self._play_deck_win).exec()
+            SFXTrimDialog(current_path, self._sfx_trim_engine, self).exec()
         elif action == a_clear:
             self._pd_set_slot(abs_idx, None)
 
     def _pd_set_slot(self, abs_idx: int, path: str | None):
         self._play_deck_engine.set_slot(abs_idx, path)
-        if self._play_deck_win:
-            self._play_deck_win.refresh_btn(abs_idx, path,
-                                            self._play_deck_engine.active_idx == abs_idx)
+        if self._deck_panel:
+            self._deck_panel.refresh_btn(abs_idx, path,
+                                         self._play_deck_engine.active_idx == abs_idx)
 
     def _start_json_import(self, data: dict) -> None:
         total = len(JsonImporter.collect_paths(data))
@@ -8186,6 +8213,8 @@ class MainWindow(QMainWindow):
             for i, path in enumerate(pd_slots):
                 if path:
                     self._play_deck_engine.set_slot(i, path)
+                    if self._deck_panel:
+                        self._deck_panel.refresh_btn(i, path)
 
             SFX_TRIM.update(DB.load_sfx_trim())
             _prune_sfx_cache()
