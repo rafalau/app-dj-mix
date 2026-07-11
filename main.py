@@ -677,6 +677,10 @@ class Database:
         slot     INTEGER PRIMARY KEY CHECK(slot BETWEEN 0 AND 49),
         track_id INTEGER REFERENCES tracks(id)
     );
+    CREATE TABLE IF NOT EXISTS play_deck_slots (
+        slot     INTEGER PRIMARY KEY CHECK(slot BETWEEN 0 AND 63),
+        track_id INTEGER REFERENCES tracks(id)
+    );
     CREATE TABLE IF NOT EXISTS sfx_trim (
         track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
         in_frac  REAL DEFAULT 0,
@@ -934,6 +938,35 @@ class Database:
                     if track_id:
                         self._conn.execute(
                             "INSERT OR REPLACE INTO sfx_slots(slot,track_id) VALUES(?,?)",
+                            (i, track_id[0]))
+
+    # ── play deck slots ────────────────────────────────────────────────────
+    def load_play_deck_slots(self) -> list[str | None]:
+        slots: list[str | None] = [None] * 64
+        rows = self._conn.execute(
+            "SELECT pd.slot, t.path FROM play_deck_slots pd JOIN tracks t ON t.id=pd.track_id"
+        ).fetchall()
+        for slot, path in rows:
+            if 0 <= slot < 64:
+                slots[slot] = path
+        return slots
+
+    def save_play_deck_slots(self, slots: list) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM play_deck_slots")
+            for i, path in enumerate(slots[:64]):
+                if path:
+                    track_id = self._conn.execute(
+                        "SELECT id FROM tracks WHERE path=?", (path,)).fetchone()
+                    if not track_id:
+                        dn = display_name(path)
+                        mt = _file_mtime(path)
+                        self.ensure_track(path, dn, mt)
+                        track_id = self._conn.execute(
+                            "SELECT id FROM tracks WHERE path=?", (path,)).fetchone()
+                    if track_id:
+                        self._conn.execute(
+                            "INSERT OR REPLACE INTO play_deck_slots(slot,track_id) VALUES(?,?)",
                             (i, track_id[0]))
 
     # ── played history ─────────────────────────────────────────────────────
@@ -4971,8 +5004,8 @@ class TransportBar(QWidget):
 
 class SFXEngine:
     """Toca efeitos de sonoplastia via pygame (independente do engine principal)."""
-    def __init__(self):
-        self._slots: list[str | None] = [None] * 50
+    def __init__(self, size: int = 50):
+        self._slots: list[str | None] = [None] * size
         self._active_idx: int | None   = None
         self._active_sound              = None  # pygame.mixer.Sound em reprodução
 
@@ -5836,6 +5869,155 @@ class _SFXBtn(QPushButton):
                 ev.acceptProposedAction()
 
 
+# ── Play Deck ─────────────────────────────────────────────────────────────────
+class PlayDeckWindow(QWidget):
+    """Janela flutuante com 64 botões (8×8) de efeitos — idêntica à sonoplastia."""
+    sig_play   = pyqtSignal(int)         # abs slot idx
+    sig_stop   = pyqtSignal()
+    sig_ctx    = pyqtSignal(int, object) # (abs_idx, btn)
+    sig_drop   = pyqtSignal(int, str)    # (abs_idx, path)
+    sig_volume = pyqtSignal(float)
+
+    _COLS = 8
+    _ROWS = 8
+
+    def __init__(self, engine: 'SFXEngine', parent=None):
+        super().__init__(None, Qt.WindowType.Window)
+        self._engine  = engine
+        self._pinned  = False
+        self._btns: list[_SFXBtn] = []
+        self.setWindowTitle('Play Deck')
+        self.resize(600, 400)
+        self._build()
+
+    # ── build ─────────────────────────────────────────────────────────────
+    def _build(self):
+        self.setStyleSheet(f"background:{C['bg']};color:{C['text']};")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 8, 10, 10)
+        root.setSpacing(6)
+
+        # ── header ──────────────────────────────────────────────────────
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+
+        lbl = QLabel('PLAY DECK')
+        lbl.setStyleSheet(
+            f"color:{C['accent_lt']};font-size:11px;font-weight:bold;letter-spacing:2px;")
+        hdr.addWidget(lbl)
+        hdr.addStretch()
+
+        _stop_bg, _stop_hover, _stop_border, _stop_fg = (
+            ('#fbe0e0', '#f6c9c9', '#e6432a', '#c62828') if THEME_IS_LIGHT else
+            ('#5a0000', '#7a0000', '#aa0000', '#ff4444')
+        )
+        btn_stop = QPushButton(' STOP')
+        btn_stop.setIcon(_flat_icon('stop', 10, _stop_fg))
+        btn_stop.setIconSize(QSize(10, 10))
+        btn_stop.setFixedSize(52, 20)
+        btn_stop.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_stop.setStyleSheet(
+            f"QPushButton{{background:{_stop_bg};color:{_stop_fg};"
+            f"border:1px solid {_stop_border};border-radius:3px;"
+            f"font-size:7px;font-weight:bold;padding:0;}}"
+            f"QPushButton:hover{{background:{_stop_hover};border-color:{_stop_fg};}}")
+        btn_stop.clicked.connect(self.sig_stop)
+        hdr.addWidget(btn_stop)
+
+        self._btn_pin = QPushButton('📌  PRENDER')
+        self._btn_pin.setCheckable(True)
+        self._btn_pin.setFixedHeight(20)
+        self._btn_pin.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_pin.setStyleSheet(
+            f"QPushButton{{background:{C['panel2']};color:{C['text_dim']};"
+            f"border:1px solid {C['border2']};border-radius:3px;"
+            f"font-size:8px;font-weight:bold;padding:0 8px;}}"
+            f"QPushButton:checked{{background:{C['accent']};color:#fff;"
+            f"border-color:{C['accent_lt']};}}"
+            f"QPushButton:hover{{border-color:{C['accent_lt']};color:{C['text']};}}")
+        self._btn_pin.clicked.connect(self._toggle_pin)
+        hdr.addWidget(self._btn_pin)
+
+        root.addLayout(hdr)
+
+        sep = QWidget(); sep.setFixedHeight(1)
+        sep.setStyleSheet(f"background:{C['border2']};")
+        root.addWidget(sep)
+
+        # ── 8×8 grid ────────────────────────────────────────────────────
+        grid = QGridLayout()
+        grid.setSpacing(3)
+        grid.setContentsMargins(0, 4, 0, 0)
+        for i in range(self._COLS * self._ROWS):
+            r, c = divmod(i, self._COLS)
+            btn  = _SFXBtn(i)
+            btn.setFixedHeight(40)
+            btn.setText(f'{i + 1}\n— vazio —')
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setStyleSheet(self._btn_style(None))
+            btn.clicked.connect(lambda _, idx=i: self.sig_play.emit(idx))
+            btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            btn.customContextMenuRequested.connect(
+                lambda _, idx=i, b=btn: self.sig_ctx.emit(idx, b))
+            btn.sig_drop.connect(self.sig_drop)
+            self._btns.append(btn)
+            grid.addWidget(btn, r, c)
+        root.addLayout(grid)
+
+    # ── public ────────────────────────────────────────────────────────────
+    def refresh_btn(self, abs_idx: int, path: str | None, playing: bool = False):
+        if abs_idx < 0 or abs_idx >= len(self._btns):
+            return
+        btn  = self._btns[abs_idx]
+        name = Path(path).stem if path else '— vazio —'
+        if len(name) > 12:
+            name = name[:11] + '…'
+        btn.setText(f'{abs_idx + 1}\n{name}')
+        btn.setStyleSheet(self._btn_style(path, playing))
+
+    def refresh_all(self):
+        for i in range(len(self._btns)):
+            self.refresh_btn(i, self._engine.get_slot(i),
+                             self._engine.active_idx == i)
+
+    # ── internos ──────────────────────────────────────────────────────────
+    def _toggle_pin(self):
+        self._pinned = self._btn_pin.isChecked()
+        self._btn_pin.setText('📌  PRESO' if self._pinned else '📌  PRENDER')
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self._pinned)
+        self.show()
+
+    def _btn_style(self, path: str | None, playing: bool = False) -> str:
+        if playing:
+            bg, hover, border, fg = (
+                ('#fde3df', '#fbd0c9', '#e6432a', '#c23a1e') if THEME_IS_LIGHT else
+                ('#3a1a1a', '#4a2222', '#ff4422', '#ff6644')
+            )
+            return (f"QPushButton{{background:{bg};color:{fg};"
+                    f"border:2px solid {border};border-radius:4px;"
+                    f"font-size:9px;font-weight:bold;text-align:center;padding:2px;}}"
+                    f"QPushButton:hover{{background:{hover};border-color:{fg};}}")
+        if path:
+            bg, hover, border, fg = (
+                ('#e0f5e4', '#cceed2', '#2a8a3a', '#1a7a30') if THEME_IS_LIGHT else
+                ('#1a3a1a', '#224422', '#2a5a2a', '#44dd88')
+            )
+            return (f"QPushButton{{background:{bg};color:{fg};"
+                    f"border:1px solid {border};border-radius:4px;"
+                    f"font-size:9px;font-weight:bold;text-align:center;padding:2px;}}"
+                    f"QPushButton:hover{{background:{hover};border-color:{fg};}}")
+        return (f"QPushButton{{background:{C['panel']};color:{C['text_dim']};"
+                f"border:1px solid {C['border']};border-radius:4px;"
+                f"font-size:9px;font-weight:bold;text-align:center;padding:2px;}}"
+                f"QPushButton:hover{{background:{C['hover']};color:{C['text']};}}")
+
+    def closeEvent(self, e):
+        e.ignore()
+        self.hide()
+        if hasattr(self, '_on_hidden'):
+            self._on_hidden()
+
+
 # ── Diálogo de atualização disponível ────────────────────────────────────────
 class _UpdateDialog(QDialog):
     def __init__(self, tag: str, dl_url: str, body: str, current: str, parent=None):
@@ -6381,6 +6563,9 @@ class MainWindow(QMainWindow):
         self._focused: str | None = None        # song with keyboard/mouse focus
         self._active_panel: 'PlaylistPanel | None' = None  # último painel clicado
         self._sfx_engine      = SFXEngine()
+        self._play_deck_engine = SFXEngine(size=64)
+        self._play_deck_win:  'PlayDeckWindow | None' = None
+        self._play_deck_vol:  float = 1.0
         self._sfx_orig_vol: float = 0.8
         self._sfx_ducked:   bool  = False
         self._sfx_volume:     float = 1.0   # volume de reprodução da sonoplastia (0-1)
@@ -6682,6 +6867,16 @@ class MainWindow(QMainWindow):
         btn_shortcuts.setStyleSheet(_small_btn_style)
         btn_shortcuts.clicked.connect(lambda: ShortcutsDialog(self).exec())
         sl.addWidget(btn_shortcuts)
+
+        sl.addSpacing(4)
+
+        self._btn_play_deck = QPushButton('▶ DECK')
+        self._btn_play_deck.setFixedSize(52, 28)
+        self._btn_play_deck.setCheckable(True)
+        self._btn_play_deck.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_play_deck.setStyleSheet(_small_btn_style)
+        self._btn_play_deck.clicked.connect(self._toggle_play_deck)
+        sl.addWidget(self._btn_play_deck)
 
         self._update_tab_btns(0)
         cl.addWidget(sidebar)
@@ -7419,6 +7614,83 @@ class MainWindow(QMainWindow):
     def _pre_next(self):
         pass
 
+    # ── Play Deck ─────────────────────────────────────────────────────────────
+    def _toggle_play_deck(self):
+        if self._play_deck_win is None:
+            self._play_deck_win = PlayDeckWindow(self._play_deck_engine)
+            self._play_deck_win.sig_play  .connect(self._pd_play)
+            self._play_deck_win.sig_stop  .connect(self._pd_stop_all)
+            self._play_deck_win.sig_ctx   .connect(self._pd_ctx)
+            self._play_deck_win.sig_drop  .connect(self._pd_set_slot)
+            self._play_deck_win._on_hidden = lambda: self._btn_play_deck.setChecked(False)
+            # load slot labels
+            for i in range(64):
+                self._play_deck_win.refresh_btn(i, self._play_deck_engine.get_slot(i))
+            # position next to main window
+            geo = self.geometry()
+            self._play_deck_win.move(geo.right() + 10, geo.top())
+
+        if self._play_deck_win.isVisible():
+            self._play_deck_win.hide()
+            self._btn_play_deck.setChecked(False)
+        else:
+            self._play_deck_win.show()
+            self._play_deck_win.raise_()
+            self._btn_play_deck.setChecked(True)
+
+    def _pd_play(self, abs_idx: int):
+        if not self._play_deck_engine.get_slot(abs_idx):
+            return
+        prev = self._play_deck_engine.active_idx
+        if prev == abs_idx:
+            self._play_deck_engine.stop()
+        else:
+            if prev is not None:
+                self._play_deck_win.refresh_btn(prev, self._play_deck_engine.get_slot(prev), False)
+            self._play_deck_engine.play(abs_idx, self._play_deck_vol)
+        self._play_deck_win.refresh_btn(abs_idx, self._play_deck_engine.get_slot(abs_idx),
+                                        self._play_deck_engine.active_idx == abs_idx)
+
+    def _pd_stop_all(self):
+        prev = self._play_deck_engine.active_idx
+        self._play_deck_engine.stop()
+        if prev is not None and self._play_deck_win:
+            self._play_deck_win.refresh_btn(prev, self._play_deck_engine.get_slot(prev), False)
+
+    def _pd_ctx(self, abs_idx: int, btn):
+        menu = QMenu(self._play_deck_win)
+        menu.setStyleSheet(f"""
+            QMenu{{background:{C['panel2']};border:1px solid {C['border2']};
+                   color:{C['text']};padding:4px;}}
+            QMenu::item{{padding:6px 18px;border-radius:3px;}}
+            QMenu::item:selected{{background:{C['sel']};color:#ffffff;}}
+        """)
+        current_path = self._play_deck_engine.get_slot(abs_idx)
+        slot_lbl = str(abs_idx + 1)
+        a_set   = menu.addAction(f'Escolher arquivo para slot {slot_lbl}')
+        a_edit  = menu.addAction('Editar In/Out')
+        a_edit.setEnabled(bool(current_path))
+        a_clear = menu.addAction(f'✕  Limpar slot {slot_lbl}')
+        pos = btn.mapToGlobal(btn.rect().topLeft())
+        pos.setY(pos.y() - menu.sizeHint().height())
+        action = menu.exec(pos)
+        if action == a_set:
+            path, _ = QFileDialog.getOpenFileName(
+                self._play_deck_win, f'Escolher som para slot {slot_lbl}',
+                self._music_folder or str(Path.home()), FORMATS_FILTER)
+            if path:
+                self._pd_set_slot(abs_idx, path)
+        elif action == a_edit and current_path:
+            SFXTrimDialog(current_path, self._sfx_trim_engine, self._play_deck_win).exec()
+        elif action == a_clear:
+            self._pd_set_slot(abs_idx, None)
+
+    def _pd_set_slot(self, abs_idx: int, path: str | None):
+        self._play_deck_engine.set_slot(abs_idx, path)
+        if self._play_deck_win:
+            self._play_deck_win.refresh_btn(abs_idx, path,
+                                            self._play_deck_engine.active_idx == abs_idx)
+
     def _start_json_import(self, data: dict) -> None:
         total = len(JsonImporter.collect_paths(data))
         prog  = _JsonImportProgressDialog(total, self)
@@ -7850,6 +8122,7 @@ class MainWindow(QMainWindow):
             DB.save_cue_points(CUE_POINTS, CUE_FADEIN)
             DB.save_default_cues(CUE_DEFAULT_START)
             DB.save_sfx_slots([self._sfx_engine.get_slot(i) for i in range(50)])
+            DB.save_play_deck_slots([self._play_deck_engine.get_slot(i) for i in range(64)])
             DB.save_sfx_trim(SFX_TRIM)
             DB.save_played_history(PLAYED_PATHS)
 
@@ -7908,6 +8181,11 @@ class MainWindow(QMainWindow):
                 if path:
                     self._sfx_engine.set_slot(i, path)
                     self._sfx_refresh_btn(i)
+
+            pd_slots = DB.load_play_deck_slots()
+            for i, path in enumerate(pd_slots):
+                if path:
+                    self._play_deck_engine.set_slot(i, path)
 
             SFX_TRIM.update(DB.load_sfx_trim())
             _prune_sfx_cache()
