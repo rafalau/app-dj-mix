@@ -560,8 +560,49 @@ THEMES: dict[str, dict] = {
             'header_focused': '#a9c9ec',
         },
     },
+    'contraste': {
+        'is_light': False,   # chrome escuro → widgets usam estilo dark
+        'ui': {
+            'bg':          '#0c1117',
+            'panel':       '#131b26',
+            'panel2':      '#1a2435',
+            'header':      '#080d14',
+            'border':      '#1e2d42',
+            'border2':     '#2a3d58',
+            'accent':      '#2d7dd2',
+            'accent2':     '#1f5fa0',
+            'accent_lt':   '#5599e8',
+            'text':        '#e2e8f4',
+            'text_dim':    '#6b7fa0',
+            'playing':     '#22c55e',
+            'hover':       '#1a2d47',
+            'sel':         '#2d7dd2',
+            'vu_green':    '#16a34a',
+            'vu_yellow':   '#ca8a04',
+            'vu_red':      '#dc2626',
+            'waveform_bg':   '#060a10',
+            'tooltip_bg':    '#1a2d4a',
+            'tooltip_text':  '#e2e8f4',
+        },
+        'playlist': {
+            'header':        '#ffffff',
+            'header_text':   '#1a2540',
+            'body_normal':   '#f8fafd',
+            'body_selecting':'#dbeafe',
+            'body_active':   '#c7deff',
+            'item_sel':      '#a8caff',
+            'item_text':     '#1a2540',
+            'item_hover':    '#e6f0ff',
+            'played_bg':     '#f0f4f8',
+            'played_text':   '#8fa0be',
+            'playing_bg':    '#dcfce7',
+            'playing_text':  '#15803d',
+            'header_active':  '#90b8f0',
+            'header_focused': '#b8d4f8',
+        },
+    },
 }
-THEME_LABELS: dict[str, str] = {'dark': 'Escuro', 'claro': 'Claro'}   # ordem de exibição
+THEME_LABELS: dict[str, str] = {'dark': 'Escuro', 'claro': 'Claro', 'contraste': 'Contraste'}   # ordem de exibição
 
 # Paleta dos 5 slots de CUE — identificadores de slot, não cor de superfície,
 # então não variam por tema. Usada nos botões CUE 1-5 (janela principal e editor).
@@ -577,7 +618,7 @@ def _apply_theme(name: str) -> None:
     t = THEMES.get(name, THEMES['dark'])
     C = t['ui']
     PLAYLIST_COLORS = dict(t['playlist'])
-    THEME_IS_LIGHT = (name != 'dark')
+    THEME_IS_LIGHT = t.get('is_light', name != 'dark')
     _rebuild_panel_ss()
 
 _SS_PANEL: dict[str, str] = {}
