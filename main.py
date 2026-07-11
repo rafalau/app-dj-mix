@@ -6858,7 +6858,7 @@ class MainWindow(QMainWindow):
             sl.addWidget(b)
 
         sl.addSpacing(4)
-        self._btn_deck = QPushButton('DECK')
+        self._btn_deck = QPushButton('PLAY\nDECK')
         self._btn_deck.setFixedSize(52, 36)
         self._btn_deck.setCheckable(True)
         self._btn_deck.setFocusPolicy(Qt.FocusPolicy.NoFocus)
