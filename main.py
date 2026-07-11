@@ -5909,29 +5909,29 @@ class PlayDeckPanel(QWidget):
             ('#5a0000', '#7a0000', '#aa0000', '#ff4444')
         )
         btn_stop = QPushButton(' STOP')
-        btn_stop.setIcon(_flat_icon('stop', 10, _stop_fg))
-        btn_stop.setIconSize(QSize(10, 10))
-        btn_stop.setFixedSize(52, 20)
+        btn_stop.setIcon(_flat_icon('stop', 13, _stop_fg))
+        btn_stop.setIconSize(QSize(13, 13))
+        btn_stop.setFixedSize(80, 30)
         btn_stop.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn_stop.setStyleSheet(
             f"QPushButton{{background:{_stop_bg};color:{_stop_fg};"
-            f"border:1px solid {_stop_border};border-radius:3px;"
-            f"font-size:7px;font-weight:bold;padding:0;}}"
+            f"border:1px solid {_stop_border};border-radius:4px;"
+            f"font-size:10px;font-weight:bold;padding:0;}}"
             f"QPushButton:hover{{background:{_stop_hover};border-color:{_stop_fg};}}")
         btn_stop.clicked.connect(self.sig_stop)
         hdr.addWidget(btn_stop)
 
         _pin_ss = (
             f"QPushButton{{background:{C['panel2']};color:{C['text_dim']};"
-            f"border:1px solid {C['border2']};border-radius:3px;"
-            f"font-size:8px;font-weight:bold;padding:0 8px;}}"
+            f"border:1px solid {C['border2']};border-radius:4px;"
+            f"font-size:10px;font-weight:bold;padding:0 10px;}}"
             f"QPushButton:checked{{background:{C['accent']};color:#fff;"
             f"border-color:{C['accent_lt']};}}"
             f"QPushButton:hover{{border-color:{C['accent_lt']};color:{C['text']};}}"
         )
         self._btn_float = QPushButton('🔓 SOLTAR')
         self._btn_float.setCheckable(True)
-        self._btn_float.setFixedHeight(20)
+        self._btn_float.setFixedHeight(30)
         self._btn_float.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._btn_float.setStyleSheet(_pin_ss)
         self._btn_float.clicked.connect(self._on_float_clicked)
@@ -5974,7 +5974,14 @@ class PlayDeckPanel(QWidget):
         btn  = self._btns[abs_idx]
         name = Path(path).stem if path else '— vazio —'
         if len(name) > 12:
-            name = name[:11] + '…'
+            sp = name.rfind(' ', 0, 13)
+            if sp > 3:
+                line1, rest = name[:sp], name[sp + 1:]
+            else:
+                line1, rest = name[:12], name[12:]
+            if len(rest) > 12:
+                rest = rest[:11] + '…'
+            name = f'{line1}\n{rest}'
         btn.setText(f'{abs_idx + 1}\n{name}')
         btn.setStyleSheet(self._btn_style(path, playing))
 
