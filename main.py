@@ -5946,10 +5946,15 @@ class PlayDeckPanel(QWidget):
         grid = QGridLayout()
         grid.setSpacing(3)
         grid.setContentsMargins(0, 4, 0, 0)
+        for r in range(self._ROWS):
+            grid.setRowStretch(r, 1)
+        for c in range(self._COLS):
+            grid.setColumnStretch(c, 1)
         for i in range(self._COLS * self._ROWS):
             r, c = divmod(i, self._COLS)
             btn  = _SFXBtn(i)
-            btn.setFixedHeight(40)
+            btn.setMinimumHeight(30)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
             btn.setText(f'{i + 1}\n— vazio —')
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.setStyleSheet(self._btn_style(None))
@@ -5960,7 +5965,7 @@ class PlayDeckPanel(QWidget):
             btn.sig_drop.connect(self.sig_drop)
             self._btns.append(btn)
             grid.addWidget(btn, r, c)
-        root.addLayout(grid)
+        root.addLayout(grid, 1)
 
     # ── público ───────────────────────────────────────────────────────────
     def refresh_btn(self, abs_idx: int, path: str | None, playing: bool = False):
@@ -7642,22 +7647,18 @@ class MainWindow(QMainWindow):
             self._deck_panel.raise_()
 
     def _pd_undock(self):
+        cur = self._stack.currentIndex()
         self._stack.removeWidget(self._deck_panel)
         self._deck_panel.setParent(None)
+        self._deck_panel.setWindowFlag(Qt.WindowType.Window, True)
         self._deck_panel.set_docked(False)
-        self._deck_panel.setWindowFlags(
-            Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
         geo = self.geometry()
         self._deck_panel.move(geo.right() + 10, geo.top())
         self._deck_panel.show()
-        # update tab buttons back to whichever was previously active
-        cur = self._stack.currentIndex()
-        self._update_tab_btns(cur)
+        self._update_tab_btns(cur if cur < 8 else 0)
 
     def _pd_dock(self):
         self._deck_panel.hide()
-        self._deck_panel.setWindowFlags(Qt.WindowType.Widget)
-        self._deck_panel.setParent(self._stack)
         self._stack.insertWidget(8, self._deck_panel)
         self._deck_panel.set_docked(True)
         self._stack.setCurrentIndex(8)
