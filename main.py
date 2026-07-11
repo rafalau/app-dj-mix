@@ -3538,6 +3538,13 @@ class PlaylistModel(QAbstractListModel):
         p = self.path_at(row)
         return self._names.get(p) if p else None
 
+    def rename_path(self, path: str, name: str) -> None:
+        self._names[path] = name
+        if path in self._paths:
+            row = self._paths.index(path)
+            idx = self.index(row)
+            self.dataChanged.emit(idx, idx)
+
     def contains(self, path: str) -> bool:
         return path in self._path_set
 
@@ -4037,15 +4044,48 @@ class PlaylistPanel(QWidget):
         self._repeat = (self._repeat + 1) % 3
         self._apply_repeat_style()
 
+    @staticmethod
+    def _ask_upper(parent, title: str, label: str, text: str = '') -> tuple[str, bool]:
+        from PyQt6.QtWidgets import QInputDialog, QLineEdit
+        from PyQt6.QtGui import QValidator
+
+        class _UpperValidator(QValidator):
+            def validate(self, s, pos):
+                return QValidator.State.Acceptable, s.upper(), pos
+
+        dlg = QInputDialog(parent)
+        dlg.setWindowTitle(title)
+        dlg.setLabelText(label)
+        dlg.setTextValue(text.upper())
+        le = dlg.findChild(QLineEdit)
+        if le:
+            le.setValidator(_UpperValidator(le))
+        ok = dlg.exec() == QDialog.DialogCode.Accepted
+        return dlg.textValue().strip(), ok
+
     def _rename(self):
-        from PyQt6.QtWidgets import QInputDialog
-        new_name, ok = QInputDialog.getText(
-            self, 'Renomear playlist', 'Novo nome:',
-            text=self._name
-        )
-        if ok and new_name.strip():
-            self._name = new_name.strip().upper()
+        new_name, ok = self._ask_upper(self, 'Renomear playlist', 'Novo nome:', self._name)
+        if ok and new_name:
+            self._name = new_name
             self._lbl.setText(self._name)
+
+    def _rename_song(self, path: str):
+        current = self._model.name_at(self._model._paths.index(path)) or display_name(path)
+        new_name, ok = self._ask_upper(self, 'Renomear exibição', 'Nome de exibição:', current)
+        if ok and new_name:
+            self._model.rename_path(path, new_name)
+            try:
+                DB.ensure_track(path, new_name, _file_mtime(path))
+            except Exception:
+                pass
+
+    def _restore_song_name(self, path: str):
+        original = display_name(path)
+        self._model.rename_path(path, original)
+        try:
+            DB.ensure_track(path, original, _file_mtime(path))
+        except Exception:
+            pass
 
     def _clear(self):
         if QMessageBox.question(
@@ -4120,6 +4160,9 @@ class PlaylistPanel(QWidget):
             a_az     = menu.addAction('↑  Ordenar A → Z')
             a_za     = menu.addAction('↓  Ordenar Z → A')
             menu.addSeparator()
+            a_rename_song  = menu.addAction('✎  Renomear música')
+            a_restore_song = menu.addAction('↺  Restaurar nome original')
+            menu.addSeparator()
             a_rename = menu.addAction('✎  Renomear playlist')
             menu.addSeparator()
             a_reset_played = menu.addAction('↺  Resetar tocadas desta playlist')
@@ -4136,6 +4179,8 @@ class PlaylistPanel(QWidget):
             elif action == a_bot:    self._move_to_bottom()
             elif action == a_az:     self._sort_songs(reverse=False)
             elif action == a_za:     self._sort_songs(reverse=True)
+            elif action == a_rename_song:  self._rename_song(path)
+            elif action == a_restore_song: self._restore_song_name(path)
             elif action == a_rename: self._rename()
             elif action == a_reset_played:
                 for p in self._model.paths():
