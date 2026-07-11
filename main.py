@@ -5345,11 +5345,14 @@ class MusicSearchDialog(QDialog):
             QMenu::item:selected{{background:{C['sel']};color:#ffffff;}}
             QMenu::separator{{height:1px;background:{C['border2']};margin:3px 0;}}
         """)
+        def _trunc(s: str, n: int = 28) -> str:
+            return s if len(s) <= n else s[:n - 1] + '…'
+
         act_play = menu.addAction('▶  Tocar agora')
         menu.addSeparator()
         add_actions = []
         for i, name in enumerate(self._playlist_names):
-            add_actions.append((menu.addAction(f'+ Adicionar a  {name}'), i))
+            add_actions.append((menu.addAction(f'+ Adicionar a  {_trunc(name)}'), i))
         menu.addSeparator()
         sfx_actions  = []
         deck_actions = []
@@ -5365,7 +5368,7 @@ class MusicSearchDialog(QDialog):
             sub.setStyleSheet(mnu_style)
             for local in range(10):
                 abs_i = tab_i * 10 + local
-                label = self._sfx_names[abs_i] if self._sfx_names[abs_i] else '— vazio —'
+                label = _trunc(self._sfx_names[abs_i]) if self._sfx_names[abs_i] else '— vazio —'
                 sfx_actions.append((sub.addAction(f'{tab_letter}{local}  [{label}]'), abs_i))
         for pg in range(2):
             sub = menu.addMenu(f'Play Deck {pg + 1}')
@@ -5373,7 +5376,7 @@ class MusicSearchDialog(QDialog):
             base = pg * 64
             for i in range(64):
                 abs_i = base + i
-                label = self._deck_names[abs_i] if self._deck_names[abs_i] else '— vazio —'
+                label = _trunc(self._deck_names[abs_i]) if self._deck_names[abs_i] else '— vazio —'
                 deck_actions.append((sub.addAction(f'{abs_i + 1}  [{label}]'), abs_i))
         action = menu.exec(self._list.viewport().mapToGlobal(pos))
         if action == act_play:
