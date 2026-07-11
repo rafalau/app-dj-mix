@@ -38,7 +38,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal, QObject, QMimeData, QUrl, QPointF, QRectF, QSize, QPoint, QAbstractListModel, QModelIndex
 from PyQt6.QtGui import (QPainter, QColor, QLinearGradient, QRadialGradient, QFont,
                          QDragEnterEvent, QDropEvent, QPolygonF, QFontDatabase,
-                         QPixmap, QIcon, QPen, QShortcut, QKeySequence)
+                         QPixmap, QIcon, QPen, QShortcut, QKeySequence, QCursor)
 
 # ── Optional backends ─────────────────────────────────────────────────────────
 try:
@@ -4731,6 +4731,7 @@ class MusicSearchDialog(QDialog):
         self.setStyleSheet(f"background:{C['bg']};color:{C['text']};")
         self._folder     = music_folder
         self._all_files: list[str] = []
+        self._all_entries: list[tuple[str, str, str]] = []  # (path, display, search_key)
         self._scan_result: list | None = None   # preenchido pela thread, lido pelo timer
 
         root = QVBoxLayout(self)
@@ -4819,6 +4820,7 @@ class MusicSearchDialog(QDialog):
         self._folder = folder
         self._folder_lbl.setText(f'Pasta: {folder or "(não configurada)"}')
         self._all_files = []
+        self._all_entries = []
         self._scan_result = None
         self._list.clear()
         if folder and Path(folder).is_dir():
@@ -4860,6 +4862,21 @@ class MusicSearchDialog(QDialog):
         paths = self._scan_result
         self._scan_result = None
         self._all_files = paths
+
+        db_names: dict[str, str] = {}
+        try:
+            db_names = DB.get_track_names()
+        except Exception:
+            pass
+
+        entries = []
+        for p in paths:
+            cached = db_names.get(p, '')
+            disp   = cached if cached else Path(p).stem.upper()
+            key    = _normalize(disp + ' ' + Path(p).name)
+            entries.append((p, disp, key))
+        self._all_entries = entries
+
         n = len(paths)
         if n == 0:
             self._status_lbl.setText('Nenhum arquivo de áudio encontrado nessa pasta.')
@@ -4873,14 +4890,14 @@ class MusicSearchDialog(QDialog):
 
     def _do_search(self):
         term = _normalize(self._search_edit.text().strip())
-        if not self._all_files:
+        if not self._all_entries:
             return
         self._list.setUpdatesEnabled(False)
         self._list.clear()
         shown = 0
-        for path in self._all_files:
-            if not term or term in _normalize(Path(path).name):
-                item = QListWidgetItem(display_name(path))
+        for path, disp, key in self._all_entries:
+            if not term or term in key:
+                item = QListWidgetItem(disp)
                 item.setData(Qt.ItemDataRole.UserRole, path)
                 self._list.addItem(item)
                 shown += 1
@@ -4888,7 +4905,7 @@ class MusicSearchDialog(QDialog):
                     break
         self._list.setUpdatesEnabled(True)
 
-        total = len(self._all_files)
+        total = len(self._all_entries)
         if shown >= self.MAX_RESULTS and shown < total:
             self._status_lbl.setText(f'Mostrando {shown} de {total} — refine a busca')
         else:
@@ -4903,7 +4920,7 @@ class MusicSearchDialog(QDialog):
         super().showEvent(event)
         self._search_edit.clear()
         self._list.clear()
-        n = len(self._all_files)
+        n = len(self._all_entries)
         if n > 0:
             self._status_lbl.setText(
                 f'{n} arquivo{"s" if n != 1 else ""} encontrado{"s" if n != 1 else ""}'
@@ -6299,6 +6316,8 @@ class MainWindow(QMainWindow):
             b.setCheckable(True)
             b.setChecked(i == 0)
             b.clicked.connect(lambda _, idx=i: self._switch_tab(idx))
+            b.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            b.customContextMenuRequested.connect(lambda _, idx=i: self._tab_layout_ctx_menu(idx))
             self._tab_btns.append(b)
             sl.addWidget(b)
 
@@ -6328,26 +6347,16 @@ class MainWindow(QMainWindow):
         btn_shortcuts.clicked.connect(lambda: ShortcutsDialog(self).exec())
         sl.addWidget(btn_shortcuts)
 
-        sl.addSpacing(4)
-
-        # Botão único de layout
-        self._btn_layout = QPushButton('LAYOUT')
-        self._btn_layout.setFixedSize(52, 28)
-        self._btn_layout.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._btn_layout.setStyleSheet(_small_btn_style)
-        self._btn_layout.clicked.connect(self._open_layout_dialog)
-        sl.addWidget(self._btn_layout)
-
         self._update_tab_btns(0)
         cl.addWidget(sidebar)
 
         # Stacked pages
         from PyQt6.QtWidgets import QStackedWidget
-        self._grid_cols = 3
-        self._grid_rows = 3
+        self._tab_layouts: list[tuple[int, int]] = [(4, 2)] * 8
         self._stack = QStackedWidget()
         for i in range(8):
-            page = TabPage(i, self._grid_cols, self._grid_rows)
+            cols, rows = self._tab_layouts[i]
+            page = TabPage(i, cols, rows)
             page.sig_play.connect(self._play)
             page.sig_cue.connect(self._on_cue)
             page.sig_focus.connect(self._on_focus)
@@ -6762,81 +6771,55 @@ class MainWindow(QMainWindow):
                     }}
                 """)
 
-    def _all_panels(self) -> list[dict]:
-        """Coleta todos os painéis de todas as páginas em ordem sequencial."""
-        panels = []
-        for page in self._pages:
-            panels.extend(page.to_dict())
-        return panels
+    def _tab_layout_ctx_menu(self, tab_idx: int):
+        _ctx_style = f"""
+            QMenu{{background:{C['panel2']};border:1px solid {C['border2']};
+                   color:{C['text']};padding:4px;}}
+            QMenu::item{{padding:6px 18px;border-radius:3px;font-size:13px;}}
+            QMenu::item:selected{{background:{C['sel']};color:#ffffff;}}
+        """
+        menu = QMenu(self)
+        menu.setStyleSheet(_ctx_style)
+        act = menu.addAction('SELECIONAR LAYOUT...')
+        if menu.exec(QCursor.pos()) == act:
+            cols, rows = self._tab_layouts[tab_idx]
+            dlg = LayoutDialog(cols, rows, parent=self)
+            if dlg.exec():
+                self._set_tab_layout(tab_idx, *dlg.chosen())
 
-    def _distribute_panels(self, all_panels: list[dict]):
-        """Redistribui painéis ordenados nas páginas atuais."""
-        per_page = self._grid_cols * self._grid_rows
-        track_names = DB.get_track_names() if DB._conn else {}
-        for i, page in enumerate(self._pages):
-            for panel in page.get_panels():
-                panel.clear_data()
-            start = i * per_page
-            slice_ = all_panels[start : start + per_page]
-            for j, d in enumerate(slice_):
-                panels = page.get_panels()
-                if j < len(panels):
-                    panel_obj = panels[j]
-                    panel_obj._name = d.get('name', panel_obj._default_name)
-                    panel_obj._lbl.setText(panel_obj._name)
-                    panel_obj._repeat = int(d.get('repeat', 0)) % 3
-                    panel_obj._apply_repeat_style()
-                    panel_obj.load_paths(d.get('songs', []), track_names)
-                    panel_obj._upd_count()
-
-    def _set_grid_layout(self, cols: int, rows: int):
-        if cols == self._grid_cols and rows == self._grid_rows:
+    def _set_tab_layout(self, tab_idx: int, cols: int, rows: int):
+        if (cols, rows) == self._tab_layouts[tab_idx]:
             return
 
-        # coleta todos os painéis em ordem sequencial (posição atual nas páginas)
-        all_panels = self._all_panels()
+        old_page = self._pages[tab_idx]
+        panel_data = old_page.to_dict()
 
-        cur_idx = self._stack.currentIndex()
+        self._stack.removeWidget(old_page)
+        old_page.deleteLater()
 
-        # remove páginas antigas
-        for page in self._pages:
-            self._stack.removeWidget(page)
-            page.deleteLater()
-        self._pages.clear()
+        new_page = TabPage(tab_idx, cols, rows)
+        new_page.sig_play.connect(self._play)
+        new_page.sig_cue.connect(self._on_cue)
+        new_page.sig_focus.connect(self._on_focus)
 
-        self._grid_cols = cols
-        self._grid_rows = rows
-        per_page = cols * rows
+        self._pages[tab_idx] = new_page
+        self._stack.insertWidget(tab_idx, new_page)
+        self._tab_layouts[tab_idx] = (cols, rows)
 
-        # recria páginas e distribui painéis em sequência
         track_names = DB.get_track_names() if DB._conn else {}
-        for i in range(8):
-            page = TabPage(i, cols, rows)
-            page.sig_play.connect(self._play)
-            page.sig_cue.connect(self._on_cue)
-            page.sig_focus.connect(self._on_focus)
-            self._pages.append(page)
-            self._stack.addWidget(page)
-            slice_ = all_panels[i * per_page : (i + 1) * per_page]
-            for j, d in enumerate(slice_):
-                panels = page.get_panels()
-                if j < len(panels):
-                    panel_obj = panels[j]
-                    panel_obj._name = d.get('name', panel_obj._default_name)
-                    panel_obj._lbl.setText(panel_obj._name)
-                    panel_obj._repeat = int(d.get('repeat', 0)) % 3
-                    panel_obj._apply_repeat_style()
-                    panel_obj.load_paths(d.get('songs', []), track_names)
-                    panel_obj._upd_count()
+        new_panels = new_page.get_panels()
+        for j, d in enumerate(panel_data):
+            if j >= len(new_panels):
+                break
+            panel_obj = new_panels[j]
+            panel_obj._name = d.get('name', panel_obj._default_name)
+            panel_obj._lbl.setText(panel_obj._name)
+            panel_obj._repeat = int(d.get('repeat', 0)) % 3
+            panel_obj._apply_repeat_style()
+            panel_obj.load_paths(d.get('songs', []), track_names)
+            panel_obj._upd_count()
 
-        self._stack.setCurrentIndex(cur_idx)
-        self._update_tab_btns(cur_idx)
-
-    def _open_layout_dialog(self):
-        dlg = LayoutDialog(self._grid_cols, self._grid_rows, parent=self)
-        if dlg.exec():
-            cols, rows = dlg.chosen()
-            self._set_grid_layout(cols, rows)
+        self._stack.setCurrentIndex(tab_idx)
 
     # ── slots ─────────────────────────────────────────────────────────────
     def _play(self, path: str):
@@ -7370,8 +7353,7 @@ class MainWindow(QMainWindow):
                 'main_device':  self._main_device,
                 'cue_device':   self._cue_device,
                 'music_folder': self._music_folder,
-                'grid_cols':    str(self._grid_cols),
-                'grid_rows':    str(self._grid_rows),
+                'tab_layouts':  ','.join(f'{c}x{r}' for c, r in self._tab_layouts),
             })
 
             # playlists — collect current state from UI
@@ -7450,23 +7432,31 @@ class MainWindow(QMainWindow):
             # ── played history ─────────────────────────────────────────────
             PLAYED_PATHS.update(DB.load_played_history())
 
-            # ── grid layout ────────────────────────────────────────────────
-            cols = int(settings.get('grid_cols', 3))
-            rows = int(settings.get('grid_rows', 3))
-            if (cols, rows) != (self._grid_cols, self._grid_rows):
-                for page in self._pages:
-                    self._stack.removeWidget(page)
-                    page.deleteLater()
-                self._pages.clear()
-                self._grid_cols = cols
-                self._grid_rows = rows
+            # ── per-tab layouts ────────────────────────────────────────────
+            saved_layouts_str = settings.get('tab_layouts', '')
+            if saved_layouts_str:
+                parsed: list[tuple[int, int]] = []
+                for part in saved_layouts_str.split(','):
+                    try:
+                        c, r = part.strip().split('x')
+                        parsed.append((max(1, int(c)), max(1, int(r))))
+                    except Exception:
+                        parsed.append((4, 2))
+                while len(parsed) < 8:
+                    parsed.append((4, 2))
+                self._tab_layouts = parsed[:8]
                 for i in range(8):
-                    page = TabPage(i, cols, rows)
-                    page.sig_play.connect(self._play)
-                    page.sig_cue.connect(self._on_cue)
-                    page.sig_focus.connect(self._on_focus)
-                    self._pages.append(page)
-                    self._stack.addWidget(page)
+                    cols, rows = self._tab_layouts[i]
+                    if (cols, rows) != (4, 2):
+                        old_page = self._pages[i]
+                        self._stack.removeWidget(old_page)
+                        old_page.deleteLater()
+                        page = TabPage(i, cols, rows)
+                        page.sig_play.connect(self._play)
+                        page.sig_cue.connect(self._on_cue)
+                        page.sig_focus.connect(self._on_focus)
+                        self._pages[i] = page
+                        self._stack.insertWidget(i, page)
                 self._stack.setCurrentIndex(0)
                 self._update_tab_btns(0)
 
