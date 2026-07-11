@@ -7668,6 +7668,11 @@ class MainWindow(QMainWindow):
 
     def _pd_play(self, abs_idx: int):
         if not self._play_deck_engine.get_slot(abs_idx):
+            path, _ = QFileDialog.getOpenFileName(
+                self, f'Escolher som para slot {abs_idx + 1}',
+                self._music_folder or str(Path.home()), FORMATS_FILTER)
+            if path:
+                self._pd_set_slot(abs_idx, path)
             return
         prev = self._play_deck_engine.active_idx
         if prev == abs_idx:
@@ -8014,6 +8019,11 @@ class MainWindow(QMainWindow):
     def _play_sfx(self, local_idx: int):
         idx = self._sfx_page * 10 + local_idx
         if not self._sfx_engine.get_slot(idx):
+            path, _ = QFileDialog.getOpenFileName(
+                self, f'Escolher som para slot {idx + 1}',
+                self._music_folder or str(Path.home()), FORMATS_FILTER)
+            if path:
+                self._sfx_set_slot(idx, path)
             return
         # toggle: clicou no que já está tocando → para com fade in
         if self._sfx_engine.active_idx == idx:
