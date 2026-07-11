@@ -5110,6 +5110,7 @@ class MusicSearchDialog(QDialog):
     sig_play = pyqtSignal(str)
     sig_add  = pyqtSignal(str, int)   # path, índice global do painel
     sig_sfx  = pyqtSignal(str, int)   # path, índice do slot SFX
+    sig_deck = pyqtSignal(str, int)   # path, índice do slot Play Deck (0-127)
 
     MAX_RESULTS = 300
 
@@ -5119,7 +5120,8 @@ class MusicSearchDialog(QDialog):
         self.setWindowModality(Qt.WindowModality.NonModal)
         self.resize(640, 520)
         self._playlist_names: list[str] = []
-        self._sfx_names: list[str] = [''] * 50
+        self._sfx_names:  list[str] = [''] * 50
+        self._deck_names: list[str] = [''] * 128
         self.setStyleSheet(f"background:{C['bg']};color:{C['text']};")
         self._folder     = music_folder
         self._all_files: list[str] = []
@@ -5325,6 +5327,9 @@ class MusicSearchDialog(QDialog):
     def set_sfx_names(self, names: list[str]):
         self._sfx_names = names
 
+    def set_deck_names(self, names: list[str]):
+        self._deck_names = names
+
     def _ctx_menu(self, pos):
         item = self._list.itemAt(pos)
         if not item:
@@ -5346,7 +5351,8 @@ class MusicSearchDialog(QDialog):
         for i, name in enumerate(self._playlist_names):
             add_actions.append((menu.addAction(f'+ Adicionar a  {name}'), i))
         menu.addSeparator()
-        sfx_actions = []
+        sfx_actions  = []
+        deck_actions = []
         mnu_style = f"""
             QMenu{{background:{C['panel2']};border:1px solid {C['border2']};
                    color:{C['text']};padding:4px;}}
@@ -5361,6 +5367,14 @@ class MusicSearchDialog(QDialog):
                 abs_i = tab_i * 10 + local
                 label = self._sfx_names[abs_i] if self._sfx_names[abs_i] else '— vazio —'
                 sfx_actions.append((sub.addAction(f'{tab_letter}{local}  [{label}]'), abs_i))
+        for pg in range(2):
+            sub = menu.addMenu(f'Play Deck {pg + 1}')
+            sub.setStyleSheet(mnu_style)
+            base = pg * 64
+            for i in range(64):
+                abs_i = base + i
+                label = self._deck_names[abs_i] if self._deck_names[abs_i] else '— vazio —'
+                deck_actions.append((sub.addAction(f'{abs_i + 1}  [{label}]'), abs_i))
         action = menu.exec(self._list.viewport().mapToGlobal(pos))
         if action == act_play:
             self.sig_play.emit(path)
@@ -5372,6 +5386,10 @@ class MusicSearchDialog(QDialog):
             for act, idx in sfx_actions:
                 if action == act:
                     self.sig_sfx.emit(path, idx)
+                    return
+            for act, idx in deck_actions:
+                if action == act:
+                    self.sig_deck.emit(path, idx)
                     return
 
     def _on_item_activated(self, item):
@@ -7793,6 +7811,10 @@ class MainWindow(QMainWindow):
         if self._deck_panel:
             self._deck_panel.refresh_btn(abs_idx, path,
                                          self._play_deck_engine.active_idx == abs_idx)
+        if self._search_dlg:
+            names = list(self._search_dlg._deck_names)
+            names[abs_idx] = display_name(path) if path else ''
+            self._search_dlg.set_deck_names(names)
 
     def _start_json_import(self, data: dict) -> None:
         total = len(JsonImporter.collect_paths(data))
@@ -8182,6 +8204,8 @@ class MainWindow(QMainWindow):
             self._search_dlg.sig_add.connect(self._add_search_result)
             self._search_dlg.sig_sfx.connect(
                 lambda path, idx: self._sfx_set_slot(idx, path))
+            self._search_dlg.sig_deck.connect(
+                lambda path, idx: self._pd_set_slot(idx, path))
         # atualiza nomes das playlists (podem ter sido renomeadas)
         all_panels = [p for pg in self._pages for p in pg.get_panels()]
         self._search_dlg.set_playlists([p._name for p in all_panels])
@@ -8190,6 +8214,11 @@ class MainWindow(QMainWindow):
             for i in range(50)
         ]
         self._search_dlg.set_sfx_names(sfx_names)
+        deck_names = [
+            display_name(self._play_deck_engine.get_slot(i)) if self._play_deck_engine.get_slot(i) else ''
+            for i in range(128)
+        ]
+        self._search_dlg.set_deck_names(deck_names)
         self._search_dlg.show()
         self._search_dlg.raise_()
         self._search_dlg.activateWindow()
