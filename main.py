@@ -7209,6 +7209,7 @@ class MainWindow(QMainWindow):
 
     # ── slots ─────────────────────────────────────────────────────────────
     def _play(self, path: str):
+        self._switch_player_tab(0)
         self._current      = path
         self._pending_path = path
         self._pending_cue  = None
