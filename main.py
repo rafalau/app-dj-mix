@@ -33,7 +33,7 @@ from PyQt6.QtWidgets import (
     QGridLayout, QLabel, QPushButton, QListWidget, QListWidgetItem,
     QLineEdit, QComboBox, QFileDialog, QMessageBox, QMenu,
     QTabWidget, QSizePolicy, QFrame, QScrollArea, QDialog, QSplashScreen, QProgressBar,
-    QListView, QAbstractButton,
+    QListView, QAbstractButton, QStackedWidget,
 )
 from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal, QObject, QMimeData, QUrl, QPointF, QRectF, QSize, QPoint, QAbstractListModel, QModelIndex
 from PyQt6.QtGui import (QPainter, QColor, QLinearGradient, QRadialGradient, QFont,
@@ -6959,7 +6959,6 @@ class MainWindow(QMainWindow):
         cl.addWidget(sidebar)
 
         # Stacked pages
-        from PyQt6.QtWidgets import QStackedWidget
         self._tab_layouts: list[tuple[int, int]] = [(4, 2)] * 8
         self._stack = QStackedWidget()
         for i in range(8):
