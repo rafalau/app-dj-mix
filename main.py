@@ -33,7 +33,7 @@ from PyQt6.QtWidgets import (
     QGridLayout, QLabel, QPushButton, QListWidget, QListWidgetItem,
     QLineEdit, QComboBox, QFileDialog, QMessageBox, QMenu,
     QTabWidget, QSizePolicy, QFrame, QScrollArea, QDialog, QSplashScreen, QProgressBar,
-    QListView,
+    QListView, QAbstractButton,
 )
 from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal, QObject, QMimeData, QUrl, QPointF, QRectF, QSize, QPoint, QAbstractListModel, QModelIndex
 from PyQt6.QtGui import (QPainter, QColor, QLinearGradient, QRadialGradient, QFont,
@@ -415,17 +415,17 @@ def _sd_output_devices() -> list[tuple[str, int]]:
 
 def _cue_slots(path: str) -> list:
     if path not in CUE_POINTS:
-        CUE_POINTS[path] = [None] * 5
-    elif len(CUE_POINTS[path]) < 5:
-        CUE_POINTS[path] = (CUE_POINTS[path] + [None] * 5)[:5]
+        CUE_POINTS[path] = [None] * 6
+    elif len(CUE_POINTS[path]) < 6:
+        CUE_POINTS[path] = (CUE_POINTS[path] + [None] * 6)[:6]
     return CUE_POINTS[path]
 
 
 def _cue_fadein(path: str) -> list:
     if path not in CUE_FADEIN:
-        CUE_FADEIN[path] = [True] * 5
-    elif len(CUE_FADEIN[path]) < 5:
-        CUE_FADEIN[path] = (CUE_FADEIN[path] + [True] * 5)[:5]
+        CUE_FADEIN[path] = [True] * 6
+    elif len(CUE_FADEIN[path]) < 6:
+        CUE_FADEIN[path] = (CUE_FADEIN[path] + [True] * 6)[:6]
     return CUE_FADEIN[path]
 
 # ── Playlist color theme ───────────────────────────────────────────────────────
@@ -537,8 +537,8 @@ THEME_LABELS: dict[str, str] = {'dark': 'Escuro', 'claro': 'Claro'}   # ordem de
 
 # Paleta dos 5 slots de CUE — identificadores de slot, não cor de superfície,
 # então não variam por tema. Usada nos botões CUE 1-5 (janela principal e editor).
-CUE_SLOT_HUES     = ['#ffcc00', '#ff6600', '#00dd88', '#cc44ff', '#ff4466']   # vivo
-CUE_SLOT_HUES_DIM  = ['#b8860b', '#b85000', '#007744', '#6600aa', '#aa0033']  # opaco
+CUE_SLOT_HUES     = ['#ffcc00', '#ff6600', '#00dd88', '#cc44ff', '#ff4466', '#00bbff']   # vivo
+CUE_SLOT_HUES_DIM  = ['#b8860b', '#b85000', '#007744', '#6600aa', '#aa0033', '#006699']  # opaco
 
 C: dict[str, str] = {}
 PLAYLIST_COLORS: dict[str, str] = {}
@@ -640,7 +640,7 @@ class Database:
     );
     CREATE TABLE IF NOT EXISTS cue_points (
         track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-        slot     INTEGER NOT NULL CHECK(slot BETWEEN 0 AND 4),
+        slot     INTEGER NOT NULL CHECK(slot BETWEEN 0 AND 5),
         position REAL    NOT NULL,
         fade_in  INTEGER DEFAULT 1,
         PRIMARY KEY (track_id, slot)
@@ -681,6 +681,25 @@ class Database:
             self._conn.execute("ALTER TABLE tracks ADD COLUMN default_cue INTEGER DEFAULT -1")
         except sqlite3.OperationalError:
             pass   # coluna já existe
+        # Migra cue_points para suportar slot 0-5 (era 0-4)
+        row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='cue_points'"
+        ).fetchone()
+        if row and 'AND 4' in row[0]:
+            self._conn.executescript("""
+                BEGIN;
+                CREATE TABLE cue_points_new (
+                    track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+                    slot     INTEGER NOT NULL CHECK(slot BETWEEN 0 AND 5),
+                    position REAL    NOT NULL,
+                    fade_in  INTEGER DEFAULT 1,
+                    PRIMARY KEY (track_id, slot)
+                );
+                INSERT INTO cue_points_new SELECT * FROM cue_points;
+                DROP TABLE cue_points;
+                ALTER TABLE cue_points_new RENAME TO cue_points;
+                COMMIT;
+            """)
         self._conn.commit()
 
     def close(self) -> None:
@@ -800,8 +819,8 @@ class Database:
             "FROM cue_points cp JOIN tracks t ON t.id=cp.track_id").fetchall()
         for path, slot, pos, fi in rows:
             if path not in cue_points:
-                cue_points[path] = [None] * 5
-                cue_fadein[path] = [True] * 5
+                cue_points[path] = [None] * 6
+                cue_fadein[path] = [True] * 6
             cue_points[path][slot] = pos
             cue_fadein[path][slot] = bool(fi)
         return cue_points, cue_fadein
@@ -817,7 +836,7 @@ class Database:
                     continue
                 tid = track_id[0]
                 self._conn.execute("DELETE FROM cue_points WHERE track_id=?", (tid,))
-                fi_list = cue_fadein.get(path, [True]*5)
+                fi_list = cue_fadein.get(path, [True]*6)
                 for slot, pos in enumerate(slots):
                     if pos is not None:
                         self._conn.execute(
@@ -977,7 +996,7 @@ class Database:
         cue_fadein: dict[str, list] = {}
         for path, slots in cue_data.items():
             if isinstance(slots, list):
-                cue_points[path] = ([(float(v) if v is not None else None) for v in slots] + [None]*5)[:5]
+                cue_points[path] = ([(float(v) if v is not None else None) for v in slots] + [None]*6)[:6]
         for path, flags in fadein_data.items():
             if isinstance(flags, list):
                 cue_fadein[path] = ([bool(v) for v in flags] + [True]*5)[:5]
@@ -1837,7 +1856,7 @@ class WaveformWidget(QWidget):
         self._peaks        = None
         self._error_msg    = ''
         self._pos          = 0.0
-        self._cues: list   = [None] * 5
+        self._cues: list   = [None] * 6
         self._drag         = False
         self._zoom         = 1.0
         self._view_start   = 0.0
@@ -1863,7 +1882,7 @@ class WaveformWidget(QWidget):
 
     def set_cues(self, slots: list):
         """slots: list of 5 items, each None or float frac."""
-        self._cues = (list(slots) + [None] * 5)[:5]
+        self._cues = (list(slots) + [None] * 6)[:6]
         self.update()
 
     def set_zoom(self, factor: float):
@@ -2232,7 +2251,7 @@ class CueWindow(QDialog):
         self._cue_slot_btns:  list[QPushButton] = []
         self._cue_fade_btns:  list[QPushButton] = []
         CUE_SLOT_COLORS = CUE_SLOT_HUES_DIM
-        for i in range(5):
+        for i in range(6):
             col = CUE_SLOT_COLORS[i]
 
             col_layout = QVBoxLayout()
@@ -2337,7 +2356,7 @@ class CueWindow(QDialog):
         self._track_lbl.setText('—')
         self._waveform.set_pos(0.0)
         self._waveform.set_data(None)
-        self._waveform.set_cues([None]*5)
+        self._waveform.set_cues([None]*6)
         self._time_lbl.setText('00:00')
         self._dur_lbl.setText('/ 00:00')
         self._btn_play.setText('▶  PLAY')
@@ -2513,9 +2532,9 @@ class CueWindow(QDialog):
             QMessageBox.StandardButton.No
         ) != QMessageBox.StandardButton.Yes:
             return
-        CUE_POINTS[self._path] = [None] * 5
+        CUE_POINTS[self._path] = [None] * 6
         CUE_DEFAULT_START.pop(self._path, None)
-        self._waveform.set_cues([None] * 5)
+        self._waveform.set_cues([None] * 6)
         self._refresh_slot_buttons()
         self.sig_cue_changed.emit(self._path)
 
@@ -3661,7 +3680,7 @@ class JsonImporter(QThread):
                                          for v in slots] + [None]*5)[:5]
             for path, flags in data.get('cue_fadein', {}).items():
                 if isinstance(flags, list):
-                    cue_fadein[path] = ([bool(v) for v in flags] + [True]*5)[:5]
+                    cue_fadein[path] = ([bool(v) for v in flags] + [True]*6)[:6]
             DB.save_cue_points(cue_points, cue_fadein)
             DB.save_sfx_slots(data.get('sfx_slots', []))
             DB.save_played_history(set(data.get('played_paths', [])))
@@ -4079,13 +4098,13 @@ class PlaylistPanel(QWidget):
             a_cue    = menu.addAction('CUE')
 
             m_start = menu.addMenu('⏵  Iniciar tocando...')
-            cue_slots   = CUE_POINTS.get(path, [None] * 5)
+            cue_slots   = CUE_POINTS.get(path, [None] * 6)
             cur_default = CUE_DEFAULT_START.get(path)
             a_start_begin = m_start.addAction('Do início')
             a_start_begin.setCheckable(True)
             a_start_begin.setChecked(cur_default is None)
             a_start_cues = []
-            for i in range(5):
+            for i in range(6):
                 a = m_start.addAction(f'Cue{i+1}')
                 a.setCheckable(True)
                 a.setEnabled(cue_slots[i] is not None)
@@ -4480,6 +4499,86 @@ class VolumeSlider(QWidget):
     def mouseMoveEvent(self,   e):
         if self._drag: self._val = self._frac(e); self.update(); self.changed.emit(self._val)
     def mouseReleaseEvent(self,e): self._drag = False; self._val = self._frac(e); self.update(); self.changed.emit(self._val)
+
+
+# ── CUE Button (2 linhas: "CUE X" + "Fn" pequeno) ────────────────────────────
+class CueButton(QAbstractButton):
+    def __init__(self, num: int, parent=None):
+        super().__init__(parent)
+        self._num    = num
+        self._active = False
+        self._col    = ''
+        self._clt    = ''
+        self.setCheckable(True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(50, 40)
+
+    def set_active(self, active: bool, col: str = '', clt: str = ''):
+        self._active = active
+        self._col    = col
+        self._clt    = clt
+        self.setChecked(active)
+        self.update()
+
+    def sizeHint(self):
+        return QSize(50, 40)
+
+    def enterEvent(self, e):
+        self.update(); super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self.update(); super().leaveEvent(e)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r   = self.rect().adjusted(0, 0, -1, -1)
+        hov = self.underMouse()
+
+        # fundo
+        if self._active:
+            bg = QColor(self._clt if hov else self._col)
+        elif hov:
+            bg = QColor(C['hover'])
+        else:
+            bg = QColor(C['panel'])
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(r, 5, 5)
+
+        # borda
+        if self._active:
+            border = QColor(self._clt)
+        elif hov:
+            border = QColor(C['border2'])
+        else:
+            border = QColor(C['border'])
+        p.setPen(border)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(r, 5, 5)
+
+        rf = QRectF(r)
+
+        cy = rf.y() + rf.height() / 2
+
+        # linha 1 — "CUE X" negrito
+        f1 = QFont(); f1.setPixelSize(11); f1.setBold(True)
+        p.setFont(f1)
+        c1 = QColor('#ffffff' if self._active else (C['text'] if hov else C['text_dim']))
+        p.setPen(c1)
+        p.drawText(QRectF(rf.x(), cy - 13, rf.width(), 14),
+                   Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+                   f'CUE {self._num}')
+
+        # linha 2 — "Fn" pequeno
+        f2 = QFont(); f2.setPixelSize(10)
+        p.setFont(f2)
+        c2 = QColor('#ffffff' if (self._active and hov) else (self._clt if self._active else C['text_dim']))
+        p.setPen(c2)
+        p.drawText(QRectF(rf.x(), cy - 1, rf.width(), 12),
+                   Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+                   f'F{self._num}')
 
 
 # ── Transport Bar ─────────────────────────────────────────────────────────────
@@ -6181,38 +6280,17 @@ class MainWindow(QMainWindow):
 
         tbl.addSpacing(16)
 
-        _cue_btn_style = f"""
-            QPushButton{{
-                background:{C['panel']};
-                color:{C['text_dim']};
-                border:1px solid {C['border']};
-                border-radius:5px;
-                font-size:11px;
-                font-weight:bold;
-                letter-spacing:1px;
-                padding:0 10px;
-                min-width:48px;
-            }}
-            QPushButton:hover{{
-                background:{C['hover']};
-                color:{C['text']};
-                border-color:{C['border2']};
-            }}
-            QPushButton:checked{{
-                background:{C['accent2']};
-                color:white;
-                border-color:{C['accent_lt']};
-            }}
-        """
-        self._cue_btns: list[QPushButton] = []
-        for i in range(1, 6):
-            b = QPushButton(f'CUE {i}  (F{i})')
-            b.setFixedHeight(34)
-            b.setCheckable(True)
-            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            b.setStyleSheet(_cue_btn_style)
+        cue_wrap = QWidget()
+        cue_wrap.setStyleSheet('background:transparent;')
+        cue_lay = QHBoxLayout(cue_wrap)
+        cue_lay.setContentsMargins(0, 0, 0, 0)
+        cue_lay.setSpacing(4)
+        self._cue_btns: list[CueButton] = []
+        for i in range(1, 7):
+            b = CueButton(i)
             self._cue_btns.append(b)
-            tbl.addWidget(b)
+            cue_lay.addWidget(b)
+        tbl.addWidget(cue_wrap)
 
         tbl.addSpacing(12)
 
@@ -6626,46 +6704,14 @@ class MainWindow(QMainWindow):
                 else:
                     panel.set_active(False)
 
-    # Pre-computed CUE button stylesheets — built once at class level
-    _CUE_COLORS    = CUE_SLOT_HUES_DIM
-    _CUE_COLORS_LT = CUE_SLOT_HUES
-    _CUE_SS_ON: list[str] = []   # filled lazily
-    _CUE_SS_OFF: str = ''        # filled lazily
-    _CUE_SS_READY = False
-
-    def _ensure_cue_ss(self):
-        if MainWindow._CUE_SS_READY:
-            return
-        for col, clt in zip(self._CUE_COLORS, self._CUE_COLORS_LT):
-            MainWindow._CUE_SS_ON.append(
-                f"QPushButton{{background:{col};color:#ffffff;border:1px solid {clt};"
-                f"border-radius:5px;font-size:11px;font-weight:bold;"
-                f"letter-spacing:1px;padding:0 10px;min-width:48px;}}"
-                f"QPushButton:hover{{background:{clt};color:#1b1f24;}}"
-            )
-        MainWindow._CUE_SS_OFF = (
-            f"QPushButton{{background:{C['panel']};color:{C['text_dim']};"
-            f"border:1px solid {C['border']};border-radius:5px;font-size:11px;"
-            f"font-weight:bold;letter-spacing:1px;padding:0 10px;min-width:48px;}}"
-            f"QPushButton:hover{{background:{C['hover']};color:{C['text']};"
-            f"border-color:{C['border2']};}}"
-        )
-        MainWindow._CUE_SS_READY = True
-
     def _refresh_cue_buttons(self):
-        self._ensure_cue_ss()
         path = self._focused or self._current
-        slots = _cue_slots(path) if path else [None] * 5
+        slots = _cue_slots(path) if path else [None] * 6
         for i, btn in enumerate(self._cue_btns):
-            frac = slots[i]
-            if frac is not None:
-                if not btn.isChecked():
-                    btn.setChecked(True)
-                    btn.setStyleSheet(self._CUE_SS_ON[i])
+            if slots[i] is not None:
+                btn.set_active(True, CUE_SLOT_HUES_DIM[i], CUE_SLOT_HUES[i])
             else:
-                if btn.isChecked():
-                    btn.setChecked(False)
-                    btn.setStyleSheet(self._CUE_SS_OFF)
+                btn.set_active(False)
 
     def _on_cue_btn(self, idx: int):
         path = self._focused or self._current
