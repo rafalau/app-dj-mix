@@ -4801,7 +4801,7 @@ class CueButton(QAbstractButton):
         self.setCheckable(True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedSize(50, 40)
+        self.setFixedSize(62, 40)
 
     def set_active(self, active: bool, col: str = '', clt: str = ''):
         self._active = active
@@ -4811,7 +4811,7 @@ class CueButton(QAbstractButton):
         self.update()
 
     def sizeHint(self):
-        return QSize(50, 40)
+        return QSize(62, 40)
 
     def enterEvent(self, e):
         self.update(); super().enterEvent(e)
