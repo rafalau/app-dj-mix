@@ -218,10 +218,38 @@ def _flat_icon(kind: str, size: int = 16, color: str = '#ffffff') -> QIcon:
     p.end()
     return QIcon(px)
 
+
+def _shuffle_icon(size: int = 14, color: str = '#ffffff') -> QIcon:
+    """Ícone de embaralhar: duas setas cruzadas (⇄)."""
+    px = QPixmap(size, size)
+    px.fill(Qt.GlobalColor.transparent)
+    p = QPainter(px)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color))
+    pen.setWidthF(size * 0.13)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    s = size - 1
+    # seta superior: esquerda-baixo → direita-cima
+    p.drawLine(int(s * 0.05), int(s * 0.72), int(s * 0.95), int(s * 0.28))
+    # ponta da seta superior (direita-cima)
+    p.drawLine(int(s * 0.95), int(s * 0.28), int(s * 0.70), int(s * 0.28))
+    p.drawLine(int(s * 0.95), int(s * 0.28), int(s * 0.95), int(s * 0.52))
+    # seta inferior: esquerda-cima → direita-baixo
+    p.drawLine(int(s * 0.05), int(s * 0.28), int(s * 0.95), int(s * 0.72))
+    # ponta da seta inferior (direita-baixo)
+    p.drawLine(int(s * 0.95), int(s * 0.72), int(s * 0.70), int(s * 0.72))
+    p.drawLine(int(s * 0.95), int(s * 0.72), int(s * 0.95), int(s * 0.48))
+    p.end()
+    return QIcon(px)
+
+
 CUE_POINTS:   dict[str, list] = {}  # path → [frac_or_None] × 5
 CUE_FADEIN:   dict[str, list] = {}  # path → [bool] × 5, True = fade-in ativo
 CUE_DEFAULT_START: dict[str, int] = {}  # path → slot (0-4) de onde tocar por padrão; ausente = do início
 PLAYED_PATHS: set[str]        = set()  # paths que já foram tocados
+_PANEL_REGISTRY: dict[int, 'PlaylistPanel'] = {}  # id(panel) → panel, para drag entre playlists
 
 # path → {'in':0-1, 'out':0-1, 'fade_in':segundos, 'fade_out':segundos} — recorte
 # e fade do trecho de sonoplastia tocado para esse arquivo (ver SFXEngine)
@@ -509,8 +537,8 @@ THEMES: dict[str, dict] = {
             'vu_yellow':   '#cc9900',
             'vu_red':      '#cc2222',
             'waveform_bg':   '#e2e6ec',
-            'tooltip_bg':    '#2b3a55',
-            'tooltip_text':  '#ffffff',
+            'tooltip_bg':    '#e8eef8',
+            'tooltip_text':  '#1b1f24',
         },
         'playlist': {
             'header':        '#c7dcff',
@@ -3430,6 +3458,7 @@ class PlaylistModel(QAbstractListModel):
         self._names:    dict[str, str]  = {}
         self._missing:  dict[str, bool] = {}
         self._playing:  str | None      = None
+        self._panel_id: int             = 0   # preenchido pelo PlaylistPanel
 
     # ── QAbstractListModel interface ──────────────────────────────────────
     def rowCount(self, parent=QModelIndex()) -> int:
@@ -3451,7 +3480,26 @@ class PlaylistModel(QAbstractListModel):
     def flags(self, index: QModelIndex) -> Qt.ItemFlag:
         if not index.isValid():
             return Qt.ItemFlag.NoItemFlags
-        return Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+        return (Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                | Qt.ItemFlag.ItemIsDragEnabled)
+
+    _DRAG_MIME = 'application/x-djmix-track'
+
+    def mimeTypes(self) -> list[str]:
+        return [self._DRAG_MIME]
+
+    def mimeData(self, indexes) -> QMimeData:
+        mime = QMimeData()
+        for idx in indexes:
+            if idx.isValid():
+                path = self.path_at(idx.row())
+                name = self._names.get(path, '')
+                import json as _json
+                payload = _json.dumps({'path': path, 'name': name,
+                                       'panel_id': self._panel_id}).encode()
+                mime.setData(self._DRAG_MIME, payload)
+                break
+        return mime
 
     # ── data manipulation ─────────────────────────────────────────────────
     def load_paths(self, paths: list[str], names: dict[str, str],
@@ -3484,6 +3532,25 @@ class PlaylistModel(QAbstractListModel):
         self._path_set.discard(path)
         self.endRemoveRows()
         return path
+
+    def remove_path(self, path: str) -> bool:
+        if path not in self._path_set:
+            return False
+        row = self._paths.index(path)
+        self.remove_row(row)
+        return True
+
+    def insert_path_at(self, path: str, name: str, row: int) -> bool:
+        if path in self._path_set:
+            return False
+        row = max(0, min(row, len(self._paths)))
+        self.beginInsertRows(QModelIndex(), row, row)
+        self._paths.insert(row, path)
+        self._path_set.add(path)
+        if name:
+            self._names[path] = name
+        self.endInsertRows()
+        return True
 
     def move_row(self, from_row: int, to_row: int) -> None:
         if from_row == to_row or from_row < 0 or to_row < 0:
@@ -3737,9 +3804,10 @@ class _JsonImportProgressDialog(QDialog):
 
 
 class PlaylistPanel(QWidget):
-    sig_play  = pyqtSignal(str)
-    sig_cue   = pyqtSignal(str)
-    sig_focus = pyqtSignal(str)
+    sig_play      = pyqtSignal(str)
+    sig_cue       = pyqtSignal(str)
+    sig_focus     = pyqtSignal(str)
+    sig_activated = pyqtSignal(object)   # emite self quando o painel é clicado
 
     def __init__(self, name: str, color: str, parent=None):
         super().__init__(parent)
@@ -3750,7 +3818,9 @@ class PlaylistPanel(QWidget):
         self._style_state  = None
         self._hdr_inactive = f"background:{PLAYLIST_COLORS['header']};border-radius:3px 3px 0 0;"
         self.setAcceptDrops(True)
+        _PANEL_REGISTRY[id(self)] = self
         self._build()
+        self._model._panel_id = id(self)
 
     def _build(self):
         layout = QVBoxLayout(self)
@@ -3781,6 +3851,14 @@ class PlaylistPanel(QWidget):
         self._btn_repeat.clicked.connect(self._cycle_repeat)
         self._apply_repeat_style()
         hl.addWidget(self._btn_repeat)
+
+        self._btn_shuf = QPushButton('⇄')
+        self._btn_shuf.setFixedSize(26, 20)
+        self._btn_shuf.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_shuf.setToolTip('Embaralhar playlist')
+        self._btn_shuf.clicked.connect(self._shuffle_songs)
+        self._apply_hdr_btn_style(self._btn_shuf)
+        hl.addWidget(self._btn_shuf)
 
         self._hdr_action_btns: list[QPushButton] = []
         for text, tip, fn in [
@@ -3893,6 +3971,8 @@ class PlaylistPanel(QWidget):
         self._list.setModel(self._model)
         self._list.setItemDelegate(SongDelegate())
         self._list.setSelectionMode(QListView.SelectionMode.SingleSelection)
+        self._list.setDragEnabled(True)
+        self._list.setDragDropMode(QListView.DragDropMode.DragOnly)
         self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._list.setUniformItemSizes(True)
         self._list.setSizePolicy(
@@ -3901,6 +3981,8 @@ class PlaylistPanel(QWidget):
         self.set_active(False)  # sets _style_state = 'inactive' so first refresh is free
         self._list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._list.customContextMenuRequested.connect(self._ctx)
+        self._list.clicked.connect(lambda _: self.sig_activated.emit(self))
+        self._list.viewport().installEventFilter(self)
         self._list.doubleClicked.connect(
             lambda idx: self.sig_play.emit(self._model.path_at(idx.row()) or '') if idx.isValid() else None)
         self._list.selectionModel().currentChanged.connect(
@@ -3928,6 +4010,12 @@ class PlaylistPanel(QWidget):
             self._list.setStyleSheet(_SS_PANEL['active'])
         else:
             self._list.setStyleSheet(_SS_PANEL['inactive'])
+
+    def eventFilter(self, obj, ev):
+        from PyQt6.QtCore import QEvent
+        if obj is self._list.viewport() and ev.type() == QEvent.Type.MouseButtonPress:
+            self.sig_activated.emit(self)
+        return False
 
     def set_active(self, active: bool):
         new_state = 'active' if active else 'inactive'
@@ -3958,10 +4046,39 @@ class PlaylistPanel(QWidget):
 
     # ── drag & drop ───────────────────────────────────────────────────────
     def dragEnterEvent(self, e: QDragEnterEvent):
-        if e.mimeData().hasUrls():
+        if (e.mimeData().hasFormat('application/x-djmix-track')
+                or e.mimeData().hasUrls()):
+            e.acceptProposedAction()
+
+    def dragMoveEvent(self, e):
+        if (e.mimeData().hasFormat('application/x-djmix-track')
+                or e.mimeData().hasUrls()):
             e.acceptProposedAction()
 
     def dropEvent(self, e: QDropEvent):
+        import json as _json
+        if e.mimeData().hasFormat('application/x-djmix-track'):
+            try:
+                data   = _json.loads(bytes(e.mimeData().data('application/x-djmix-track')))
+                path   = data['path']
+                name   = data.get('name', '')
+                src_id = data.get('panel_id', 0)
+            except Exception:
+                e.ignore(); return
+            # determina posição de inserção pelo ponto do drop
+            drop_pt  = e.position().toPoint() - self._list.pos()
+            drop_idx = self._list.indexAt(drop_pt)
+            insert_row = drop_idx.row() if drop_idx.isValid() else self._model.rowCount()
+            added = self._model.insert_path_at(path, name, insert_row)
+            if added:
+                self._upd_count()
+                src = _PANEL_REGISTRY.get(src_id)
+                if src is not None and src is not self:
+                    src._model.remove_path(path)
+                    src._upd_count()
+            e.acceptProposedAction()
+            return
+        # drop externo (arquivo/pasta)
         singles: list[str] = []
         folders: list[str] = []
         for url in e.mimeData().urls():
@@ -4122,6 +4239,14 @@ class PlaylistPanel(QWidget):
     def _sort_songs(self, reverse: bool = False):
         self._model.sort_by_name(reverse)
 
+    def _shuffle_songs(self):
+        import random
+        paths = list(self._model._paths)
+        random.shuffle(paths)
+        names   = dict(self._model._names)
+        missing = dict(self._model._missing)
+        self._model.load_paths(paths, names, missing)
+
     def _ctx(self, pos):
         idx  = self._list.indexAt(pos)
         path = self._model.path_at(idx.row()) if idx.isValid() else None
@@ -4159,9 +4284,29 @@ class PlaylistPanel(QWidget):
             menu.addSeparator()
             a_az     = menu.addAction('↑  Ordenar A → Z')
             a_za     = menu.addAction('↓  Ordenar Z → A')
+            a_shuf   = menu.addAction('⇄  Embaralhar')
             menu.addSeparator()
             a_rename_song  = menu.addAction('✎  Renomear música')
             a_restore_song = menu.addAction('↺  Restaurar nome original')
+            # submenu Enviar para
+            _sub_style = f"""
+                QMenu{{background:{C['panel2']};border:1px solid {C['border2']};
+                       color:{C['text']};padding:4px;}}
+                QMenu::item{{padding:6px 18px;border-radius:3px;font-size:13px;}}
+                QMenu::item:selected{{background:{C['sel']};color:#ffffff;}}
+                QMenu::item:disabled{{color:{C['text_dim']};}}
+            """
+            menu.addSeparator()
+            m_send = menu.addMenu('➤  Enviar para')
+            m_send.setStyleSheet(_sub_style)
+            send_actions: list[tuple] = []   # (action, panel)
+            for pid, panel in _PANEL_REGISTRY.items():
+                if panel is self:
+                    continue
+                act = m_send.addAction(panel._name)
+                act.setEnabled(path not in panel._model._path_set)
+                send_actions.append((act, panel))
+
             menu.addSeparator()
             a_rename = menu.addAction('✎  Renomear playlist')
             menu.addSeparator()
@@ -4179,6 +4324,7 @@ class PlaylistPanel(QWidget):
             elif action == a_bot:    self._move_to_bottom()
             elif action == a_az:     self._sort_songs(reverse=False)
             elif action == a_za:     self._sort_songs(reverse=True)
+            elif action == a_shuf:   self._shuffle_songs()
             elif action == a_rename_song:  self._rename_song(path)
             elif action == a_restore_song: self._restore_song_name(path)
             elif action == a_rename: self._rename()
@@ -4189,6 +4335,15 @@ class PlaylistPanel(QWidget):
             elif action == a_remove:
                 self._model.remove_row(idx.row())
                 self._upd_count()
+            else:
+                for act, dest_panel in send_actions:
+                    if action == act:
+                        name = self._model._names.get(path, '')
+                        dest_panel._model.add_path(path, name)
+                        dest_panel._upd_count()
+                        self._model.remove_row(idx.row())
+                        self._upd_count()
+                        break
         else:
             a1 = menu.addAction('＋  Adicionar músicas')
             a2 = menu.addAction('⊕  Adicionar pasta')
@@ -4196,14 +4351,16 @@ class PlaylistPanel(QWidget):
             menu.addSeparator()
             a_az = menu.addAction('↑  Ordenar A → Z')
             a_za = menu.addAction('↓  Ordenar Z → A')
+            a_shuf2 = menu.addAction('⇄  Embaralhar')
             menu.addSeparator()
             a_reset_played2 = menu.addAction('↺  Resetar tocadas desta playlist')
             action = menu.exec(self._list.mapToGlobal(pos))
-            if   action == a1:   self._add_files()
-            elif action == a2:   self._add_folder()
-            elif action == a3:   self._rename()
-            elif action == a_az: self._sort_songs(reverse=False)
-            elif action == a_za: self._sort_songs(reverse=True)
+            if   action == a1:     self._add_files()
+            elif action == a2:     self._add_folder()
+            elif action == a3:     self._rename()
+            elif action == a_az:   self._sort_songs(reverse=False)
+            elif action == a_za:   self._sort_songs(reverse=True)
+            elif action == a_shuf2: self._shuffle_songs()
             elif action == a_reset_played2:
                 for p in self._model.paths():
                     PLAYED_PATHS.discard(p)
@@ -4260,9 +4417,10 @@ class PlaylistPanel(QWidget):
 
 # ── Tab Page (grid configurável) ──────────────────────────────────────────────
 class TabPage(QWidget):
-    sig_play  = pyqtSignal(str)
-    sig_cue   = pyqtSignal(str)
-    sig_focus = pyqtSignal(str)
+    sig_play      = pyqtSignal(str)
+    sig_cue       = pyqtSignal(str)
+    sig_focus     = pyqtSignal(str)
+    sig_activated = pyqtSignal(object)
 
     def __init__(self, idx: int, cols: int = 3, rows: int = 3, parent=None):
         super().__init__(parent)
@@ -4285,6 +4443,7 @@ class TabPage(QWidget):
             panel.sig_play.connect(self.sig_play)
             panel.sig_cue.connect(self.sig_cue)
             panel.sig_focus.connect(self.sig_focus)
+            panel.sig_activated.connect(self.sig_activated)
             self._panels.append(panel)
             g.addWidget(panel, r, c)
         for c in range(self._cols):  g.setColumnStretch(c, 1)
@@ -6166,7 +6325,8 @@ class MainWindow(QMainWindow):
         self._cue_device:   str = ''
         self._music_folder: str = ''
         self._search_dlg: MusicSearchDialog | None = None
-        self._focused: str | None = None   # song with keyboard/mouse focus
+        self._focused: str | None = None        # song with keyboard/mouse focus
+        self._active_panel: 'PlaylistPanel | None' = None  # último painel clicado
         self._sfx_engine      = SFXEngine()
         self._sfx_orig_vol: float = 0.8
         self._sfx_ducked:   bool  = False
@@ -6483,6 +6643,7 @@ class MainWindow(QMainWindow):
             page.sig_play.connect(self._play)
             page.sig_cue.connect(self._on_cue)
             page.sig_focus.connect(self._on_focus)
+            page.sig_activated.connect(self._set_active_panel)
             self._pages.append(page)
             self._stack.addWidget(page)
         cl.addWidget(self._stack, 1)
@@ -6690,10 +6851,26 @@ class MainWindow(QMainWindow):
                                       else min(1.0, frac + delta))
                     return True
                 _FN = {Qt.Key.Key_F1: 0, Qt.Key.Key_F2: 1, Qt.Key.Key_F3: 2,
-                       Qt.Key.Key_F4: 3, Qt.Key.Key_F5: 4}
+                       Qt.Key.Key_F4: 3, Qt.Key.Key_F5: 4, Qt.Key.Key_F6: 5}
                 if key in _FN:
                     self._on_cue_btn(_FN[key])
                     return True
+
+            # Caractere imprimível → redireciona para o filtro do painel ativo
+            if self._active_panel is not None:
+                text = event.text()
+                if text and text.isprintable() and not ctrl and not alt:
+                    fe = self._active_panel._filter_edit
+                    fe.setFocus()
+                    fe.setText(fe.text() + text)
+                    fe.setCursorPosition(len(fe.text()))
+                    return True
+                if (key == Qt.Key.Key_Backspace and not ctrl and not alt
+                        and self._active_panel._filter_edit.text()):
+                    fe = self._active_panel._filter_edit
+                    fe.setFocus()
+                    return False   # deixa o backspace agir normalmente no campo
+
         return False
 
     def _focus_playlist(self, idx: int):
@@ -6832,6 +7009,9 @@ class MainWindow(QMainWindow):
         self._focused = None
         self._refresh_cue_buttons()
 
+    def _set_active_panel(self, panel: 'PlaylistPanel'):
+        self._active_panel = panel
+
     def _update_tab_btns(self, active: int):
         for i, b in enumerate(self._tab_btns):
             if i == active:
@@ -6892,6 +7072,7 @@ class MainWindow(QMainWindow):
         new_page.sig_play.connect(self._play)
         new_page.sig_cue.connect(self._on_cue)
         new_page.sig_focus.connect(self._on_focus)
+        new_page.sig_activated.connect(self._set_active_panel)
 
         self._pages[tab_idx] = new_page
         self._stack.insertWidget(tab_idx, new_page)
@@ -7546,6 +7727,7 @@ class MainWindow(QMainWindow):
                         page.sig_play.connect(self._play)
                         page.sig_cue.connect(self._on_cue)
                         page.sig_focus.connect(self._on_focus)
+                        page.sig_activated.connect(self._set_active_panel)
                         self._pages[i] = page
                         self._stack.insertWidget(i, page)
                 self._stack.setCurrentIndex(0)
