@@ -5436,6 +5436,7 @@ class ShortcutsDialog(QDialog):
             ('Ctrl+F',          'Buscar música'),
         ]),
         ('PRÉ ESCUTA', [
+            ('Ctrl+P',          'Alternar aba Saída / Pré-escuta'),
             ('Ctrl+Enter',      'Pré-escutar música selecionada'),
             ('Ctrl+Duplo clique','Pré-escutar música'),
             ('Ctrl+Espaço',     'Play / Pause pré-escuta'),
@@ -6902,6 +6903,12 @@ class MainWindow(QMainWindow):
             # Ctrl+F abre a busca mesmo com o foco no campo de filtrar da playlist
             if ctrl and not alt and not shift and key == Qt.Key.Key_F and self._btn_search.isEnabled():
                 self._open_search()
+
+            # Ctrl+P alterna entre SAÍDA e PRÉ ESCUTA
+            if ctrl and not alt and not shift and key == Qt.Key.Key_P:
+                cur = self._transport_stack.currentIndex()
+                self._switch_player_tab(1 - cur)
+                return True
                 return True
 
             focused = QApplication.focusWidget()
