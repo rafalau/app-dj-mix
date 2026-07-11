@@ -5409,16 +5409,24 @@ class LayoutPickerBtn(QPushButton):
 
 class ShortcutsDialog(QDialog):
     _COL1 = [
-        ('PLAYER PRINCIPAL', [
+        ('SAÍDA PRINCIPAL', [
+            ('Enter',           'Tocar música selecionada'),
+            ('Duplo clique',    'Tocar música'),
             ('Espaço',          'Play / Pause'),
             ('←  →',            'Retroceder / Avançar 2s'),
-            ('F1 – F5',         'Acionar CUE 1–5'),
+            ('F1 – F6',         'Acionar CUE 1–6'),
             ('Ctrl+F',          'Buscar música'),
         ]),
-        ('SONOPLASTIA (JANELA CUE)', [
+        ('PRÉ ESCUTA', [
+            ('Ctrl+Enter',      'Pré-escutar música selecionada'),
+            ('Ctrl+Duplo clique','Pré-escutar música'),
+            ('Ctrl+Espaço',     'Play / Pause pré-escuta'),
+            ('Ctrl+←  Ctrl+→',  'Retroceder / Avançar 2s'),
+        ]),
+        ('JANELA CUE (SONOPLASTIA)', [
             ('Espaço',          'Play / Pause'),
             ('←  →',            'Retroceder / Avançar 2s'),
-            ('F1 – F5',         'Definir / ir para CUE 1–5'),
+            ('F1 – F6',         'Definir / ir para CUE 1–6'),
         ]),
     ]
     _COL2 = [
@@ -5428,10 +5436,11 @@ class ShortcutsDialog(QDialog):
             ('Ctrl+Alt+1',      'Focar playlist 11'),
             ('Ctrl+Alt+2',      'Focar playlist 12'),
             ('↑  ↓',            'Navegar nas músicas'),
-            ('Enter',           'Tocar música selecionada'),
+            ('Digitar',         'Filtrar músicas da playlist ativa'),
         ]),
         ('ABAS', [
             ('Alt+1 – Alt+8',   'Mudar para aba 1–8'),
+            ('Clique direito na aba', 'Selecionar layout da aba'),
         ]),
     ]
 
