@@ -3805,6 +3805,7 @@ class _JsonImportProgressDialog(QDialog):
 
 class PlaylistPanel(QWidget):
     sig_play      = pyqtSignal(str)
+    sig_play_pre  = pyqtSignal(str)
     sig_cue       = pyqtSignal(str)
     sig_focus     = pyqtSignal(str)
     sig_activated = pyqtSignal(object)   # emite self quando o painel é clicado
@@ -4013,8 +4014,18 @@ class PlaylistPanel(QWidget):
 
     def eventFilter(self, obj, ev):
         from PyQt6.QtCore import QEvent
-        if obj is self._list.viewport() and ev.type() == QEvent.Type.MouseButtonPress:
-            self.sig_activated.emit(self)
+        if obj is self._list.viewport():
+            if ev.type() == QEvent.Type.MouseButtonPress:
+                self.sig_activated.emit(self)
+            elif ev.type() == QEvent.Type.MouseButtonDblClick:
+                ctrl = bool(ev.modifiers() & Qt.KeyboardModifier.ControlModifier)
+                if ctrl:
+                    idx = self._list.indexAt(ev.position().toPoint())
+                    if idx.isValid():
+                        path = self._model.path_at(idx.row())
+                        if path:
+                            self.sig_play_pre.emit(path)
+                    return True
         return False
 
     def set_active(self, active: bool):
@@ -4418,6 +4429,7 @@ class PlaylistPanel(QWidget):
 # ── Tab Page (grid configurável) ──────────────────────────────────────────────
 class TabPage(QWidget):
     sig_play      = pyqtSignal(str)
+    sig_play_pre  = pyqtSignal(str)
     sig_cue       = pyqtSignal(str)
     sig_focus     = pyqtSignal(str)
     sig_activated = pyqtSignal(object)
@@ -4441,6 +4453,7 @@ class TabPage(QWidget):
                 PANEL_HEADERS[i % len(PANEL_HEADERS)]
             )
             panel.sig_play.connect(self.sig_play)
+            panel.sig_play_pre.connect(self.sig_play_pre)
             panel.sig_cue.connect(self.sig_cue)
             panel.sig_focus.connect(self.sig_focus)
             panel.sig_activated.connect(self.sig_activated)
@@ -4475,10 +4488,12 @@ class TransportButton(QWidget):
     """
     clicked = pyqtSignal()
 
-    def __init__(self, icon: str, size: int = 60, accent: bool = False, parent=None):
+    def __init__(self, icon: str, size: int = 60, accent: bool = False,
+                 accent_triplet: tuple | None = None, parent=None):
         super().__init__(parent)
         self._icon    = icon
         self._accent  = accent
+        self._ac      = accent_triplet
         self._hovered = False
         self._pressed = False
         self.setFixedSize(size, size)
@@ -4493,13 +4508,14 @@ class TransportButton(QWidget):
         if self._pressed:
             r -= 1.5
 
+        ac    = self._ac[0] if self._ac else C['accent']
+        ac_lt = self._ac[1] if self._ac else C['accent_lt']
+        ac2   = self._ac[2] if self._ac else C['accent2']
+
         # --- glow externo ---
-        # Gradiente radial único (em vez de vários anéis sólidos empilhados —
-        # ficava com bordas serrilhadas e vazava/cortava no limite do widget).
-        # O raio cabe dentro da margem de 3px já reservada acima do círculo.
         if self._hovered:
             glow_r = r + 3.0
-            gc_in  = QColor(C['accent_lt'] if self._accent else '#3a4a6a')
+            gc_in  = QColor(ac_lt if self._accent else '#3a4a6a')
             gc_in.setAlpha(110)
             gc_out = QColor(gc_in)
             gc_out.setAlpha(0)
@@ -4514,9 +4530,9 @@ class TransportButton(QWidget):
         p.setPen(Qt.PenStyle.NoPen)
         if self._accent:
             grad = QRadialGradient(cx, cy - r * 0.35, r * 1.3)
-            grad.setColorAt(0.0, QColor('#6ab0ff'))
-            grad.setColorAt(0.45, QColor(C['accent']))
-            grad.setColorAt(1.0, QColor(C['accent2']))
+            grad.setColorAt(0.0, QColor('#ffb060') if self._ac else QColor('#6ab0ff'))
+            grad.setColorAt(0.45, QColor(ac))
+            grad.setColorAt(1.0, QColor(ac2))
         else:
             grad = QRadialGradient(cx, cy - r * 0.35, r * 1.3)
             grad.setColorAt(0.0, QColor('#2e3f5e'))
@@ -4525,9 +4541,9 @@ class TransportButton(QWidget):
         p.drawEllipse(QRectF(cx - r, cy - r, r * 2, r * 2))
 
         # --- borda ---
-        ring_color = QColor(C['accent_lt'] if self._accent else C['border2'])
+        ring_color = QColor(ac_lt if self._accent else C['border2'])
         if self._hovered:
-            ring_color = QColor(C['accent_lt'])
+            ring_color = QColor(ac_lt if self._accent else C['accent_lt'])
         p.setPen(ring_color)
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawEllipse(QRectF(cx - r, cy - r, r * 2, r * 2))
@@ -4611,10 +4627,11 @@ class TransportButton(QWidget):
 class SeekBar(QWidget):
     seeked = pyqtSignal(float)
 
-    def __init__(self, parent=None):
+    def __init__(self, accent_triplet: tuple | None = None, parent=None):
         super().__init__(parent)
         self._pos  = 0.0
         self._drag = False
+        self._ac   = accent_triplet
         self.setFixedHeight(18)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -4636,8 +4653,8 @@ class SeekBar(QWidget):
         fill = int(self._pos * w)
         if fill > 4:
             g = QLinearGradient(0, 0, fill, 0)
-            g.setColorAt(0, QColor(C['accent2']))
-            g.setColorAt(1, QColor(C['accent_lt']))
+            g.setColorAt(0, QColor(self._ac[2] if self._ac else C['accent2']))
+            g.setColorAt(1, QColor(self._ac[1] if self._ac else C['accent_lt']))
             p.setBrush(g)
             p.drawRoundedRect(0, cy - 2, fill, 4, 2, 2)
 
@@ -4660,10 +4677,11 @@ class SeekBar(QWidget):
 class VolumeSlider(QWidget):
     changed = pyqtSignal(float)
 
-    def __init__(self, parent=None):
+    def __init__(self, accent_triplet: tuple | None = None, parent=None):
         super().__init__(parent)
         self._val  = 0.8
         self._drag = False
+        self._ac   = accent_triplet
         self.setFixedWidth(140)
         self.setFixedHeight(18)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -4685,8 +4703,8 @@ class VolumeSlider(QWidget):
         fill = int(self._val * w)
         if fill > 4:
             g = QLinearGradient(0, 0, fill, 0)
-            g.setColorAt(0, QColor(C['accent2']))
-            g.setColorAt(1, QColor(C['accent_lt']))
+            g.setColorAt(0, QColor(self._ac[2] if self._ac else C['accent2']))
+            g.setColorAt(1, QColor(self._ac[1] if self._ac else C['accent_lt']))
             p.setBrush(g)
             p.drawRoundedRect(0, cy - 2, fill, 4, 2, 2)
 
@@ -4795,10 +4813,11 @@ class TransportBar(QWidget):
     sig_seek   = pyqtSignal(float)
     sig_volume = pyqtSignal(float)
 
-    def __init__(self, parent=None):
+    def __init__(self, accent_triplet: tuple | None = None, parent=None):
         super().__init__(parent)
         self._dur   = 0
         self._state = 'stopped'
+        self._ac    = accent_triplet
         self._build()
 
     def _build(self):
@@ -4814,15 +4833,16 @@ class TransportBar(QWidget):
         self._title = QLabel('Nenhuma música selecionada')
         self._title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._title.setFixedHeight(22)
+        title_clr = self._ac[1] if self._ac else C['text_dim']
         self._title.setStyleSheet(
-            f"color:{C['text_dim']};font-size:13px;font-weight:500;"
+            f"color:{title_clr};font-size:13px;font-weight:500;"
             "letter-spacing:0.5px;"
         )
         top_row.addWidget(self._title, 1)
         root.addLayout(top_row)
 
         # ── Linha 2: seek bar largura total ──────────────────────────────
-        self._seek = SeekBar()
+        self._seek = SeekBar(self._ac)
         self._seek.seeked.connect(self.sig_seek)
         root.addWidget(self._seek)
 
@@ -4834,8 +4854,9 @@ class TransportBar(QWidget):
 
         # Tempo à esquerda dos botões
         self._elapsed = QLabel('00:00')
+        elapsed_clr = self._ac[0] if self._ac else C['text']
         self._elapsed.setStyleSheet(
-            f"color:{C['text']};font-family:'Courier New',Courier;"
+            f"color:{elapsed_clr};font-family:'Courier New',Courier;"
             f"font-size:20px;font-weight:bold;letter-spacing:3px;"
         )
         self._total = QLabel('00:00')
@@ -4853,7 +4874,7 @@ class TransportBar(QWidget):
 
         self._btn_prev      = TransportButton('prev', size=32, accent=False)
         self._btn_stop      = TransportButton('stop', size=36, accent=False)
-        self._btn_playpause = TransportButton('play', size=52, accent=True)
+        self._btn_playpause = TransportButton('play', size=52, accent=True, accent_triplet=self._ac)
         self._btn_next      = TransportButton('next', size=32, accent=False)
 
         for _b in (self._btn_prev, self._btn_stop, self._btn_playpause, self._btn_next):
@@ -4873,11 +4894,12 @@ class TransportBar(QWidget):
 
         # Volume ao lado direito dos botões
         vlbl = QLabel('VOLUME')
+        vol_lbl_clr = self._ac[1] if self._ac else C['text_dim']
         vlbl.setStyleSheet(
-            f"color:{C['text_dim']};font-size:11px;letter-spacing:2px;font-weight:bold;")
+            f"color:{vol_lbl_clr};font-size:11px;letter-spacing:2px;font-weight:bold;")
         vlbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         vlbl.setContentsMargins(0, 5, 0, 0)
-        self._vol = VolumeSlider()
+        self._vol = VolumeSlider(self._ac)
         self._vol.set_value(0.8)
         self._vol.changed.connect(self.sig_volume)
 
@@ -6315,6 +6337,9 @@ class MainWindow(QMainWindow):
         self._sig_update.connect(self._show_update_dialog)
         self._splash_msg('Inicializando áudio...', 20)
         self._engine        = AudioEngine()
+        self._pre_engine    = AudioEngine()
+        self._pre_current:  str | None = None
+        self._pre_load_play = False
         self._cue_engine    = CueEngine()
         self._sfx_trim_engine = CueEngine()   # pré-escuta própria do editor In/Out da sonoplastia
         self._current: str | None = None
@@ -6641,6 +6666,7 @@ class MainWindow(QMainWindow):
             cols, rows = self._tab_layouts[i]
             page = TabPage(i, cols, rows)
             page.sig_play.connect(self._play)
+            page.sig_play_pre.connect(self._play_pre)
             page.sig_cue.connect(self._on_cue)
             page.sig_focus.connect(self._on_focus)
             page.sig_activated.connect(self._set_active_panel)
@@ -6652,16 +6678,48 @@ class MainWindow(QMainWindow):
 
         # ── bottom bar ────────────────────────────────────────────────────
         bottom = QWidget()
-        bottom.setFixedHeight(116)
+        bottom.setFixedHeight(132)
         bottom.setStyleSheet(
             f"background:{C['header']};")
         bl = QHBoxLayout(bottom)
         bl.setContentsMargins(0, 0, 10, 0)
         bl.setSpacing(0)
 
+        _PRE_AC = ('#c05800', '#e06a00', '#8a3a00')
+
+        # Wrapper: tab selector + stacked transport bars
+        transport_wrap = QWidget()
+        transport_wrap.setStyleSheet("background:transparent;")
+        twl = QVBoxLayout(transport_wrap)
+        twl.setContentsMargins(0, 4, 0, 0)
+        twl.setSpacing(2)
+
+        tab_row = QWidget()
+        tab_hl  = QHBoxLayout(tab_row)
+        tab_hl.setContentsMargins(16, 0, 16, 0)
+        tab_hl.setSpacing(0)
+        self._btn_tab_saida = QPushButton('SAÍDA')
+        self._btn_tab_pre   = QPushButton('PRÉ ESCUTA')
+        for _tb in (self._btn_tab_saida, self._btn_tab_pre):
+            _tb.setFixedHeight(15)
+            _tb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_tab_saida.clicked.connect(lambda: self._switch_player_tab(0))
+        self._btn_tab_pre  .clicked.connect(lambda: self._switch_player_tab(1))
+        tab_hl.addWidget(self._btn_tab_saida)
+        tab_hl.addWidget(self._btn_tab_pre)
+        tab_hl.addStretch()
+        twl.addWidget(tab_row)
+
+        self._transport_stack = QStackedWidget()
         self._transport = TransportBar()
         self._transport.setStyleSheet("background:transparent;")
-        bl.addWidget(self._transport, 1)
+        self._pre_transport = TransportBar(accent_triplet=_PRE_AC)
+        self._pre_transport.setStyleSheet("background:transparent;")
+        self._transport_stack.addWidget(self._transport)
+        self._transport_stack.addWidget(self._pre_transport)
+        twl.addWidget(self._transport_stack, 1)
+
+        bl.addWidget(transport_wrap, 1)
 
         # VU separator
         vsep = QFrame()
@@ -6755,6 +6813,7 @@ class MainWindow(QMainWindow):
         bl.addWidget(vu_wrap)
 
         root.addWidget(bottom)
+        self._update_player_tab_style(0)
 
     # ── signal wiring ─────────────────────────────────────────────────────
     def _wire(self):
@@ -6774,6 +6833,22 @@ class MainWindow(QMainWindow):
         t.sig_next  .connect(self._next)
         t.sig_seek  .connect(e.seek)
         t.sig_volume.connect(e.set_volume)
+
+        pe = self._pre_engine
+        pe.sig_pos   .connect(self._on_pre_pos)
+        pe.sig_state .connect(self._pre_transport.set_state)
+        pe.sig_dur   .connect(self._pre_transport.set_duration)
+        pe.sig_ended .connect(self._on_pre_ended)
+        pe.sig_loaded.connect(self._on_pre_load_result)
+
+        pt = self._pre_transport
+        pt.sig_play  .connect(pe.play)
+        pt.sig_pause .connect(pe.pause)
+        pt.sig_stop  .connect(self._pre_stop)
+        pt.sig_prev  .connect(self._pre_prev)
+        pt.sig_next  .connect(self._pre_next)
+        pt.sig_seek  .connect(pe.seek)
+        pt.sig_volume.connect(pe.set_volume)
 
         self._cue_window.sig_cue_changed.connect(self._on_cue_changed)
 
@@ -6833,7 +6908,45 @@ class MainWindow(QMainWindow):
                     self._focus_playlist(_NUM[key] - 1)
                     return True
 
-            # Espaço → play/pause
+            # Ctrl+Enter → pré-escuta da música selecionada + vai para aba PRÉ ESCUTA
+            if ctrl and not alt and not shift and key == Qt.Key.Key_Return:
+                if self._active_panel:
+                    idx2 = self._active_panel._list.currentIndex()
+                    if idx2.isValid():
+                        path = self._active_panel._model.path_at(idx2.row())
+                        if path:
+                            self._play_pre(path)
+                return True
+
+            # Ctrl+Espaço → play/pause pré-escuta
+            if ctrl and not alt and not shift and key == Qt.Key.Key_Space:
+                if self._pre_engine.state == 'playing':
+                    self._pre_engine.pause()
+                else:
+                    self._pre_engine.play()
+                return True
+
+            # Ctrl+← → seek pré-escuta ±2s
+            if ctrl and not alt and not shift and key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+                dur = self._pre_engine.duration
+                if dur > 0:
+                    delta = 2.0 / dur
+                    frac  = self._pre_engine._pos_frac()
+                    self._pre_engine.seek(max(0.0, frac - delta) if key == Qt.Key.Key_Left
+                                          else min(1.0, frac + delta))
+                return True
+
+            # Enter → toca música selecionada na saída principal
+            if plain and key == Qt.Key.Key_Return:
+                if self._active_panel:
+                    idx2 = self._active_panel._list.currentIndex()
+                    if idx2.isValid():
+                        path = self._active_panel._model.path_at(idx2.row())
+                        if path:
+                            self._play(path)
+                return True
+
+            # Espaço → play/pause saída principal
             if plain and key == Qt.Key.Key_Space:
                 if self._engine.state == 'playing':
                     self._engine.pause()
@@ -6841,7 +6954,7 @@ class MainWindow(QMainWindow):
                     self._engine.play()
                 return True
 
-            # ← → seek ±2s  |  F1–F5 → CUE  (sem modificadores)
+            # ← → seek ±2s  |  F1–F6 → CUE  (sem modificadores)
             if plain:
                 dur = self._engine.duration
                 if dur > 0 and key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
@@ -7070,6 +7183,7 @@ class MainWindow(QMainWindow):
 
         new_page = TabPage(tab_idx, cols, rows)
         new_page.sig_play.connect(self._play)
+        new_page.sig_play_pre.connect(self._play_pre)
         new_page.sig_cue.connect(self._on_cue)
         new_page.sig_focus.connect(self._on_focus)
         new_page.sig_activated.connect(self._set_active_panel)
@@ -7211,6 +7325,65 @@ class MainWindow(QMainWindow):
             pg.set_playing(None)
         self._refresh_cue_buttons()
 
+    # ── pré-escuta ────────────────────────────────────────────────────────────
+    def _switch_player_tab(self, idx: int):
+        self._transport_stack.setCurrentIndex(idx)
+        self._update_player_tab_style(idx)
+
+    def _update_player_tab_style(self, active_idx: int):
+        _pre_clr = '#c05800'
+        for i, (btn, clr) in enumerate([
+            (self._btn_tab_saida, C['accent']),
+            (self._btn_tab_pre,   _pre_clr),
+        ]):
+            if i == active_idx:
+                btn.setStyleSheet(
+                    f"QPushButton{{background:{clr};color:#fff;border:none;"
+                    f"border-radius:3px;font-size:8px;font-weight:bold;"
+                    f"padding:2px 8px;letter-spacing:1px;}}"
+                    f"QPushButton:hover{{background:{clr};}}")
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton{{background:transparent;color:{C['text_dim']};border:none;"
+                    f"border-radius:3px;font-size:8px;font-weight:bold;"
+                    f"padding:2px 8px;letter-spacing:1px;}}"
+                    f"QPushButton:hover{{color:{C['text']};background:{C['hover']};}}")
+
+    def _play_pre(self, path: str):
+        self._pre_current   = path
+        self._pre_load_play = True
+        name = display_name(path)
+        self._pre_transport.set_song(name)
+        self._pre_engine.stop()
+        self._pre_engine.load(path)
+        self._switch_player_tab(1)
+
+    def _on_pre_pos(self, frac: float):
+        self._pre_transport.set_pos(frac, self._pre_engine.pos_seconds())
+
+    def _on_pre_ended(self):
+        self._pre_engine.stop()
+
+    def _on_pre_load_result(self, ok: bool):
+        if not ok:
+            self._pre_current = None
+            return
+        self._pre_transport.set_duration(self._pre_engine.duration)
+        if self._pre_load_play:
+            self._pre_load_play = False
+            self._pre_engine.play()
+
+    def _pre_stop(self):
+        self._pre_engine.stop()
+        self._pre_current = None
+        self._pre_transport.set_song('Nenhuma música selecionada')
+
+    def _pre_prev(self):
+        pass
+
+    def _pre_next(self):
+        pass
+
     def _start_json_import(self, data: dict) -> None:
         total = len(JsonImporter.collect_paths(data))
         prog  = _JsonImportProgressDialog(total, self)
@@ -7283,6 +7456,7 @@ class MainWindow(QMainWindow):
             _MUSIC_FOLDER      = ''
             self._engine.set_device('')
             self._cue_engine.set_device('')
+            self._pre_engine.set_device('')
             try: self._refresh_search_btn()
             except Exception as e: print(f"reset/search_btn: {e}")
 
@@ -7358,6 +7532,7 @@ class MainWindow(QMainWindow):
             new_folder         = dlg.music_folder()
             self._engine.set_device(self._main_device)
             self._cue_engine.set_device(self._cue_device)
+            self._pre_engine.set_device(self._cue_device)
             if new_folder != self._music_folder:
                 global _MUSIC_FOLDER
                 self._music_folder = new_folder
@@ -7677,6 +7852,7 @@ class MainWindow(QMainWindow):
                 self._engine.set_device(self._main_device)
             if self._cue_device:
                 self._cue_engine.set_device(self._cue_device)
+                self._pre_engine.set_device(self._cue_device)
             self._refresh_search_btn()
 
             try:
@@ -7725,6 +7901,7 @@ class MainWindow(QMainWindow):
                         old_page.deleteLater()
                         page = TabPage(i, cols, rows)
                         page.sig_play.connect(self._play)
+                        page.sig_play_pre.connect(self._play_pre)
                         page.sig_cue.connect(self._on_cue)
                         page.sig_focus.connect(self._on_focus)
                         page.sig_activated.connect(self._set_active_panel)
