@@ -678,7 +678,7 @@ class Database:
         track_id INTEGER REFERENCES tracks(id)
     );
     CREATE TABLE IF NOT EXISTS play_deck_slots (
-        slot     INTEGER PRIMARY KEY CHECK(slot BETWEEN 0 AND 63),
+        slot     INTEGER PRIMARY KEY CHECK(slot BETWEEN 0 AND 127),
         track_id INTEGER REFERENCES tracks(id)
     );
     CREATE TABLE IF NOT EXISTS sfx_trim (
@@ -730,6 +730,22 @@ class Database:
                 INSERT INTO cue_points_new SELECT * FROM cue_points;
                 DROP TABLE cue_points;
                 ALTER TABLE cue_points_new RENAME TO cue_points;
+                COMMIT;
+            """)
+        # Migra play_deck_slots de 64 para 128 slots
+        pd_row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='play_deck_slots'"
+        ).fetchone()
+        if pd_row and 'AND 63' in pd_row[0]:
+            self._conn.executescript("""
+                BEGIN;
+                CREATE TABLE play_deck_slots_new (
+                    slot     INTEGER PRIMARY KEY CHECK(slot BETWEEN 0 AND 127),
+                    track_id INTEGER REFERENCES tracks(id)
+                );
+                INSERT INTO play_deck_slots_new SELECT * FROM play_deck_slots;
+                DROP TABLE play_deck_slots;
+                ALTER TABLE play_deck_slots_new RENAME TO play_deck_slots;
                 COMMIT;
             """)
         self._conn.commit()
@@ -942,19 +958,19 @@ class Database:
 
     # ── play deck slots ────────────────────────────────────────────────────
     def load_play_deck_slots(self) -> list[str | None]:
-        slots: list[str | None] = [None] * 64
+        slots: list[str | None] = [None] * 128
         rows = self._conn.execute(
             "SELECT pd.slot, t.path FROM play_deck_slots pd JOIN tracks t ON t.id=pd.track_id"
         ).fetchall()
         for slot, path in rows:
-            if 0 <= slot < 64:
+            if 0 <= slot < 128:
                 slots[slot] = path
         return slots
 
     def save_play_deck_slots(self, slots: list) -> None:
         with self._conn:
             self._conn.execute("DELETE FROM play_deck_slots")
-            for i, path in enumerate(slots[:64]):
+            for i, path in enumerate(slots[:128]):
                 if path:
                     track_id = self._conn.execute(
                         "SELECT id FROM tracks WHERE path=?", (path,)).fetchone()
@@ -5879,14 +5895,17 @@ class PlayDeckPanel(QWidget):
     sig_dock_requested   = pyqtSignal()
     sig_undock_requested = pyqtSignal()
 
-    _COLS = 8
-    _ROWS = 8
+    _COLS  = 8
+    _ROWS  = 8
+    _PAGES = 2
 
     def __init__(self, engine: 'SFXEngine', parent=None):
         super().__init__(parent)
-        self._engine  = engine
-        self._docked  = True
+        self._engine     = engine
+        self._docked     = True
+        self._cur_page   = 0
         self._btns: list[_SFXBtn] = []
+        self._page_btns: list[QPushButton] = []
         self._build()
 
     # ── build ─────────────────────────────────────────────────────────────
@@ -5898,10 +5917,30 @@ class PlayDeckPanel(QWidget):
         # header
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
-        lbl = QLabel('PLAY DECK')
-        lbl.setStyleSheet(
-            f"color:{C['accent_lt']};font-size:11px;font-weight:bold;letter-spacing:2px;")
-        hdr.addWidget(lbl)
+
+        _pg_active = (
+            f"QPushButton{{background:{C['accent']};color:#fff;"
+            f"border:none;border-radius:4px;"
+            f"font-size:10px;font-weight:bold;padding:0 10px;}}"
+        )
+        _pg_inactive = (
+            f"QPushButton{{background:{C['panel2']};color:{C['text_dim']};"
+            f"border:1px solid {C['border2']};border-radius:4px;"
+            f"font-size:10px;font-weight:bold;padding:0 10px;}}"
+            f"QPushButton:hover{{background:{C['hover']};color:{C['text']};"
+            f"border-color:{C['accent_lt']};}}"
+        )
+        for p in range(self._PAGES):
+            pb = QPushButton(f'DECK {p + 1}')
+            pb.setFixedHeight(30)
+            pb.setCheckable(True)
+            pb.setChecked(p == 0)
+            pb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            pb.setStyleSheet(_pg_active if p == 0 else _pg_inactive)
+            pb.clicked.connect(lambda _, pg=p: self._switch_page(pg))
+            hdr.addWidget(pb)
+            self._page_btns.append(pb)
+
         hdr.addStretch()
 
         _stop_bg, _stop_hover, _stop_border, _stop_fg = (
@@ -5942,32 +5981,57 @@ class PlayDeckPanel(QWidget):
         sep.setStyleSheet(f"background:{C['border2']};")
         root.addWidget(sep)
 
-        # 8×8 grid
-        grid = QGridLayout()
-        grid.setSpacing(3)
-        grid.setContentsMargins(0, 4, 0, 0)
-        for r in range(self._ROWS):
-            grid.setRowStretch(r, 1)
-        for c in range(self._COLS):
-            grid.setColumnStretch(c, 1)
-        for i in range(self._COLS * self._ROWS):
-            r, c = divmod(i, self._COLS)
-            btn  = _SFXBtn(i)
-            btn.setMinimumHeight(30)
-            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-            btn.setText(f'{i + 1}\n— vazio —')
-            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            btn.setStyleSheet(self._btn_style(None))
-            btn.clicked.connect(lambda _, idx=i: self.sig_play.emit(idx))
-            btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            btn.customContextMenuRequested.connect(
-                lambda _, idx=i, b=btn: self.sig_ctx.emit(idx, b))
-            btn.sig_drop.connect(self.sig_drop)
-            self._btns.append(btn)
-            grid.addWidget(btn, r, c)
-        root.addLayout(grid, 1)
+        # 2 páginas de 8×8 em QStackedWidget
+        self._grid_stack = QStackedWidget()
+        per_page = self._COLS * self._ROWS
+        for pg in range(self._PAGES):
+            page_w = QWidget()
+            grid = QGridLayout(page_w)
+            grid.setSpacing(3)
+            grid.setContentsMargins(0, 4, 0, 0)
+            for r in range(self._ROWS):
+                grid.setRowStretch(r, 1)
+            for c in range(self._COLS):
+                grid.setColumnStretch(c, 1)
+            for i in range(per_page):
+                abs_i = pg * per_page + i
+                r, c  = divmod(i, self._COLS)
+                btn   = _SFXBtn(abs_i)
+                btn.setMinimumHeight(30)
+                btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+                btn.setText(f'{abs_i + 1}\n— vazio —')
+                btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                btn.setStyleSheet(self._btn_style(None))
+                btn.clicked.connect(lambda _, idx=abs_i: self.sig_play.emit(idx))
+                btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                btn.customContextMenuRequested.connect(
+                    lambda _, idx=abs_i, b=btn: self.sig_ctx.emit(idx, b))
+                btn.sig_drop.connect(self.sig_drop)
+                self._btns.append(btn)
+                grid.addWidget(btn, r, c)
+            self._grid_stack.addWidget(page_w)
+        root.addWidget(self._grid_stack, 1)
 
     # ── público ───────────────────────────────────────────────────────────
+    def _switch_page(self, pg: int):
+        self._cur_page = pg
+        self._grid_stack.setCurrentIndex(pg)
+        _pg_active = (
+            f"QPushButton{{background:{C['accent']};color:#fff;"
+            f"border:none;border-radius:4px;"
+            f"font-size:10px;font-weight:bold;padding:0 10px;}}"
+        )
+        _pg_inactive = (
+            f"QPushButton{{background:{C['panel2']};color:{C['text_dim']};"
+            f"border:1px solid {C['border2']};border-radius:4px;"
+            f"font-size:10px;font-weight:bold;padding:0 10px;}}"
+            f"QPushButton:hover{{background:{C['hover']};color:{C['text']};"
+            f"border-color:{C['accent_lt']};}}"
+        )
+        for i, pb in enumerate(self._page_btns):
+            pb.setChecked(i == pg)
+            pb.setStyleSheet(_pg_active if i == pg else _pg_inactive)
+
     def refresh_btn(self, abs_idx: int, path: str | None, playing: bool = False):
         if abs_idx < 0 or abs_idx >= len(self._btns):
             return
@@ -6578,7 +6642,7 @@ class MainWindow(QMainWindow):
         self._focused: str | None = None        # song with keyboard/mouse focus
         self._active_panel: 'PlaylistPanel | None' = None  # último painel clicado
         self._sfx_engine      = SFXEngine()
-        self._play_deck_engine = SFXEngine(size=64)
+        self._play_deck_engine = SFXEngine(size=128)
         self._deck_panel:     'PlayDeckPanel | None' = None   # set in _build
         self._play_deck_vol:  float = 1.0
         self._sfx_orig_vol: float = 0.8
@@ -8167,7 +8231,7 @@ class MainWindow(QMainWindow):
             DB.save_cue_points(CUE_POINTS, CUE_FADEIN)
             DB.save_default_cues(CUE_DEFAULT_START)
             DB.save_sfx_slots([self._sfx_engine.get_slot(i) for i in range(50)])
-            DB.save_play_deck_slots([self._play_deck_engine.get_slot(i) for i in range(64)])
+            DB.save_play_deck_slots([self._play_deck_engine.get_slot(i) for i in range(128)])
             DB.save_sfx_trim(SFX_TRIM)
             DB.save_played_history(PLAYED_PATHS)
 
@@ -8233,6 +8297,7 @@ class MainWindow(QMainWindow):
                     self._play_deck_engine.set_slot(i, path)
                     if self._deck_panel:
                         self._deck_panel.refresh_btn(i, path)
+
 
             SFX_TRIM.update(DB.load_sfx_trim())
             _prune_sfx_cache()
