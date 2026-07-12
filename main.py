@@ -508,9 +508,9 @@ THEMES: dict[str, dict] = {
             'body_normal':   '#111827',
             'body_selecting':'#0d2a4a',
             'body_active':   '#0d3a7a',
-            'item_sel':      '#1e3a5f',
+            'item_sel':      '#1e5298',
             'item_text':     '#ffffff',
-            'item_hover':    '#1a2d47',
+            'item_hover':    '#1a4a88',
             'played_bg':     '#1a1a2a',
             'played_text':   '#5a6a8a',
             'playing_bg':    '#0d3d18',
@@ -632,7 +632,7 @@ THEMES: dict[str, dict] = {
             'body_active':   '#0e4e30',
             'item_sel':      '#1a6040',
             'item_text':     '#ffffff',
-            'item_hover':    '#142e20',
+            'item_hover':    '#1a5235',
             'played_bg':     '#1a1a2a',
             'played_text':   '#5a6a8a',
             'playing_bg':    '#0a2e14',
@@ -671,7 +671,7 @@ THEMES: dict[str, dict] = {
             'body_active':   '#522e00',
             'item_sel':      '#683a00',
             'item_text':     '#ffffff',
-            'item_hover':    '#301e08',
+            'item_hover':    '#502e08',
             'played_bg':     '#1a1a2a',
             'played_text':   '#5a6a8a',
             'playing_bg':    '#0d3d18',
@@ -709,7 +709,7 @@ THEMES: dict[str, dict] = {
             'body_active':   '#321878',
             'item_sel':      '#44228e',
             'item_text':     '#ffffff',
-            'item_hover':    '#1e1048',
+            'item_hover':    '#321870',
             'played_bg':     '#1a1a2a',
             'played_text':   '#5a6a8a',
             'playing_bg':    '#0d3d18',
@@ -743,6 +743,8 @@ def _apply_theme(name: str) -> None:
     PLAYLIST_COLORS = dict(t['playlist'])
     THEME_IS_LIGHT = t.get('is_light', name != 'dark')
     PRE_AC = t.get('pre_accent', ('#c05800', '#e06a00', '#8a3a00'))
+    # cor derivada: playing item quando o mouse passa por cima
+    PLAYLIST_COLORS['playing_hover_bg'] = _hex_lighten(PLAYLIST_COLORS['playing_bg'], 0.35)
     _rebuild_panel_ss()
 
 _SS_PANEL: dict[str, str] = {}
@@ -3578,7 +3580,9 @@ class SongDelegate(QStyledItemDelegate):
 
         if playing:
             painter.save()
-            painter.fillRect(option.rect, QColor(PLAYLIST_COLORS['playing_bg']))
+            mouseover = bool(option.state & QStyle.StateFlag.State_MouseOver)
+            bg = PLAYLIST_COLORS['playing_hover_bg'] if mouseover else PLAYLIST_COLORS['playing_bg']
+            painter.fillRect(option.rect, QColor(bg))
             painter.setPen(QColor(PLAYLIST_COLORS['playing_text']))
             font = option.font
             font.setBold(True)
@@ -3619,14 +3623,14 @@ class SongDelegate(QStyledItemDelegate):
             mouseover = bool(option.state & QStyle.StateFlag.State_MouseOver)
             pb = PLAYLIST_COLORS['played_bg']
             if selected:
-                bg = QColor(_hex_emphasize(pb, .20))
+                bg = QColor(PLAYLIST_COLORS['item_sel'])
             elif mouseover:
-                bg = QColor(_hex_emphasize(pb, .10))
+                bg = QColor(PLAYLIST_COLORS['item_hover'])
             else:
                 bg = QColor(pb)
             painter.fillRect(option.rect, bg)
             pt = PLAYLIST_COLORS['played_text']
-            painter.setPen(QColor(_hex_emphasize(pt, .20)) if (selected or mouseover) else QColor(pt))
+            painter.setPen(QColor(PLAYLIST_COLORS['item_text']) if (selected or mouseover) else QColor(pt))
             right_pad = 50 if has_cues else 4
             painter.drawText(
                 option.rect.adjusted(8, 0, -right_pad, 0),
