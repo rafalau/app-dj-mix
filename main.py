@@ -778,9 +778,9 @@ def _rebuild_panel_ss() -> None:
         f"QListView{{background:{ba};border:1px solid {h_act};border-top:none;"
         f"border-radius:0 0 3px 3px;color:{txt};{_fam}}}"
         "QListView::item{height:22px;padding-left:4px;border-bottom:1px solid rgba(255,255,255,.12);}"
-        f"QListView::item:selected{{background:{_hex_emphasize(ba,.4)};color:{txt};}}"
-        f"QListView::item:selected:active{{background:{_hex_emphasize(ba,.4)};color:{txt};}}"
-        f"QListView::item:hover{{background:{_hex_emphasize(ba,.22)};}}"
+        f"QListView::item:selected{{background:{sel};color:{txt};}}"
+        f"QListView::item:selected:active{{background:{sel};color:{txt};}}"
+        f"QListView::item:hover{{background:{hov};}}"
         "QListView::item:focus{outline:none;}"
         + _sc(_hex_darken(ba, .3), h_act))
     _SS_PANEL['focused'] = (
@@ -6101,6 +6101,11 @@ class PlayDeckPanel(QWidget):
 
     # ── build ─────────────────────────────────────────────────────────────
     def _build(self):
+        self.setAutoFillBackground(True)
+        p = self.palette()
+        p.setColor(p.ColorRole.Window, QColor(C['bg']))
+        p.setColor(p.ColorRole.WindowText, QColor(C['text']))
+        self.setPalette(p)
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 8, 10, 10)
         root.setSpacing(6)
@@ -7911,9 +7916,11 @@ class MainWindow(QMainWindow):
         self._deck_panel.setParent(None)
         self._deck_panel.setWindowFlag(Qt.WindowType.Window, True)
         self._deck_panel.set_docked(False)
-        geo = self.geometry()
-        self._deck_panel.move(geo.right() + 10, geo.top())
         self._deck_panel.show()
+        screen = self.screen().availableGeometry()
+        dp = self._deck_panel
+        dp.move(screen.center().x() - dp.width() // 2,
+                screen.center().y() - dp.height() // 2)
         self._update_tab_btns(cur if cur < 8 else 0)
 
     def _pd_dock(self):
