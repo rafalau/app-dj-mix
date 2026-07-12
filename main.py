@@ -601,8 +601,130 @@ THEMES: dict[str, dict] = {
             'header_focused': '#4888cc',
         },
     },
+    'verde': {
+        'ui': {
+            'bg':          '#090e08',
+            'panel':       '#111a0e',
+            'panel2':      '#162013',
+            'header':      '#060a05',
+            'border':      '#1a2a16',
+            'border2':     '#253d1e',
+            'accent':      '#16a34a',
+            'accent2':     '#15803d',
+            'accent_lt':   '#22c55e',
+            'text':        '#e8f5e9',
+            'text_dim':    '#5a8060',
+            'playing':     '#22c55e',
+            'hover':       '#0d2a14',
+            'sel':         '#16a34a',
+            'vu_green':    '#16a34a',
+            'vu_yellow':   '#ca8a04',
+            'vu_red':      '#dc2626',
+            'waveform_bg':   '#04070a',
+            'tooltip_bg':    '#0d2a14',
+            'tooltip_text':  '#ffffff',
+        },
+        'playlist': {
+            'header':        '#064e2a',
+            'header_text':   '#ffffff',
+            'body_normal':   '#0f1e10',
+            'body_selecting':'#0d2a18',
+            'body_active':   '#0d3d20',
+            'item_sel':      '#1a4d28',
+            'item_text':     '#c8f0d0',
+            'item_hover':    '#142a18',
+            'played_bg':     '#141e14',
+            'played_text':   '#4a6e50',
+            'playing_bg':    '#0a3318',
+            'playing_text':  '#22c55e',
+        },
+    },
+    'laranja': {
+        'pre_accent': ('#007a8a', '#00a0b8', '#005060'),   # teal/ciano para diferenciar do laranja
+        'ui': {
+            'bg':          '#110d07',
+            'panel':       '#1a1409',
+            'panel2':      '#201a0d',
+            'header':      '#0d0a05',
+            'border':      '#2a1e0e',
+            'border2':     '#3d2e16',
+            'accent':      '#d97706',
+            'accent2':     '#b45309',
+            'accent_lt':   '#f59e0b',
+            'text':        '#fef3e2',
+            'text_dim':    '#8a7040',
+            'playing':     '#22c55e',
+            'hover':       '#2a1c08',
+            'sel':         '#d97706',
+            'vu_green':    '#16a34a',
+            'vu_yellow':   '#d97706',
+            'vu_red':      '#dc2626',
+            'waveform_bg':   '#070503',
+            'tooltip_bg':    '#2a1c08',
+            'tooltip_text':  '#ffffff',
+        },
+        'playlist': {
+            'header':        '#7c3500',
+            'header_text':   '#ffffff',
+            'body_normal':   '#1c1408',
+            'body_selecting':'#2d1c08',
+            'body_active':   '#3d2810',
+            'item_sel':      '#4d3418',
+            'item_text':     '#fef0d0',
+            'item_hover':    '#2a1e0c',
+            'played_bg':     '#181410',
+            'played_text':   '#7a6040',
+            'playing_bg':    '#0a3318',
+            'playing_text':  '#22c55e',
+        },
+    },
+    'roxo': {
+        'ui': {
+            'bg':          '#0c0914',
+            'panel':       '#13101e',
+            'panel2':      '#191528',
+            'header':      '#080610',
+            'border':      '#201c32',
+            'border2':     '#2e2848',
+            'accent':      '#7c3aed',
+            'accent2':     '#6d28d9',
+            'accent_lt':   '#9b68f5',
+            'text':        '#f0eeff',
+            'text_dim':    '#7870a8',
+            'playing':     '#22c55e',
+            'hover':       '#1e1438',
+            'sel':         '#7c3aed',
+            'vu_green':    '#16a34a',
+            'vu_yellow':   '#ca8a04',
+            'vu_red':      '#dc2626',
+            'waveform_bg':   '#05040c',
+            'tooltip_bg':    '#1e1438',
+            'tooltip_text':  '#ffffff',
+        },
+        'playlist': {
+            'header':        '#3b0764',
+            'header_text':   '#ffffff',
+            'body_normal':   '#110d1e',
+            'body_selecting':'#1e1438',
+            'body_active':   '#281848',
+            'item_sel':      '#382268',
+            'item_text':     '#e8e0f8',
+            'item_hover':    '#1e1838',
+            'played_bg':     '#160e28',
+            'played_text':   '#60509a',
+            'playing_bg':    '#0a3318',
+            'playing_text':  '#22c55e',
+        },
+    },
 }
-THEME_LABELS: dict[str, str] = {'dark': 'Escuro', 'claro': 'Claro', 'contraste': 'Contraste'}   # ordem de exibição
+THEME_LABELS: dict[str, str] = {
+    'dark':      'Escuro',
+    'claro':     'Claro',
+    'contraste': 'Contraste',
+    'verde':     'Verde',
+    'laranja':   'Laranja',
+    'roxo':      'Roxo',
+}
 
 # Paleta dos 5 slots de CUE — identificadores de slot, não cor de superfície,
 # então não variam por tema. Usada nos botões CUE 1-5 (janela principal e editor).
@@ -612,13 +734,15 @@ CUE_SLOT_HUES_DIM  = ['#b8860b', '#b85000', '#007744', '#6600aa', '#aa0033', '#0
 C: dict[str, str] = {}
 PLAYLIST_COLORS: dict[str, str] = {}
 THEME_IS_LIGHT: bool = False
+PRE_AC: tuple = ('#c05800', '#e06a00', '#8a3a00')   # accent do pré-escuta
 
 def _apply_theme(name: str) -> None:
-    global C, PLAYLIST_COLORS, THEME_IS_LIGHT
+    global C, PLAYLIST_COLORS, THEME_IS_LIGHT, PRE_AC
     t = THEMES.get(name, THEMES['dark'])
     C = t['ui']
     PLAYLIST_COLORS = dict(t['playlist'])
     THEME_IS_LIGHT = t.get('is_light', name != 'dark')
+    PRE_AC = t.get('pre_accent', ('#c05800', '#e06a00', '#8a3a00'))
     _rebuild_panel_ss()
 
 _SS_PANEL: dict[str, str] = {}
@@ -7056,8 +7180,6 @@ class MainWindow(QMainWindow):
         bl.setContentsMargins(0, 0, 10, 0)
         bl.setSpacing(0)
 
-        _PRE_AC = ('#c05800', '#e06a00', '#8a3a00')
-
         # Wrapper: tab selector + stacked transport bars
         transport_wrap = QWidget()
         transport_wrap.setStyleSheet("background:transparent;")
@@ -7084,7 +7206,7 @@ class MainWindow(QMainWindow):
         self._transport_stack = QStackedWidget()
         self._transport = TransportBar()
         self._transport.setStyleSheet("background:transparent;")
-        self._pre_transport = TransportBar(accent_triplet=_PRE_AC)
+        self._pre_transport = TransportBar(accent_triplet=PRE_AC)
         self._pre_transport.setStyleSheet("background:transparent;")
         self._transport_stack.addWidget(self._transport)
         self._transport_stack.addWidget(self._pre_transport)
