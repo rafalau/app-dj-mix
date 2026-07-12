@@ -783,11 +783,11 @@ def _rebuild_panel_ss() -> None:
         + _sc(_hex_darken(ba, .3), h_act))
     _SS_PANEL['focused'] = (
         f"QListView{{background:{bs};border:1px solid {h_foc};border-top:none;"
-        f"border-radius:0 0 3px 3px;color:{_hex_emphasize(txt,.25)};{_fam}}}"
-        "QListView::item{height:22px;padding-left:4px;border-bottom:1px solid rgba(180,230,240,.10);}"
-        f"QListView::item:selected{{background:{_hex_emphasize(bs,.45)};color:{_hex_emphasize(txt,.25)};}}"
-        f"QListView::item:selected:active{{background:{_hex_emphasize(bs,.45)};color:{_hex_emphasize(txt,.25)};}}"
-        f"QListView::item:hover{{background:{_hex_emphasize(bs,.25)};}}"
+        f"border-radius:0 0 3px 3px;color:{txt};{_fam}}}"
+        "QListView::item{height:22px;padding-left:4px;border-bottom:1px solid rgba(255,255,255,.08);}"
+        f"QListView::item:selected{{background:{sel};color:{txt};}}"
+        f"QListView::item:selected:active{{background:{sel};color:{txt};}}"
+        f"QListView::item:hover{{background:{hov};}}"
         "QListView::item:focus{outline:none;}"
         + _sc(_hex_darken(bs, .3), h_foc))
     _SS_PANEL['hdr_active']  = f"background:{h_act};border-radius:3px 3px 0 0;"
