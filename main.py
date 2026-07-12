@@ -718,12 +718,12 @@ THEMES: dict[str, dict] = {
     },
 }
 THEME_LABELS: dict[str, str] = {
-    'dark':      'Escuro',
-    'claro':     'Claro',
+    'dark':      'Dark Blue',
+    'verde':     'Dark Green',
+    'laranja':   'Dark Orange',
+    'roxo':      'Dark Purple',
     'contraste': 'Contraste',
-    'verde':     'Verde',
-    'laranja':   'Laranja',
-    'roxo':      'Roxo',
+    'claro':     'Light',
 }
 
 # Paleta dos 5 slots de CUE — identificadores de slot, não cor de superfície,
