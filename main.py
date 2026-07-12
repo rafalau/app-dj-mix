@@ -6716,7 +6716,7 @@ class SettingsDialog(QDialog):
 
 
 class SFXVolumeDialog(QDialog):
-    """Ajusta o volume da sonoplastia e o quanto a música principal é abaixada ao tocá-la."""
+    """Ajusta o volume da sonoplastia/Play Deck e o quanto a música principal é abaixada ao tocá-los."""
     sig_sfx_volume  = pyqtSignal(float)
     sig_duck_level  = pyqtSignal(float)
 
@@ -6744,13 +6744,13 @@ class SFXVolumeDialog(QDialog):
 
         self._sfx_slider = self._make_row(
             root, 'Sonoplastia',
-            'Volume do efeito sonoro tocado (0 mudo, 100 volume máximo).',
+            'Volume do efeito sonoro/Play Deck tocado (0 mudo, 100 volume máximo).',
             sfx_volume, self._on_sfx_volume)
 
         self._duck_slider = self._make_row(
             root, 'Música principal (ao tocar)',
-            'Volume da música principal enquanto a sonoplastia toca por cima dela '
-            '(0 silencia a música, 100 mantém no volume normal).',
+            'Volume da música principal enquanto a sonoplastia ou o Play Deck '
+            'tocam por cima dela (0 silencia a música, 100 mantém no volume normal).',
             duck_level, self._on_duck_level)
 
         root.addSpacing(6)
@@ -6853,11 +6853,10 @@ class MainWindow(QMainWindow):
         self._sfx_engine      = SFXEngine()
         self._play_deck_engine = SFXEngine(size=128)
         self._deck_panel:     'PlayDeckPanel | None' = None   # set in _build
-        self._play_deck_vol:  float = 1.0
         self._sfx_orig_vol: float = 0.8
-        self._sfx_ducked:   bool  = False
-        self._sfx_volume:     float = 1.0   # volume de reprodução da sonoplastia (0-1)
-        self._sfx_duck_level: float = 0.25  # % do volume principal mantido durante a sonoplastia
+        self._duck_owners: set = set()   # 'sfx'/'deck' que exigem música principal abaixada
+        self._sfx_volume:     float = 1.0   # volume de reprodução da sonoplastia/Play Deck (0-1)
+        self._sfx_duck_level: float = 0.25  # % do volume principal mantido durante sonoplastia/Play Deck
         self._sfx_btns:     list  = []
         self._sfx_tab_btns: list  = []
         self._sfx_page:     int   = 0
@@ -6871,6 +6870,15 @@ class MainWindow(QMainWindow):
         self._sfx_restore_timer = QTimer(self)
         self._sfx_restore_timer.setSingleShot(True)
         self._sfx_restore_timer.timeout.connect(self._sfx_on_ended)
+        self._pd_pending_idx: int | None = None
+        self._pd_fade_target: float = 0.0
+        self._pd_fade_step:   float = 0.0
+        self._pd_fade_timer  = QTimer(self)
+        self._pd_fade_timer.setInterval(25)
+        self._pd_fade_timer.timeout.connect(self._pd_fade_tick)
+        self._pd_restore_timer = QTimer(self)
+        self._pd_restore_timer.setSingleShot(True)
+        self._pd_restore_timer.timeout.connect(self._pd_on_ended)
         self._splash_msg('Construindo interface...', 50)
         self._build()
         self._cue_window = CueWindow(self._cue_engine, self)
@@ -7953,21 +7961,64 @@ class MainWindow(QMainWindow):
             if path:
                 self._pd_set_slot(abs_idx, path)
             return
-        prev = self._play_deck_engine.active_idx
-        if prev == abs_idx:
+        # toggle: clicou no que já está tocando → para com fade in
+        if self._play_deck_engine.active_idx == abs_idx:
+            self._pd_restore_timer.stop()
+            self._pd_fade_timer.stop()
+            prev = abs_idx
             self._play_deck_engine.stop()
-        else:
-            if prev is not None:
-                self._deck_panel.refresh_btn(prev, self._play_deck_engine.get_slot(prev), False)
-            self._play_deck_engine.play(abs_idx, self._play_deck_vol)
-        self._deck_panel.refresh_btn(abs_idx, self._play_deck_engine.get_slot(abs_idx),
-                                     self._play_deck_engine.active_idx == abs_idx)
+            self._deck_panel.refresh_btn(prev, self._play_deck_engine.get_slot(prev), False)
+            self._duck_release('deck')
+            return
+        # cancela fade/timer anteriores
+        self._pd_restore_timer.stop()
+        self._pd_fade_timer.stop()
+        prev = self._play_deck_engine.active_idx
+        if prev is not None:
+            self._play_deck_engine.stop()
+            self._deck_panel.refresh_btn(prev, self._play_deck_engine.get_slot(prev), False)
+        self._duck_acquire('deck')
+        self._pd_pending_idx = abs_idx
+        self._pd_start_fade_out()
 
-    def _pd_stop_all(self):
+    def _pd_start_fade_out(self):
+        cur    = self._engine._volume
+        target = self._sfx_orig_vol * self._sfx_duck_level
+        diff   = cur - target
+        self._pd_fade_target = target
+        self._pd_fade_step   = diff / self._SFX_FADE_OUT_STEPS if diff > 0 else 0
+        self._pd_fade_timer.start()
+
+    def _pd_fade_tick(self):
+        new_vol = max(self._pd_fade_target, self._engine._volume - self._pd_fade_step)
+        self._engine.set_volume(new_vol)
+        if new_vol <= self._pd_fade_target + 0.001:
+            self._pd_fade_timer.stop()
+            self._engine.set_volume(self._pd_fade_target)
+            idx = self._pd_pending_idx
+            dur = self._play_deck_engine.play(idx, self._sfx_volume)
+            self._deck_panel.refresh_btn(idx, self._play_deck_engine.get_slot(idx), True)
+            if dur <= 0:
+                self._duck_release('deck')
+                return
+            self._pd_restore_timer.start(int(dur * 1000) + 50)
+
+    def _pd_on_ended(self):
+        """Chamado quando o som do Play Deck terminou naturalmente."""
         prev = self._play_deck_engine.active_idx
         self._play_deck_engine.stop()
         if prev is not None and self._deck_panel:
             self._deck_panel.refresh_btn(prev, self._play_deck_engine.get_slot(prev), False)
+        self._duck_release('deck')
+
+    def _pd_stop_all(self):
+        self._pd_restore_timer.stop()
+        self._pd_fade_timer.stop()
+        prev = self._play_deck_engine.active_idx
+        self._play_deck_engine.stop()
+        if prev is not None and self._deck_panel:
+            self._deck_panel.refresh_btn(prev, self._play_deck_engine.get_slot(prev), False)
+        self._duck_release('deck')
 
     def _pd_ctx(self, abs_idx: int, btn):
         menu = QMenu(self)
@@ -8182,7 +8233,7 @@ class MainWindow(QMainWindow):
         self._sfx_engine.stop()
         if prev is not None:
             self._sfx_refresh_btn(prev)
-        self._sfx_start_fade_in()
+        self._duck_release('sfx')
 
     def _open_sfx_volume_dialog(self):
         dlg = SFXVolumeDialog(self._sfx_volume, self._sfx_duck_level, parent=self)
@@ -8195,10 +8246,12 @@ class MainWindow(QMainWindow):
     def _on_sfx_volume_change(self, v: float):
         self._sfx_volume = v
         self._sfx_engine.set_volume(v)
+        self._play_deck_engine.set_volume(v)
 
     def _on_sfx_duck_level_change(self, v: float):
         self._sfx_duck_level = v
-        if self._sfx_ducked and not self._sfx_fade_timer.isActive():
+        if self._duck_owners and not self._sfx_fade_timer.isActive() \
+                and not self._pd_fade_timer.isActive():
             self._engine.set_volume(self._sfx_orig_vol * v)
 
     def _sfx_page_switch(self, page: int):
@@ -8299,6 +8352,21 @@ class MainWindow(QMainWindow):
     _SFX_FADE_OUT_STEPS =  8   # × 25 ms =  200 ms (duck rápido)
     _SFX_FADE_IN_STEPS  = 40   # × 25 ms = 1000 ms (restore suave)
 
+    def _duck_acquire(self, owner: str):
+        """Marca `owner` ('sfx' ou 'deck') como exigindo o abaixamento da
+        música principal. Só captura o volume original na primeira vez."""
+        if not self._duck_owners:
+            self._sfx_orig_vol = self._engine._volume
+        self._duck_owners.add(owner)
+
+    def _duck_release(self, owner: str):
+        """Libera `owner` do abaixamento; só restaura o volume da música
+        principal quando nenhum dono restante (sfx/Play Deck) ainda precisa
+        dela abaixada."""
+        self._duck_owners.discard(owner)
+        if not self._duck_owners:
+            self._sfx_start_fade_in()
+
     def _play_sfx(self, local_idx: int):
         idx = self._sfx_page * 10 + local_idx
         if not self._sfx_engine.get_slot(idx):
@@ -8315,7 +8383,7 @@ class MainWindow(QMainWindow):
             prev = idx
             self._sfx_engine.stop()
             self._sfx_refresh_btn(prev)
-            self._sfx_start_fade_in()
+            self._duck_release('sfx')
             return
         # cancela fade/timer anteriores
         self._sfx_restore_timer.stop()
@@ -8324,10 +8392,7 @@ class MainWindow(QMainWindow):
         if prev is not None:
             self._sfx_engine.stop()
             self._sfx_refresh_btn(prev)
-        # salva volume original (só uma vez enquanto ducked)
-        if not self._sfx_ducked:
-            self._sfx_orig_vol = self._engine._volume
-            self._sfx_ducked   = True
+        self._duck_acquire('sfx')
         self._sfx_pending_idx = idx
         self._sfx_start_fade_out()
 
@@ -8361,7 +8426,7 @@ class MainWindow(QMainWindow):
                 dur = self._sfx_engine.play(idx, self._sfx_volume)
                 self._sfx_refresh_btn(idx)
                 if dur <= 0:
-                    self._sfx_start_fade_in()
+                    self._duck_release('sfx')
                     return
                 self._sfx_restore_timer.start(int(dur * 1000) + 50)
         elif self._sfx_fade_dir == 'in':
@@ -8371,7 +8436,6 @@ class MainWindow(QMainWindow):
             if new_vol >= self._sfx_fade_target - 0.001:
                 self._sfx_fade_timer.stop()
                 self._engine.set_volume(self._sfx_orig_vol)
-                self._sfx_ducked = False
 
     def _sfx_on_ended(self):
         """Chamado quando o SFX terminou naturalmente."""
@@ -8379,7 +8443,7 @@ class MainWindow(QMainWindow):
         self._sfx_engine.stop()
         if prev is not None:
             self._sfx_refresh_btn(prev)
-        self._sfx_start_fade_in()
+        self._duck_release('sfx')
 
     def _refresh_search_btn(self):
         has_folder = bool(self._music_folder and Path(self._music_folder).is_dir())
