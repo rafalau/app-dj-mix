@@ -1183,12 +1183,15 @@ class Database:
         cue_to_save = {p: s for p, s in cue_points.items() if any(v is not None for v in s)}
         fadein_to_save = {p: f for p, f in cue_fadein.items() if p in cue_to_save and not all(f)}
 
+        pd_slots = self.load_play_deck_slots()
+
         return {
             'playlists': pages,
             'settings': settings,
             'cue_points': cue_to_save,
             'cue_fadein': fadein_to_save,
             'sfx_slots': sfx_slots,
+            'play_deck_slots': pd_slots,
             'played_paths': list(played),
         }
 
@@ -1251,6 +1254,9 @@ class Database:
 
         sfx_raw = data.get('sfx_slots', [])
         self.save_sfx_slots(sfx_raw)
+
+        pd_raw = data.get('play_deck_slots', [])
+        self.save_play_deck_slots(pd_raw)
 
         played_list = data.get('played_paths', [])
         self.save_played_history(set(played_list))
@@ -3938,6 +3944,9 @@ class JsonImporter(QThread):
         for p in ([] if isinstance(data, list) else data.get('sfx_slots', [])):
             if p:
                 paths.append(p)
+        for p in ([] if isinstance(data, list) else data.get('play_deck_slots', [])):
+            if p:
+                paths.append(p)
         return list(dict.fromkeys(paths))
 
     def run(self) -> None:
@@ -3978,6 +3987,7 @@ class JsonImporter(QThread):
                     cue_fadein[path] = ([bool(v) for v in flags] + [True]*6)[:6]
             DB.save_cue_points(cue_points, cue_fadein)
             DB.save_sfx_slots(data.get('sfx_slots', []))
+            DB.save_play_deck_slots(data.get('play_deck_slots', []))
             DB.save_played_history(set(data.get('played_paths', [])))
 
             self.sig_done.emit()
