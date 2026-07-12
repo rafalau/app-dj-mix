@@ -628,11 +628,11 @@ THEMES: dict[str, dict] = {
             'header':        '#064e2a',
             'header_text':   '#ffffff',
             'body_normal':   '#111827',
-            'body_selecting':'#0d2a4a',
-            'body_active':   '#0d3a7a',
-            'item_sel':      '#1e3a5f',
+            'body_selecting':'#0d2a18',
+            'body_active':   '#0d3a22',
+            'item_sel':      '#1a4a2e',
             'item_text':     '#d1d5db',
-            'item_hover':    '#1a2d47',
+            'item_hover':    '#152a1e',
             'played_bg':     '#1a1a2a',
             'played_text':   '#5a6a8a',
             'playing_bg':    '#0a2e14',
@@ -667,11 +667,11 @@ THEMES: dict[str, dict] = {
             'header':        '#7c3500',
             'header_text':   '#ffffff',
             'body_normal':   '#111827',
-            'body_selecting':'#0d2a4a',
-            'body_active':   '#0d3a7a',
-            'item_sel':      '#1e3a5f',
+            'body_selecting':'#2a1a08',
+            'body_active':   '#3a2208',
+            'item_sel':      '#4a2e10',
             'item_text':     '#d1d5db',
-            'item_hover':    '#1a2d47',
+            'item_hover':    '#251a0c',
             'played_bg':     '#1a1a2a',
             'played_text':   '#5a6a8a',
             'playing_bg':    '#0d3d18',
@@ -705,11 +705,11 @@ THEMES: dict[str, dict] = {
             'header':        '#3b0764',
             'header_text':   '#ffffff',
             'body_normal':   '#111827',
-            'body_selecting':'#0d2a4a',
-            'body_active':   '#0d3a7a',
-            'item_sel':      '#1e3a5f',
+            'body_selecting':'#1a0d3a',
+            'body_active':   '#22104a',
+            'item_sel':      '#321860',
             'item_text':     '#d1d5db',
-            'item_hover':    '#1a2d47',
+            'item_hover':    '#1a1030',
             'played_bg':     '#1a1a2a',
             'played_text':   '#5a6a8a',
             'playing_bg':    '#0d3d18',
@@ -4762,7 +4762,8 @@ class TransportButton(QWidget):
         p.setPen(Qt.PenStyle.NoPen)
         if self._accent:
             grad = QRadialGradient(cx, cy - r * 0.35, r * 1.3)
-            grad.setColorAt(0.0, QColor('#ffb060') if self._ac else QColor('#6ab0ff'))
+            hi = QColor(ac_lt); hi.setHsv(hi.hsvHue(), max(0, hi.hsvSaturation() - 60), min(255, hi.value() + 70))
+            grad.setColorAt(0.0, hi)
             grad.setColorAt(0.45, QColor(ac))
             grad.setColorAt(1.0, QColor(ac2))
         else:
