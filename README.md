@@ -52,6 +52,8 @@ Após instalar, procure **DJ Mix Player** no menu de aplicativos.
 
 ## Funcionalidades
 
+👉 **[Lista completa de recursos](recursos.md)**
+
 - **8 abas** com playlists em grade configurável (3×3, 4×3, 2×1…)
 - **Startup ultra-rápido** — banco SQLite com cache de metadados, abre em menos de 1 segundo com 10.000+ músicas
 - **Importação em background** — adicionar pastas com milhares de músicas mostra barra de progresso, sem travar o app
