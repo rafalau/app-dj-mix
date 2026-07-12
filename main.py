@@ -650,10 +650,10 @@ def _rebuild_panel_ss() -> None:
         + _sc(_hex_darken(bn, .3), h))
     _SS_PANEL['active'] = (
         f"QListView{{background:{ba};border:1px solid {h_act};border-top:none;"
-        f"border-radius:0 0 3px 3px;color:{ht};{_fam}}}"
+        f"border-radius:0 0 3px 3px;color:{txt};{_fam}}}"
         "QListView::item{height:22px;padding-left:4px;border-bottom:1px solid rgba(255,255,255,.12);}"
-        f"QListView::item:selected{{background:{_hex_emphasize(ba,.4)};color:{ht};}}"
-        f"QListView::item:selected:active{{background:{_hex_emphasize(ba,.4)};color:{ht};}}"
+        f"QListView::item:selected{{background:{_hex_emphasize(ba,.4)};color:{txt};}}"
+        f"QListView::item:selected:active{{background:{_hex_emphasize(ba,.4)};color:{txt};}}"
         f"QListView::item:hover{{background:{_hex_emphasize(ba,.22)};}}"
         "QListView::item:focus{outline:none;}"
         + _sc(_hex_darken(ba, .3), h_act))
