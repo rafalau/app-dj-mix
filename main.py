@@ -1016,13 +1016,16 @@ class Database:
                         (page_idx, panel_idx)).fetchone()[0]
                     # replace tracks
                     self._conn.execute("DELETE FROM playlist_tracks WHERE playlist_id=?", (pl_id,))
-                    for pos, path in enumerate(songs):
-                        track_id = self._conn.execute(
-                            "SELECT id FROM tracks WHERE path=?", (path,)).fetchone()
-                        if track_id:
-                            self._conn.execute(
-                                "INSERT OR IGNORE INTO playlist_tracks(playlist_id,track_id,position) VALUES(?,?,?)",
-                                (pl_id, track_id[0], pos))
+                    if songs:
+                        placeholders = ','.join('?' * len(songs))
+                        rows = self._conn.execute(
+                            f"SELECT path, id FROM tracks WHERE path IN ({placeholders})",
+                            songs).fetchall()
+                        path_to_id = {r[0]: r[1] for r in rows}
+                        self._conn.executemany(
+                            "INSERT OR IGNORE INTO playlist_tracks(playlist_id,track_id,position) VALUES(?,?,?)",
+                            [(pl_id, path_to_id[p], pos)
+                             for pos, p in enumerate(songs) if p in path_to_id])
 
     # ── cue points ─────────────────────────────────────────────────────────
     def load_cue_points(self) -> tuple[dict, dict]:
@@ -3567,15 +3570,16 @@ from PyQt6.QtWidgets import QStyledItemDelegate, QStyle
 from PyQt6.QtGui import QColor
 
 class SongDelegate(QStyledItemDelegate):
-    PLAYING_ROLE = Qt.ItemDataRole.UserRole + 2
-    MISSING_ROLE = Qt.ItemDataRole.UserRole + 4
+    PLAYING_ROLE  = Qt.ItemDataRole.UserRole + 2
+    MISSING_ROLE  = Qt.ItemDataRole.UserRole + 4
+    _CUE_BADGE_FONT = QFont('Roboto', 9, QFont.Weight.Bold)
 
     def paint(self, painter, option, index):
         playing = index.data(self.PLAYING_ROLE)
         path = index.data(Qt.ItemDataRole.UserRole)  # PATH_ROLE
         missing   = index.data(self.MISSING_ROLE)
-        has_cues  = bool(path and path in CUE_POINTS and any(v is not None for v in CUE_POINTS[path]))
-        cue_count = sum(1 for v in CUE_POINTS.get(path, []) if v is not None)
+        cue_count = sum(1 for v in CUE_POINTS.get(path, []) if v is not None) if path else 0
+        has_cues  = bool(cue_count)
         played    = bool(path and path in PLAYED_PATHS)
 
         if playing:
@@ -3650,8 +3654,7 @@ class SongDelegate(QStyledItemDelegate):
         if has_cues:
             painter.save()
             badge_text = f"◉ {cue_count}"
-            badge_font = QFont('Roboto', 9, QFont.Weight.Bold)
-            painter.setFont(badge_font)
+            painter.setFont(self._CUE_BADGE_FONT)
             painter.setPen(QColor('#00ccff'))
             painter.drawText(
                 option.rect.adjusted(0, 0, -6, 0),
