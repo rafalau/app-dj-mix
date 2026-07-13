@@ -8469,10 +8469,11 @@ class MainWindow(QMainWindow):
         a_edit     = menu.addAction('Editar In/Out')
         a_edit.setEnabled(bool(current_path))
         menu.addSeparator()
-        a_rename   = menu.addAction('Renomear etiqueta...')
-        a_color    = menu.addAction('Cor do botão...')
         has_label  = abs_idx in PLAY_DECK_LABELS
         has_color  = abs_idx in PLAY_DECK_COLORS
+        a_rename   = menu.addAction('Renomear etiqueta...')
+        a_rename.setEnabled(bool(current_path))
+        a_color    = menu.addAction('Cor do botão...')
         a_clr_lbl  = menu.addAction('Limpar etiqueta')
         a_clr_lbl.setEnabled(has_label)
         a_clr_col  = menu.addAction('Limpar cor')
@@ -8490,13 +8491,12 @@ class MainWindow(QMainWindow):
                 self._pd_set_slot(abs_idx, path)
         elif action == a_edit and current_path:
             SFXTrimDialog(current_path, self._sfx_trim_engine, self).exec()
-        elif action == a_rename:
-            from PyQt6.QtWidgets import QInputDialog
+        elif action == a_rename and current_path:
             cur_lbl = PLAY_DECK_LABELS.get(abs_idx, '')
-            text, ok = QInputDialog.getText(self, 'Renomear etiqueta', 'Nova etiqueta:', text=cur_lbl)
+            text, ok = PlaylistPanel._ask_upper(self, 'Renomear etiqueta', 'Nova etiqueta:', cur_lbl)
             if ok:
-                if text.strip():
-                    PLAY_DECK_LABELS[abs_idx] = text.strip()
+                if text:
+                    PLAY_DECK_LABELS[abs_idx] = text
                 else:
                     PLAY_DECK_LABELS.pop(abs_idx, None)
                 if self._deck_panel:
@@ -8812,10 +8812,11 @@ class MainWindow(QMainWindow):
         a_edit     = menu.addAction('Editar In/Out')
         a_edit.setEnabled(bool(current_path))
         menu.addSeparator()
-        a_rename   = menu.addAction('Renomear etiqueta...')
-        a_color    = menu.addAction('Cor do botão...')
         has_label  = abs_idx in SFX_LABELS
         has_color  = abs_idx in SFX_COLORS
+        a_rename   = menu.addAction('Renomear etiqueta...')
+        a_rename.setEnabled(bool(current_path))
+        a_color    = menu.addAction('Cor do botão...')
         a_clr_lbl  = menu.addAction('Limpar etiqueta')
         a_clr_lbl.setEnabled(has_label)
         a_clr_col  = menu.addAction('Limpar cor')
@@ -8835,13 +8836,12 @@ class MainWindow(QMainWindow):
         elif action == a_edit:
             if current_path:
                 SFXTrimDialog(current_path, self._sfx_trim_engine, self).exec()
-        elif action == a_rename:
-            from PyQt6.QtWidgets import QInputDialog
+        elif action == a_rename and current_path:
             cur_lbl = SFX_LABELS.get(abs_idx, '')
-            text, ok = QInputDialog.getText(self, 'Renomear etiqueta', 'Nova etiqueta:', text=cur_lbl)
+            text, ok = PlaylistPanel._ask_upper(self, 'Renomear etiqueta', 'Nova etiqueta:', cur_lbl)
             if ok:
-                if text.strip():
-                    SFX_LABELS[abs_idx] = text.strip()
+                if text:
+                    SFX_LABELS[abs_idx] = text
                 else:
                     SFX_LABELS.pop(abs_idx, None)
                 self._sfx_refresh_btn(abs_idx)
