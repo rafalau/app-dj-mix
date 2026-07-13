@@ -8791,6 +8791,15 @@ class MainWindow(QMainWindow):
             for pg in self._pages:
                 for panel in pg.get_panels():
                     panel._list.viewport().update()
+            self._recheck_files()
+
+    def _recheck_files(self):
+        """Relança o FileValidator para detectar arquivos que voltaram a estar disponíveis."""
+        if self._validator.isRunning():
+            return
+        self._validator = FileValidator(DB, parent=self)
+        self._validator.sig_done.connect(self._on_validation_done)
+        self._validator.start()
 
     def _open_settings(self):
         dlg = SettingsDialog(
