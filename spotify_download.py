@@ -173,7 +173,7 @@ class _DownloadWorker(QThread):
         except Exception as _e:
             import traceback as _tb
             self.sig_error.emit(
-                f”Erro ao carregar spotdl:\n{_e}\n\n{_tb.format_exc()[-800:]}”
+                f"Erro ao carregar spotdl:\n{_e}\n\n{_tb.format_exc()[-800:]}"
             )
             return
 
