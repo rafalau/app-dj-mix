@@ -2,7 +2,7 @@
 
 Player de playlists para DJs com múltiplos painéis, sonoplastia, VU meters, CUE points e seleção de saída de áudio.
 
-**Autor:** Rafael Lauriano · **Versão:** 1.1.5 · **Licença:** MIT (open source, gratuito)
+**Autor:** Rafael Lauriano · **Versão:** 1.2.1 · **Licença:** MIT (open source, gratuito)
 
 ---
 
@@ -12,27 +12,27 @@ Player de playlists para DJs com múltiplos painéis, sonoplastia, VU meters, CU
 
 | Sistema | Arquivo |
 |---------|---------|
-| Windows | `DJMixPlayer_Setup_v1.1.5.exe` |
-| Linux (Debian/Ubuntu) | `djmixplayer_1.1.5_amd64.deb` |
+| Windows | `DJMixPlayer-v1.2.1-windows.zip` |
+| Linux (Debian/Ubuntu) | `djmixplayer_1.2.1_amd64.deb` |
 
 ---
 
 ### Instalação Windows
 
-Execute `DJMixPlayer_Setup_v1.1.5.exe` e siga o assistente — não é necessário instalar Python.
+Extraia o ZIP `DJMixPlayer-v1.2.1-windows.zip` e execute `DJMixPlayer.exe` — não é necessário instalar Python.
 
-> O instalador fecha automaticamente o DJ Mix Player se estiver aberto e remove versões anteriores antes de instalar.
+> Extraia o ZIP em qualquer pasta e execute `DJMixPlayer.exe` diretamente.
 
 ### Atualização Windows
 
-Basta executar o novo instalador — ele desinstala a versão anterior automaticamente.
+Extraia o novo ZIP substituindo a pasta anterior.
 
 ---
 
 ### Instalação Linux (Debian/Ubuntu)
 
 ```bash
-sudo dpkg -i djmixplayer_1.1.5_amd64.deb
+sudo dpkg -i djmixplayer_1.2.1_amd64.deb
 sudo apt-get install -f   # instala dependências se necessário
 ```
 
