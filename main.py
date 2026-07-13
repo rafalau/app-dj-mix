@@ -3900,15 +3900,18 @@ class PlaylistModel(QAbstractListModel):
 
     def mimeData(self, indexes) -> QMimeData:
         mime = QMimeData()
+        items = []
+        seen_rows: set[int] = set()
         for idx in indexes:
-            if idx.isValid():
+            if idx.isValid() and idx.row() not in seen_rows:
+                seen_rows.add(idx.row())
                 path = self.path_at(idx.row())
-                name = self._names.get(path, '')
-                import json as _json
-                payload = _json.dumps({'path': path, 'name': name,
-                                       'panel_id': self._panel_id}).encode()
-                mime.setData(self._DRAG_MIME, payload)
-                break
+                if path:
+                    items.append({'path': path, 'name': self._names.get(path, '')})
+        if items:
+            import json as _json
+            payload = _json.dumps({'items': items, 'panel_id': self._panel_id}).encode()
+            mime.setData(self._DRAG_MIME, payload)
         return mime
 
     # ── data manipulation ─────────────────────────────────────────────────
@@ -4385,7 +4388,7 @@ class PlaylistPanel(QWidget):
         self._list  = QListView()
         self._list.setModel(self._model)
         self._list.setItemDelegate(SongDelegate())
-        self._list.setSelectionMode(QListView.SelectionMode.SingleSelection)
+        self._list.setSelectionMode(QListView.SelectionMode.ExtendedSelection)
         self._list.setDragEnabled(True)
         self._list.setDragDropMode(QListView.DragDropMode.DragOnly)
         self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -4485,8 +4488,7 @@ class PlaylistPanel(QWidget):
         if e.mimeData().hasFormat('application/x-djmix-track'):
             try:
                 data   = _json.loads(bytes(e.mimeData().data('application/x-djmix-track')))
-                path   = data['path']
-                name   = data.get('name', '')
+                items  = data.get('items', [])
                 src_id = data.get('panel_id', 0)
             except Exception:
                 e.ignore(); return
@@ -4495,14 +4497,22 @@ class PlaylistPanel(QWidget):
             drop_idx = self._list.indexAt(drop_pt)
             insert_row = drop_idx.row() if drop_idx.isValid() else self._model.rowCount()
             copy_mode = bool(e.modifiers() & Qt.KeyboardModifier.ControlModifier)
-            added = self._model.insert_path_at(path, name, insert_row)
-            if added:
-                self._upd_count()
-                if not copy_mode:
-                    src = _PANEL_REGISTRY.get(src_id)
-                    if src is not None and src is not self:
+            src = _PANEL_REGISTRY.get(src_id)
+            any_added = False
+            for item in items:
+                path = item.get('path')
+                name = item.get('name', '')
+                if not path:
+                    continue
+                if self._model.insert_path_at(path, name, insert_row):
+                    any_added = True
+                    insert_row += 1   # próximo item da leva entra logo depois
+                    if not copy_mode and src is not None and src is not self:
                         src._model.remove_path(path)
-                        src._upd_count()
+            if any_added:
+                self._upd_count()
+            if not copy_mode and src is not None and src is not self:
+                src._upd_count()
             e.acceptProposedAction()
             return
         # drop externo (arquivo/pasta)
@@ -4675,8 +4685,23 @@ class PlaylistPanel(QWidget):
         self._model.load_paths(paths, names, missing)
 
     def _ctx(self, pos):
-        idx  = self._list.indexAt(pos)
-        path = self._model.path_at(idx.row()) if idx.isValid() else None
+        from PyQt6.QtCore import QItemSelectionModel
+        idx = self._list.indexAt(pos)
+        sel_model = self._list.selectionModel()
+        sel_rows = sorted({i.row() for i in sel_model.selectedRows()})
+        if idx.isValid() and idx.row() not in sel_rows:
+            # clique direito fora da seleção atual — igual gerenciador de
+            # arquivos: passa a selecionar só o item clicado
+            sel_model.clearSelection()
+            sel_model.select(idx, QItemSelectionModel.SelectionFlag.Select
+                              | QItemSelectionModel.SelectionFlag.Rows)
+            self._list.setCurrentIndex(idx)
+            sel_rows = [idx.row()]
+
+        sel_paths = [p for p in (self._model.path_at(r) for r in sel_rows) if p]
+        multi = len(sel_paths) > 1
+        path  = sel_paths[0] if sel_paths and not multi else None
+
         menu = QMenu(self)
         menu.setStyleSheet(f"""
             QMenu{{background:{C['panel2']};border:1px solid {C['border2']};
@@ -4685,6 +4710,71 @@ class PlaylistPanel(QWidget):
             QMenu::item:selected{{background:{C['sel']};color:#ffffff;}}
             QMenu::item:disabled{{color:{C['text_dim']};}}
         """)
+        if multi:
+            _sub_style = f"""
+                QMenu{{background:{C['panel2']};border:1px solid {C['border2']};
+                       color:{C['text']};padding:4px;}}
+                QMenu::item{{padding:6px 18px;border-radius:3px;font-size:13px;}}
+                QMenu::item:selected{{background:{C['sel']};color:#ffffff;}}
+                QMenu::item:disabled{{color:{C['text_dim']};}}
+            """
+            n = len(sel_paths)
+            m_send = menu.addMenu(f'➤  Enviar para  ({n} músicas)')
+            m_send.setStyleSheet(_sub_style)
+            send_actions: list[tuple] = []
+            for pid, panel in _PANEL_REGISTRY.items():
+                if panel is self:
+                    continue
+                act = m_send.addAction(panel._name)
+                act.setEnabled(any(p not in panel._model._path_set for p in sel_paths))
+                send_actions.append((act, panel))
+
+            m_copy = menu.addMenu(f'⧉  Copiar para  ({n} músicas)')
+            m_copy.setStyleSheet(_sub_style)
+            copy_actions: list[tuple] = []
+            for pid, panel in _PANEL_REGISTRY.items():
+                if panel is self:
+                    continue
+                act = m_copy.addAction(panel._name)
+                act.setEnabled(any(p not in panel._model._path_set for p in sel_paths))
+                copy_actions.append((act, panel))
+
+            menu.addSeparator()
+            a_remove = menu.addAction(f'✕  Remover da lista  ({n} músicas)')
+            action = menu.exec(self._list.mapToGlobal(pos))
+            if action == a_remove:
+                for r in sorted(sel_rows, reverse=True):
+                    self._model.remove_row(r)
+                self._upd_count()
+            else:
+                for act, dest_panel in send_actions:
+                    if action == act:
+                        moved = False
+                        for p in sel_paths:
+                            if p in dest_panel._model._path_set:
+                                continue
+                            name = self._model._names.get(p, '')
+                            if dest_panel._model.add_path(p, name):
+                                self._model.remove_path(p)
+                                moved = True
+                        if moved:
+                            dest_panel._upd_count()
+                            self._upd_count()
+                        break
+                for act, dest_panel in copy_actions:
+                    if action == act:
+                        copied = False
+                        for p in sel_paths:
+                            if p in dest_panel._model._path_set:
+                                continue
+                            name = self._model._names.get(p, '')
+                            if dest_panel._model.add_path(p, name):
+                                copied = True
+                        if copied:
+                            dest_panel._upd_count()
+                        break
+            return
+
         if path:
             a_play   = menu.addAction('▶  Reproduzir')
             a_cue    = menu.addAction('CUE')
