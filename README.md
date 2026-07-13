@@ -12,20 +12,20 @@ Player de playlists para DJs com múltiplos painéis, sonoplastia, VU meters, CU
 
 | Sistema | Arquivo |
 |---------|---------|
-| Windows | `DJMixPlayer-v1.2.1-windows.zip` |
+| Windows | `DJMixPlayer_Setup_v1.2.1.exe` |
 | Linux (Debian/Ubuntu) | `djmixplayer_1.2.1_amd64.deb` |
 
 ---
 
 ### Instalação Windows
 
-Extraia o ZIP `DJMixPlayer-v1.2.1-windows.zip` e execute `DJMixPlayer.exe` — não é necessário instalar Python.
+Execute `DJMixPlayer_Setup_v1.2.1.exe` e siga o assistente — não é necessário instalar Python.
 
-> Extraia o ZIP em qualquer pasta e execute `DJMixPlayer.exe` diretamente.
+> O instalador fecha automaticamente o DJ Mix Player se estiver aberto e remove versões anteriores antes de instalar.
 
 ### Atualização Windows
 
-Extraia o novo ZIP substituindo a pasta anterior.
+Basta executar o novo instalador — ele desinstala a versão anterior automaticamente.
 
 ---
 
