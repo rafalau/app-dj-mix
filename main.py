@@ -3834,7 +3834,7 @@ class SongDelegate(QStyledItemDelegate):
             painter.setFont(font)
             right_pad = 50 if has_cues else 4
             painter.drawText(
-                option.rect.adjusted(x0 + tri_w + 2, 0, -right_pad, 0),
+                option.rect.adjusted(5 + tri_w + 1, 0, -right_pad, 0),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                 index.data(Qt.ItemDataRole.DisplayRole) or ''
             )
