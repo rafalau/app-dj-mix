@@ -1329,8 +1329,17 @@ def get_cover_pixmap(path: str, size: int = 78) -> 'QPixmap | None':
         pix = QPixmap()
         if not pix.loadFromData(data):
             return None
-        return pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                           Qt.TransformationMode.SmoothTransformation)
+        pix = pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                          Qt.TransformationMode.SmoothTransformation)
+        # KeepAspectRatioByExpanding cobre o quadrado mas não corta o excesso —
+        # uma thumbnail 16:9 do YouTube vira algo tipo 138x78, não 78x78. Sem
+        # cortar pro quadrado exato, o QLabel (setScaledContents) estica a
+        # imagem pra caber, distorcendo.
+        if pix.width() != size or pix.height() != size:
+            x = max(0, (pix.width() - size) // 2)
+            y = max(0, (pix.height() - size) // 2)
+            pix = pix.copy(x, y, size, size)
+        return pix
     except Exception:
         return None
 
