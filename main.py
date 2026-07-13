@@ -8460,8 +8460,8 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         menu.setStyleSheet(f"""
             QMenu{{background:{C['panel2']};border:1px solid {C['border2']};
-                   color:{C['text']};padding:4px;}}
-            QMenu::item{{padding:6px 18px;border-radius:3px;}}
+                   color:{C['text']};padding:4px;font-size:14px;}}
+            QMenu::item{{padding:8px 22px;border-radius:3px;}}
             QMenu::item:selected{{background:{C['sel']};color:#ffffff;}}
         """)
         current_path = self._play_deck_engine.get_slot(abs_idx)
