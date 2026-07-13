@@ -867,6 +867,11 @@ class Database:
         key   TEXT PRIMARY KEY,
         value TEXT
     );
+    CREATE TABLE IF NOT EXISTS artist_cache (
+        path   TEXT PRIMARY KEY,
+        artist TEXT NOT NULL DEFAULT '',
+        mtime  REAL DEFAULT 0
+    );
     """
 
     def __init__(self):
@@ -964,6 +969,23 @@ class Database:
     def get_all_paths(self) -> list[str]:
         rows = self._conn.execute("SELECT path FROM tracks").fetchall()
         return [r[0] for r in rows]
+
+    # ── cache de artista (metadados) ────────────────────────────────────────
+    def get_artist_cache(self) -> dict[str, tuple[str, float]]:
+        """Return {path: (artist, mtime)} — usado pra não reler os arquivos
+        do zero a cada execução do app."""
+        rows = self._conn.execute("SELECT path, artist, mtime FROM artist_cache").fetchall()
+        return {r[0]: (r[1], r[2]) for r in rows}
+
+    def save_artist_cache(self, entries: list[tuple[str, str, float]]) -> None:
+        """entries: lista de (path, artist, mtime). Upsert em lote."""
+        if not entries:
+            return
+        self._conn.executemany(
+            "INSERT INTO artist_cache(path, artist, mtime) VALUES(?,?,?) "
+            "ON CONFLICT(path) DO UPDATE SET artist=excluded.artist, mtime=excluded.mtime",
+            entries)
+        self._conn.commit()
 
     # ── settings ───────────────────────────────────────────────────────────
     def get_settings(self) -> dict[str, str]:
@@ -1289,6 +1311,15 @@ def get_duration(path: str) -> str:
     return '--:--'
 
 
+def _fmt_mmssms(secs: float) -> str:
+    """'mm:ss.mmm' — usado no tempo decorrido/restante do player."""
+    total_ms = max(0, int(round(secs * 1000)))
+    ms = total_ms % 1000
+    total_s = total_ms // 1000
+    m, s = divmod(total_s, 60)
+    return f"{m:02d}:{s:02d}.{ms:03d}"
+
+
 def get_cover_pixmap(path: str, size: int = 78) -> 'QPixmap | None':
     """Extrai a capa embutida nos metadados do arquivo (ID3 APIC, FLAC picture,
     MP4 covr, Vorbis metadata_block_picture), já redimensionada. None se não achar."""
@@ -1428,6 +1459,45 @@ def display_name(path: str) -> str:
     return name.upper()
 
 
+_ARTIST_CACHE: dict[str, str] = {}
+_ARTIST_CACHE_PRIMED = False
+
+
+def _prime_artist_cache() -> None:
+    """Carrega o cache de artistas salvo no banco (uma vez por execução), pra
+    não precisar reler os arquivos do zero a cada vez que o app abre."""
+    global _ARTIST_CACHE_PRIMED
+    if _ARTIST_CACHE_PRIMED:
+        return
+    _ARTIST_CACHE_PRIMED = True
+    try:
+        for path, (artist, mtime) in DB.get_artist_cache().items():
+            if _file_mtime(path) == mtime:
+                _ARTIST_CACHE[path] = artist
+    except Exception:
+        pass
+
+
+def get_artist(path: str) -> str:
+    """Artista dos metadados (cacheado em memória + banco — filtro/busca
+    chamam isso a cada tecla digitada / arquivo escaneado, então não dá pra
+    reler o arquivo toda vez nem repetir isso a cada execução do app)."""
+    _prime_artist_cache()
+    cached = _ARTIST_CACHE.get(path)
+    if cached is not None:
+        return cached
+    artist = ''
+    if HAS_MUTAGEN:
+        try:
+            f = MutagenFile(path, easy=True)
+            if f:
+                artist = (f.get('artist', [''])[0] or '').strip()
+        except Exception:
+            pass
+    _ARTIST_CACHE[path] = artist
+    return artist
+
+
 def _file_mtime(path: str) -> float:
     try:
         return os.path.getmtime(path)
@@ -1539,9 +1609,16 @@ def _prune_sfx_cache() -> None:
         pass
 
 
+_APOSTROPHES = str.maketrans('', '', "'’‘`´")
+
+
 def _normalize(s: str) -> str:
-    """Remove acentos e converte para minúsculas — busca tolerante a acentuação."""
-    return unicodedata.normalize('NFD', s).encode('ascii', 'ignore').decode('ascii').lower()
+    """Remove acentos, apóstrofos/aspas e converte para minúsculas — busca
+    tolerante a acentuação e independe de "Don't" vs "Dont" vs "Don’t"
+    (apóstrofo reto e curvo normalizavam diferente antes: o reto é ASCII e
+    sobrevivia ao encode, o curvo não tem decomposição e sumia sozinho)."""
+    folded = unicodedata.normalize('NFD', s).encode('ascii', 'ignore').decode('ascii').lower()
+    return folded.translate(_APOSTROPHES)
 
 
 # ── Auto-Cue ─────────────────────────────────────────────────────────────────
@@ -1794,12 +1871,12 @@ class AudioEngine(QObject):
     def set_volume(self, v: float):
         self._volume = max(0.0, min(1.0, v))
 
-    def pos_seconds(self) -> int:
+    def pos_seconds(self) -> float:
         if self._duration == 0 or self._data is None:
-            return 0
+            return 0.0
         with self._lock:
             cursor = self._cursor
-        return int(cursor / self._samplerate)
+        return cursor / self._samplerate
 
     @property
     def state(self): return self._state
@@ -4754,7 +4831,11 @@ class PlaylistPanel(QWidget):
         for i in range(self._model.rowCount()):
             path = self._model.path_at(i) or ''
             name = self._model.name_at(i) or ''
-            hidden = bool(q_n) and q_n not in _normalize(name) and q_n not in _normalize(Path(path).name)
+            hidden = bool(q_n) and (
+                q_n not in _normalize(name)
+                and q_n not in _normalize(Path(path).name)
+                and q_n not in _normalize(get_artist(path))
+            )
             self._list.setRowHidden(i, hidden)
 
     def set_playing(self, path: str | None) -> None:
@@ -5227,17 +5308,18 @@ class TransportBar(QWidget):
         btn_row.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
         # Tempo à esquerda dos botões
-        self._elapsed = QLabel('00:00')
+        self._elapsed = QLabel('00:00.000')
         elapsed_clr = self._ac[0] if self._ac else C['text']
         self._elapsed.setStyleSheet(
             f"color:{elapsed_clr};font-family:'Courier New',Courier;"
-            f"font-size:20px;font-weight:bold;letter-spacing:3px;"
+            f"font-size:18px;font-weight:bold;letter-spacing:1px;"
         )
-        self._total = QLabel('00:00')
+        self._total = QLabel('-00:00.000')
         self._total.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        remaining_clr = self._ac[1] if self._ac else C['accent_lt']
         self._total.setStyleSheet(
-            f"color:{C['text_dim']};font-family:'Courier New',Courier;"
-            f"font-size:13px;letter-spacing:1px;"
+            f"color:{remaining_clr};font-family:'Courier New',Courier;"
+            f"font-size:14px;font-weight:bold;letter-spacing:1px;"
         )
         time_col = QVBoxLayout()
         time_col.setSpacing(0)
@@ -5310,15 +5392,14 @@ class TransportBar(QWidget):
         else:
             self._cover.setPixmap(get_cover_placeholder(self.COVER_SIZE))
 
-    def set_pos(self, frac: float, elapsed: int):
+    def set_pos(self, frac: float, elapsed: float):
         self._seek.set_pos(frac)
-        m, s = elapsed // 60, elapsed % 60
-        self._elapsed.setText(f"{m:02d}:{s:02d}")
+        self._elapsed.setText(_fmt_mmssms(elapsed))
+        self._total.setText(f"-{_fmt_mmssms(max(0.0, self._dur - elapsed))}")
 
     def set_duration(self, secs: int):
         self._dur = secs
-        m, s = secs // 60, secs % 60
-        self._total.setText(f"{m:02d}:{s:02d}")
+        self._total.setText(f"-{_fmt_mmssms(secs)}")
 
     def set_state(self, state: str):
         self._state = state
@@ -5328,7 +5409,8 @@ class TransportBar(QWidget):
             self._btn_playpause.set_icon('play')
         if state == 'stopped':
             self._seek.set_pos(0.0)
-            self._elapsed.setText('00:00')
+            self._elapsed.setText(_fmt_mmssms(0.0))
+            self._total.setText(f"-{_fmt_mmssms(self._dur)}")
 
 
 class SFXEngine:
@@ -5440,6 +5522,7 @@ class MusicSearchDialog(QDialog):
         self._all_files: list[str] = []
         self._all_entries: list[tuple[str, str, str]] = []  # (path, display, search_key)
         self._scan_result: list | None = None   # preenchido pela thread, lido pelo timer
+        self._scan_progress: tuple[int, int] = (0, 0)   # (feitos, total) — idem
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 18)
@@ -5491,6 +5574,16 @@ class MusicSearchDialog(QDialog):
         self._status_lbl.setStyleSheet(f"color:{C['text_dim']};font-size:10px;")
         root.addWidget(self._status_lbl)
 
+        self._progress_bar = QProgressBar()
+        self._progress_bar.setFixedHeight(6)
+        self._progress_bar.setTextVisible(False)
+        self._progress_bar.setStyleSheet(f"""
+            QProgressBar{{background:{C['panel']};border:none;border-radius:3px;}}
+            QProgressBar::chunk{{background:{C['accent_lt']};border-radius:3px;}}
+        """)
+        self._progress_bar.setVisible(False)
+        root.addWidget(self._progress_bar)
+
         self._list = QListWidget()
         self._list.setStyleSheet(f"""
             QListWidget{{
@@ -5537,7 +5630,10 @@ class MusicSearchDialog(QDialog):
 
     def _start_scan(self, folder: str):
         self._scan_result = None
+        self._scan_progress = (0, 0)
         self._status_lbl.setText('Buscando arquivos...')
+        self._progress_bar.setRange(0, 0)   # indeterminada até saber o total
+        self._progress_bar.setVisible(True)
         self._list.clear()
 
         def _scan():
@@ -5557,31 +5653,59 @@ class MusicSearchDialog(QDialog):
                 results.sort(key=lambda x: Path(x).name.lower())
             except Exception:
                 pass
-            self._scan_result = results   # escrita atômica, lida pelo timer
+
+            # Monta as chaves de busca aqui (thread em segundo plano) — ler o
+            # artista dos metadados é I/O de disco por arquivo; fazer isso na
+            # thread principal (como estava) trava a UI enquanto lê milhares
+            # de arquivos, especialmente em HD. Reporta progresso real (feito/
+            # total) pra tela não parecer travada nesse meio tempo.
+            db_names: dict[str, str] = {}
+            try:
+                db_names = DB.get_track_names()
+            except Exception:
+                pass
+
+            total = len(results)
+            self._scan_progress = (0, total)
+            entries = []
+            artist_batch: list[tuple[str, str, float]] = []
+            for i, p in enumerate(results):
+                cached = db_names.get(p, '')
+                disp   = cached if cached else Path(p).stem.upper()
+                artist = get_artist(p)
+                key    = _normalize(disp + ' ' + Path(p).name + ' ' + artist)
+                entries.append((p, disp, key))
+                artist_batch.append((p, artist, _file_mtime(p)))
+                if i % 20 == 0 or i == total - 1:
+                    self._scan_progress = (i + 1, total)
+
+            # Salva no banco pra próxima execução do app não precisar reler
+            # os metadados de arquivos já vistos (só grava uma vez, em lote).
+            try:
+                DB.save_artist_cache(artist_batch)
+            except Exception:
+                pass
+
+            self._scan_result = (results, entries)   # escrita atômica, lida pelo timer
 
         threading.Thread(target=_scan, daemon=True).start()
         self._poll_timer.start()
 
     def _check_scan(self):
+        done, total = self._scan_progress
+        if total > 0:
+            if self._progress_bar.maximum() != total:
+                self._progress_bar.setRange(0, total)
+            self._progress_bar.setValue(done)
+            self._status_lbl.setText(f'Lendo metadados... {done}/{total}')
+
         if self._scan_result is None:
             return
         self._poll_timer.stop()
-        paths = self._scan_result
+        self._progress_bar.setVisible(False)
+        paths, entries = self._scan_result
         self._scan_result = None
         self._all_files = paths
-
-        db_names: dict[str, str] = {}
-        try:
-            db_names = DB.get_track_names()
-        except Exception:
-            pass
-
-        entries = []
-        for p in paths:
-            cached = db_names.get(p, '')
-            disp   = cached if cached else Path(p).stem.upper()
-            key    = _normalize(disp + ' ' + Path(p).name)
-            entries.append((p, disp, key))
         self._all_entries = entries
 
         n = len(paths)
@@ -5839,6 +5963,7 @@ class ShortcutsDialog(QDialog):
             ('Ctrl+Alt+2',      'Focar playlist 12'),
             ('↑  ↓',            'Navegar nas músicas'),
             ('Digitar',         'Filtrar músicas da playlist ativa'),
+            ('Esc',             'Limpar filtro da playlist ativa'),
         ]),
         ('ABAS', [
             ('Alt+1 – Alt+8',   'Mudar para aba 1–8'),
@@ -7546,7 +7671,15 @@ class MainWindow(QMainWindow):
                 cur = self._transport_stack.currentIndex()
                 self._switch_player_tab(1 - cur)
                 return True
-                return True
+
+            # Esc → limpa o filtro da playlist ativa (funciona mesmo com o
+            # foco já no campo de filtro, por isso vem antes do early-return
+            # de QLineEdit logo abaixo)
+            if not ctrl and not alt and not shift and key == Qt.Key.Key_Escape:
+                if self._active_panel is not None and self._active_panel._filter_edit.text():
+                    self._active_panel._filter_edit.clear()
+                    self._active_panel._list.setFocus()
+                    return True
 
             focused = QApplication.focusWidget()
             if isinstance(focused, QLineEdit):
