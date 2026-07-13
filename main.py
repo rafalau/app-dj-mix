@@ -38,7 +38,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal, QObject, QMimeData, QUrl, QPointF, QRectF, QSize, QPoint, QAbstractListModel, QModelIndex
 from PyQt6.QtGui import (QPainter, QColor, QLinearGradient, QRadialGradient, QFont,
                          QDragEnterEvent, QDropEvent, QPolygonF, QFontDatabase,
-                         QPixmap, QIcon, QPen, QShortcut, QKeySequence, QCursor)
+                         QPixmap, QIcon, QPen, QShortcut, QKeySequence, QCursor, QImage)
 
 # ── Optional backends ─────────────────────────────────────────────────────────
 try:
@@ -1282,6 +1282,98 @@ def get_duration(path: str) -> str:
     except Exception:
         pass
     return '--:--'
+
+
+def get_cover_pixmap(path: str, size: int = 78) -> 'QPixmap | None':
+    """Extrai a capa embutida nos metadados do arquivo (ID3 APIC, FLAC picture,
+    MP4 covr, Vorbis metadata_block_picture), já redimensionada. None se não achar."""
+    if not HAS_MUTAGEN:
+        return None
+    data = None
+    ext = Path(path).suffix.lower()
+    try:
+        if ext in ('.mp3', '.wav', '.mp2'):
+            from mutagen.id3 import ID3
+            apics = ID3(path).getall('APIC')
+            if apics:
+                data = apics[0].data
+        elif ext == '.flac':
+            from mutagen.flac import FLAC
+            pics = FLAC(path).pictures
+            if pics:
+                data = pics[0].data
+        elif ext in ('.m4a', '.mp4', '.aac'):
+            from mutagen.mp4 import MP4
+            tags = MP4(path).tags
+            covr = tags.get('covr') if tags else None
+            if covr:
+                data = bytes(covr[0])
+        elif ext in ('.ogg', '.opus'):
+            import base64
+            from mutagen.flac import Picture
+            f = MutagenFile(path)
+            b64 = f.get('metadata_block_picture', [None])[0] if f else None
+            if b64:
+                data = Picture(base64.b64decode(b64)).data
+    except Exception:
+        return None
+
+    if not data:
+        return None
+    try:
+        pix = QPixmap()
+        if not pix.loadFromData(data):
+            return None
+        return pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                           Qt.TransformationMode.SmoothTransformation)
+    except Exception:
+        return None
+
+
+_COVER_PLACEHOLDER_CACHE: dict[int, QPixmap] = {}
+
+
+def get_cover_placeholder(size: int) -> QPixmap:
+    """Ícone do app em transparência, usado quando a música não tem capa embutida."""
+    cached = _COVER_PLACEHOLDER_CACHE.get(size)
+    if cached is not None:
+        return cached
+
+    canvas = QPixmap(size, size)
+    canvas.fill(Qt.GlobalColor.transparent)
+
+    _base_path = Path(sys._MEIPASS) if hasattr(sys, '_MEIPASS') else Path(__file__).parent
+    icon_path = None
+    for _name in ('icon_256.png', 'icon_256.ico', 'icon.png', 'icon.ico'):
+        _p = _base_path / 'assets' / _name
+        if _p.exists():
+            icon_path = _p
+            break
+
+    if icon_path is not None:
+        src = QPixmap(str(icon_path)).scaled(
+            int(size * 0.7), int(size * 0.7),
+            Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+
+        # tons de cinza preservando a transparência: desatura numa cópia opaca
+        # e depois recorta pelo alpha original via composição DestinationIn
+        src_img = src.toImage().convertToFormat(QImage.Format.Format_ARGB32)
+        gray_img = src_img.convertToFormat(QImage.Format.Format_Grayscale8) \
+                           .convertToFormat(QImage.Format.Format_ARGB32)
+        gp = QPainter(gray_img)
+        gp.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        gp.drawImage(0, 0, src_img)
+        gp.end()
+        src = QPixmap.fromImage(gray_img)
+
+        p = QPainter(canvas)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setOpacity(0.16)
+        p.drawPixmap((size - src.width()) // 2, (size - src.height()) // 2, src)
+        p.end()
+
+    _COVER_PLACEHOLDER_CACHE[size] = canvas
+    return canvas
 
 
 def display_name(path: str) -> str:
@@ -5055,6 +5147,8 @@ class CueButton(QAbstractButton):
 
 # ── Transport Bar ─────────────────────────────────────────────────────────────
 class TransportBar(QWidget):
+    COVER_SIZE = 78
+
     sig_play   = pyqtSignal()
     sig_pause  = pyqtSignal()
     sig_stop   = pyqtSignal()
@@ -5071,9 +5165,25 @@ class TransportBar(QWidget):
         self._build()
 
     def _build(self):
-        root = QVBoxLayout(self)
-        root.setContentsMargins(16, 2, 16, 2)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(16, 2, 16, 2)
+        outer.setSpacing(10)
+
+        # ── Capa do álbum (se os metadados tiverem uma embutida) ─────────
+        self._cover = QLabel()
+        self._cover.setFixedSize(self.COVER_SIZE, self.COVER_SIZE)
+        self._cover.setScaledContents(True)
+        self._cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._cover.setStyleSheet(
+            f"background:{C['panel']};border:1px solid {C['border2']};border-radius:6px;"
+        )
+        self._cover.setPixmap(get_cover_placeholder(self.COVER_SIZE))
+        outer.addWidget(self._cover, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        root = QVBoxLayout()
+        root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(1)
+        outer.addLayout(root, 1)
 
         # ── Linha 1: tempo (esq) | nome da música (centro) ──────────────
         top_row = QHBoxLayout()
@@ -5179,6 +5289,12 @@ class TransportBar(QWidget):
         elided  = metrics.elidedText(name, Qt.TextElideMode.ElideMiddle, 400)
         self._title.setText(elided)
         self._title.setToolTip(name)
+
+    def set_cover(self, pixmap: 'QPixmap | None'):
+        if pixmap is not None and not pixmap.isNull():
+            self._cover.setPixmap(pixmap)
+        else:
+            self._cover.setPixmap(get_cover_placeholder(self.COVER_SIZE))
 
     def set_pos(self, frac: float, elapsed: int):
         self._seek.set_pos(frac)
@@ -6848,6 +6964,7 @@ class MainWindow(QMainWindow):
         self._cue_device:   str = ''
         self._music_folder: str = ''
         self._search_dlg: MusicSearchDialog | None = None
+        self._download_dlg = None
         self._focused: str | None = None        # song with keyboard/mouse focus
         self._active_panel: 'PlaylistPanel | None' = None  # último painel clicado
         self._sfx_engine      = SFXEngine()
@@ -7171,6 +7288,16 @@ class MainWindow(QMainWindow):
         btn_shortcuts.setStyleSheet(_small_btn_style)
         btn_shortcuts.clicked.connect(lambda: ShortcutsDialog(self).exec())
         sl.addWidget(btn_shortcuts)
+
+        sl.addSpacing(4)
+
+        btn_download = QPushButton('BAIXAR\nMÚSICA')
+        btn_download.setFixedSize(52, 36)
+        btn_download.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_download.setStyleSheet(_small_btn_style)
+        btn_download.setToolTip('Baixar músicas/playlists do Spotify')
+        btn_download.clicked.connect(self._open_download_dialog)
+        sl.addWidget(btn_download)
 
         self._update_tab_btns(0)
         cl.addWidget(sidebar)
@@ -7594,6 +7721,7 @@ class MainWindow(QMainWindow):
             self._pending_cue  = lambda: self._apply_cue(path, idx, frac)
             name = display_name(path)
             self._transport.set_song(name)
+            self._transport.set_cover(get_cover_pixmap(path))
             for pg in self._pages:
                 pg.set_playing(path)
             self._engine.load(path)
@@ -7765,6 +7893,7 @@ class MainWindow(QMainWindow):
 
         name = display_name(path)
         self._transport.set_song(name)
+        self._transport.set_cover(get_cover_pixmap(path))
         for pg in self._pages:
             pg.set_playing(path)
         self._refresh_cue_buttons()
@@ -7890,6 +8019,7 @@ class MainWindow(QMainWindow):
         self._pre_load_play = True
         name = display_name(path)
         self._pre_transport.set_song(name)
+        self._pre_transport.set_cover(get_cover_pixmap(path))
         self._pre_engine.stop()
         self._pre_engine.load(path)
         self._switch_player_tab(1)
@@ -7913,6 +8043,7 @@ class MainWindow(QMainWindow):
         self._pre_engine.stop()
         self._pre_current = None
         self._pre_transport.set_song('Nenhuma música selecionada')
+        self._pre_transport.set_cover(None)
 
     def _pre_prev(self):
         pass
@@ -8444,6 +8575,17 @@ class MainWindow(QMainWindow):
         if prev is not None:
             self._sfx_refresh_btn(prev)
         self._duck_release('sfx')
+
+    def _open_download_dialog(self):
+        from spotify_download import SpotifyDownloadDialog
+        if self._download_dlg is None:
+            self._download_dlg = SpotifyDownloadDialog(self._music_folder, colors=C, parent=self)
+        else:
+            self._download_dlg.set_default_folder(self._music_folder)
+            self._download_dlg.apply_colors(C)
+        self._download_dlg.show()
+        self._download_dlg.raise_()
+        self._download_dlg.activateWindow()
 
     def _refresh_search_btn(self):
         has_folder = bool(self._music_folder and Path(self._music_folder).is_dir())
