@@ -3936,16 +3936,19 @@ class PlaylistModel(QAbstractListModel):
     def mimeData(self, indexes) -> QMimeData:
         mime = QMimeData()
         items = []
+        rows: list[int] = []
         seen_rows: set[int] = set()
-        for idx in indexes:
+        for idx in sorted(indexes, key=lambda i: i.row()):
             if idx.isValid() and idx.row() not in seen_rows:
                 seen_rows.add(idx.row())
                 path = self.path_at(idx.row())
                 if path:
                     items.append({'path': path, 'name': self._names.get(path, '')})
+                    rows.append(idx.row())
         if items:
             import json as _json
-            payload = _json.dumps({'items': items, 'panel_id': self._panel_id}).encode()
+            payload = _json.dumps(
+                {'items': items, 'rows': rows, 'panel_id': self._panel_id}).encode()
             mime.setData(self._DRAG_MIME, payload)
         return mime
 
@@ -3999,6 +4002,24 @@ class PlaylistModel(QAbstractListModel):
             self._names[path] = name
         self.endInsertRows()
         return True
+
+    def move_rows(self, rows: list[int], insert_before: int) -> None:
+        """Move múltiplas linhas para antes de insert_before."""
+        rows = sorted(set(rows))
+        n = len(self._paths)
+        rows = [r for r in rows if 0 <= r < n]
+        if not rows:
+            return
+        paths_to_move = [self._paths[r] for r in rows]
+        # quantas linhas movidas estão antes do ponto de inserção
+        rows_before = sum(1 for r in rows if r < insert_before)
+        actual_insert = max(0, insert_before - rows_before)
+        self.beginResetModel()
+        for r in reversed(rows):
+            self._paths.pop(r)
+        for i, path in enumerate(paths_to_move):
+            self._paths.insert(actual_insert + i, path)
+        self.endResetModel()
 
     def move_row(self, from_row: int, to_row: int) -> None:
         if from_row == to_row or from_row < 0 or to_row < 0:
@@ -4449,6 +4470,21 @@ class PlaylistPanel(QWidget):
         self._list.keyPressEvent = self._list_key_press
         layout.addWidget(self._list)
 
+        # ── drop indicator (linha azul entre itens) ───────────────────────
+        from PyQt6.QtWidgets import QFrame as _QFrame
+        self._drop_line = _QFrame(self._list.viewport())
+        self._drop_line.setFixedHeight(2)
+        self._drop_line.setStyleSheet("background:#4488ff;border:none;")
+        self._drop_line.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._drop_line.hide()
+
+        # ── auto-scroll durante drag ──────────────────────────────────────
+        self._scroll_timer = QTimer(self)
+        self._scroll_timer.setInterval(40)
+        self._scroll_dir   = 0
+        self._scroll_speed = 0
+        self._scroll_timer.timeout.connect(self._do_drag_scroll)
+
     def _apply_hdr_btn_style(self, btn: QPushButton) -> None:
         btn.setStyleSheet(
             f"QPushButton{{background:rgba(255,255,255,.12);color:{PLAYLIST_COLORS['header_text']};"
@@ -4517,31 +4553,97 @@ class PlaylistPanel(QWidget):
             QListView.keyPressEvent(self._list, event)
 
     # ── drag & drop ───────────────────────────────────────────────────────
+    # ── helpers drag ──────────────────────────────────────────────────────
+    def _local_drag_pt(self, e) -> 'QPoint':
+        """Ponto do evento convertido para coordenadas do viewport da lista."""
+        return e.position().toPoint() - self._list.pos()
+
+    def _drop_row_at(self, local_pt) -> int:
+        """Linha de inserção (insert-before) para um ponto no viewport."""
+        idx = self._list.indexAt(local_pt)
+        if not idx.isValid():
+            return self._model.rowCount()
+        row  = idx.row()
+        rect = self._list.visualRect(idx)
+        return row + 1 if local_pt.y() > rect.top() + rect.height() / 2 else row
+
+    def _show_drop_indicator(self, insert_row: int):
+        n   = self._model.rowCount()
+        vp  = self._list.viewport()
+        if n == 0:
+            self._drop_line.hide()
+            return
+        if insert_row >= n:
+            rect = self._list.visualRect(self._model.index(n - 1, 0))
+            y = rect.bottom()
+        else:
+            rect = self._list.visualRect(self._model.index(insert_row, 0))
+            y = rect.top()
+        self._drop_line.setGeometry(0, y - 1, vp.width(), 2)
+        self._drop_line.show()
+        self._drop_line.raise_()
+
+    def _hide_drop_indicator(self):
+        self._drop_line.hide()
+        self._scroll_timer.stop()
+        self._scroll_dir = 0
+
+    def _do_drag_scroll(self):
+        bar = self._list.verticalScrollBar()
+        bar.setValue(bar.value() + self._scroll_dir * self._scroll_speed)
+
+    def _update_drag_scroll(self, local_y: int):
+        ZONE = 40
+        vp_h = self._list.viewport().height()
+        if local_y < ZONE:
+            self._scroll_dir   = -1
+            self._scroll_speed = max(1, int((ZONE - local_y) / 6))
+        elif local_y > vp_h - ZONE:
+            self._scroll_dir   = 1
+            self._scroll_speed = max(1, int((local_y - (vp_h - ZONE)) / 6))
+        else:
+            self._scroll_dir = 0
+            self._scroll_timer.stop()
+            return
+        if not self._scroll_timer.isActive():
+            self._scroll_timer.start()
+
     def dragEnterEvent(self, e: QDragEnterEvent):
         if (e.mimeData().hasFormat('application/x-djmix-track')
                 or e.mimeData().hasUrls()):
             e.acceptProposedAction()
 
     def dragMoveEvent(self, e):
-        if (e.mimeData().hasFormat('application/x-djmix-track')
-                or e.mimeData().hasUrls()):
+        if e.mimeData().hasFormat('application/x-djmix-track') or e.mimeData().hasUrls():
             e.acceptProposedAction()
+            local_pt = self._local_drag_pt(e)
+            self._show_drop_indicator(self._drop_row_at(local_pt))
+            self._update_drag_scroll(local_pt.y())
+
+    def dragLeaveEvent(self, e):
+        self._hide_drop_indicator()
 
     def dropEvent(self, e: QDropEvent):
+        self._hide_drop_indicator()
         import json as _json
         if e.mimeData().hasFormat('application/x-djmix-track'):
             try:
                 data   = _json.loads(bytes(e.mimeData().data('application/x-djmix-track')))
                 items  = data.get('items', [])
+                src_rows = data.get('rows', [])
                 src_id = data.get('panel_id', 0)
             except Exception:
                 e.ignore(); return
-            # determina posição de inserção pelo ponto do drop
-            drop_pt  = e.position().toPoint() - self._list.pos()
-            drop_idx = self._list.indexAt(drop_pt)
-            insert_row = drop_idx.row() if drop_idx.isValid() else self._model.rowCount()
-            copy_mode = bool(e.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            local_pt   = self._local_drag_pt(e)
+            insert_row = self._drop_row_at(local_pt)
             src = _PANEL_REGISTRY.get(src_id)
+            # ── mesma playlist → reordenar ────────────────────────────────
+            if src is self and src_rows:
+                self._model.move_rows(src_rows, insert_row)
+                e.acceptProposedAction()
+                return
+            # ── outra playlist → mover/copiar ─────────────────────────────
+            copy_mode = bool(e.modifiers() & Qt.KeyboardModifier.ControlModifier)
             any_added = False
             for item in items:
                 path = item.get('path')
