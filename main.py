@@ -518,6 +518,7 @@ THEMES: dict[str, dict] = {
         },
     },
     'claro': {
+        'is_light': True,
         'ui': {
             'bg':          '#eef1f5',
             'panel':       '#ffffff',
@@ -741,7 +742,7 @@ def _apply_theme(name: str) -> None:
     t = THEMES.get(name, THEMES['dark'])
     C = t['ui']
     PLAYLIST_COLORS = dict(t['playlist'])
-    THEME_IS_LIGHT = t.get('is_light', name != 'dark')
+    THEME_IS_LIGHT = t.get('is_light', False)
     PRE_AC = t.get('pre_accent', ('#c05800', '#e06a00', '#8a3a00'))
     # cor derivada: playing item quando o mouse passa por cima
     PLAYLIST_COLORS['playing_hover_bg'] = _hex_lighten(PLAYLIST_COLORS['playing_bg'], 0.35)
@@ -756,6 +757,10 @@ def _rebuild_panel_ss() -> None:
     sel = pc['item_sel'];      txt = pc['item_text'];       hov = pc['item_hover']
     h_act = pc.get('header_active')  or _hex_emphasize(ba, 0.35)
     h_foc = pc.get('header_focused') or _hex_emphasize(bs, 0.28)
+    # Nos temas escuros a borda da playlist acompanha a cor do header (sempre
+    # iguais, inclusive se o header mudar de cor); no tema claro mantém o
+    # contorno de seleção de antes.
+    border_inactive = h if not THEME_IS_LIGHT else sel
     _fam  = ("font-family:'Roboto','DejaVu Sans','Arial',sans-serif;"
              "font-size:15px;font-weight:bold;outline:none;")
     def _sc(sbg: str, sh: str) -> str:
@@ -764,7 +769,7 @@ def _rebuild_panel_ss() -> None:
                 f"QScrollBar::handle:vertical:hover{{background:{_hex_emphasize(sh,.3)};}}"
                 "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}")
     _SS_PANEL['inactive'] = (
-        f"QListView{{background:{bn};border:1px solid {sel};border-top:none;"
+        f"QListView{{background:{bn};border:1px solid {border_inactive};border-top:none;"
         f"border-radius:0 0 3px 3px;color:{txt};{_fam}}}"
         "QListView::item{height:22px;padding-left:4px;border-bottom:1px solid rgba(255,255,255,.06);}"
         # cor do texto explícita — sem isso o Qt usa o branco padrão do tema do SO
