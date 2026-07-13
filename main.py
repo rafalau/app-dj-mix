@@ -6539,6 +6539,7 @@ class PlayDeckPanel(QWidget):
         for p in range(self._PAGES):
             pb = QPushButton(f'DECK {p + 1}')
             pb.setFixedHeight(30)
+            pb.setMinimumWidth(80)
             pb.setCheckable(True)
             pb.setChecked(p == 0)
             pb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -8480,9 +8481,7 @@ class MainWindow(QMainWindow):
         a_clr_col.setEnabled(has_color)
         menu.addSeparator()
         a_clear    = menu.addAction(f'✕  Limpar slot {slot_lbl}')
-        pos = btn.mapToGlobal(btn.rect().topLeft())
-        pos.setY(pos.y() - menu.sizeHint().height())
-        action = menu.exec(pos)
+        action = menu.exec(btn.mapToGlobal(btn.rect().topLeft()))
         if action == a_set:
             path, _ = QFileDialog.getOpenFileName(
                 self, f'Escolher som para slot {slot_lbl}',
@@ -8823,10 +8822,7 @@ class MainWindow(QMainWindow):
         a_clr_col.setEnabled(has_color)
         menu.addSeparator()
         a_clear    = menu.addAction(f'✕  Limpar slot {slot_lbl}')
-        # abre para cima (o slot fica perto do rodapé da tela) em vez de para baixo
-        pos = btn.mapToGlobal(btn.rect().topLeft())
-        pos.setY(pos.y() - menu.sizeHint().height())
-        action  = menu.exec(pos)
+        action  = menu.exec(btn.mapToGlobal(btn.rect().topLeft()))
         if action == a_set:
             path, _ = QFileDialog.getOpenFileName(
                 self, f'Escolher som para slot {slot_lbl}',
