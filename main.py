@@ -8481,7 +8481,10 @@ class MainWindow(QMainWindow):
         a_clr_col.setEnabled(has_color)
         menu.addSeparator()
         a_clear    = menu.addAction(f'✕  Limpar slot {slot_lbl}')
-        action = menu.exec(btn.mapToGlobal(btn.rect().topLeft()))
+        pos = btn.mapToGlobal(btn.rect().topLeft())
+        pos.setX(pos.x() + 10)
+        pos.setY(pos.y() + 10)
+        action = menu.exec(pos)
         if action == a_set:
             path, _ = QFileDialog.getOpenFileName(
                 self, f'Escolher som para slot {slot_lbl}',
