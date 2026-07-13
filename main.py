@@ -8463,6 +8463,7 @@ class MainWindow(QMainWindow):
                    color:{C['text']};padding:4px;font-size:14px;}}
             QMenu::item{{padding:8px 22px;border-radius:3px;}}
             QMenu::item:selected{{background:{C['sel']};color:#ffffff;}}
+            QMenu::item:disabled{{color:{C['text_dim']};opacity:0.5;}}
         """)
         current_path = self._play_deck_engine.get_slot(abs_idx)
         slot_lbl = str(abs_idx + 1)
@@ -8475,6 +8476,7 @@ class MainWindow(QMainWindow):
         a_rename   = menu.addAction('Renomear etiqueta...')
         a_rename.setEnabled(bool(current_path))
         a_color    = menu.addAction('Cor do botão...')
+        a_color.setEnabled(bool(current_path))
         a_clr_lbl  = menu.addAction('Limpar etiqueta')
         a_clr_lbl.setEnabled(has_label)
         a_clr_col  = menu.addAction('Limpar cor')
@@ -8808,6 +8810,7 @@ class MainWindow(QMainWindow):
                    color:{C['text']};padding:4px;}}
             QMenu::item{{padding:6px 18px;border-radius:3px;}}
             QMenu::item:selected{{background:{C['sel']};color:#ffffff;}}
+            QMenu::item:disabled{{color:{C['text_dim']};opacity:0.5;}}
         """)
         current_path = self._sfx_engine.get_slot(abs_idx)
         a_set      = menu.addAction(f'Escolher arquivo para slot {slot_lbl}')
@@ -8819,6 +8822,7 @@ class MainWindow(QMainWindow):
         a_rename   = menu.addAction('Renomear etiqueta...')
         a_rename.setEnabled(bool(current_path))
         a_color    = menu.addAction('Cor do botão...')
+        a_color.setEnabled(bool(current_path))
         a_clr_lbl  = menu.addAction('Limpar etiqueta')
         a_clr_lbl.setEnabled(has_label)
         a_clr_col  = menu.addAction('Limpar cor')
