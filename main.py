@@ -5508,6 +5508,7 @@ class MusicSearchDialog(QDialog):
     sig_deck = pyqtSignal(str, int)   # path, índice do slot Play Deck (0-127)
 
     MAX_RESULTS = 300
+    MAX_SCAN_FILES = 300000   # limite de segurança (ex: apontar sem querer pra unidade inteira)
 
     def __init__(self, music_folder: str, parent=None):
         super().__init__(parent)
@@ -5638,12 +5639,14 @@ class MusicSearchDialog(QDialog):
 
         def _scan():
             results = []
+            truncated = False
             try:
                 for p in Path(folder).rglob('*'):
                     try:
                         if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS:
                             results.append(str(p))
-                            if len(results) >= 20000:
+                            if len(results) >= self.MAX_SCAN_FILES:
+                                truncated = True
                                 break
                     except Exception:
                         continue
@@ -5686,7 +5689,7 @@ class MusicSearchDialog(QDialog):
             except Exception:
                 pass
 
-            self._scan_result = (results, entries)   # escrita atômica, lida pelo timer
+            self._scan_result = (results, entries, truncated)   # escrita atômica, lida pelo timer
 
         threading.Thread(target=_scan, daemon=True).start()
         self._poll_timer.start()
@@ -5703,7 +5706,7 @@ class MusicSearchDialog(QDialog):
             return
         self._poll_timer.stop()
         self._progress_bar.setVisible(False)
-        paths, entries = self._scan_result
+        paths, entries, truncated = self._scan_result
         self._scan_result = None
         self._all_files = paths
         self._all_entries = entries
@@ -5713,9 +5716,12 @@ class MusicSearchDialog(QDialog):
             self._status_lbl.setText('Nenhum arquivo de áudio encontrado nessa pasta.')
             self._btn_go.setEnabled(False)
         else:
-            self._status_lbl.setText(
-                f'{n} arquivo{"s" if n != 1 else ""} encontrado{"s" if n != 1 else ""}'
-                ' — digite e clique BUSCAR')
+            msg = (f'{n} arquivo{"s" if n != 1 else ""} encontrado{"s" if n != 1 else ""}'
+                   ' — digite e clique BUSCAR')
+            if truncated:
+                msg = (f'⚠ Limite de {self.MAX_SCAN_FILES} arquivos atingido — pode haver mais '
+                       'músicas na pasta que não foram listadas.')
+            self._status_lbl.setText(msg)
             self._btn_go.setEnabled(True)
             self._search_edit.setFocus()
 
