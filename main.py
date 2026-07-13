@@ -3811,13 +3811,30 @@ class SongDelegate(QStyledItemDelegate):
             mouseover = bool(option.state & QStyle.StateFlag.State_MouseOver)
             bg = PLAYLIST_COLORS['item_hover'] if mouseover else PLAYLIST_COLORS['playing_bg']
             painter.fillRect(option.rect, QColor(bg))
-            painter.setPen(QColor(PLAYLIST_COLORS['playing_text']))
+            fg_color = QColor(PLAYLIST_COLORS['playing_text'])
+            # triângulo ▶ à esquerda
+            tri_h = 10
+            tri_w = 8
+            cy = option.rect.center().y()
+            x0 = option.rect.left() + 5
+            from PyQt6.QtGui import QPolygon
+            tri = QPolygon([
+                QPoint(x0,           cy - tri_h // 2),
+                QPoint(x0,           cy + tri_h // 2),
+                QPoint(x0 + tri_w,   cy),
+            ])
+            painter.setRenderHint(painter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(fg_color)
+            painter.drawPolygon(tri)
+            # texto deslocado para dar espaço ao triângulo
+            painter.setPen(fg_color)
             font = option.font
             font.setBold(True)
             painter.setFont(font)
             right_pad = 50 if has_cues else 4
             painter.drawText(
-                option.rect.adjusted(8, 0, -right_pad, 0),
+                option.rect.adjusted(x0 + tri_w + 5, 0, -right_pad, 0),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                 index.data(Qt.ItemDataRole.DisplayRole) or ''
             )
@@ -6570,6 +6587,9 @@ class _SFXBtn(QPushButton):
         self.setAcceptDrops(True)
 
     def dragEnterEvent(self, ev):
+        if ev.mimeData().hasFormat('application/x-djmix-track'):
+            ev.acceptProposedAction()
+            return
         urls = ev.mimeData().urls()
         if urls and Path(urls[0].toLocalFile()).suffix.lower() in AUDIO_EXTENSIONS:
             ev.acceptProposedAction()
@@ -6580,6 +6600,18 @@ class _SFXBtn(QPushButton):
         ev.acceptProposedAction()
 
     def dropEvent(self, ev):
+        if ev.mimeData().hasFormat('application/x-djmix-track'):
+            import json as _json
+            try:
+                data  = _json.loads(bytes(ev.mimeData().data('application/x-djmix-track')))
+                items = data.get('items', [])
+                path  = items[0].get('path') if items else None
+            except Exception:
+                path = None
+            if path:
+                self.sig_drop.emit(self._local_idx, path)
+                ev.acceptProposedAction()
+            return
         urls = ev.mimeData().urls()
         if urls:
             path = urls[0].toLocalFile()
