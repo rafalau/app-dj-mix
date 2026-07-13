@@ -47,18 +47,31 @@ def _is_outdated(installed: str, latest: str) -> bool:
 
 
 def _installed_versions() -> tuple[str, str]:
-    """Retorna (versão spotdl, versão yt-dlp) instaladas, ou '' se ausentes."""
+    """Retorna (versão spotdl, versão yt-dlp) instaladas, ou '' se ausentes.
+    Usa importlib.metadata para evitar importar o módulo pesado inteiro."""
+    from importlib.metadata import version as _meta_version, PackageNotFoundError
     spotdl_ver = ytdlp_ver = ''
     try:
-        import spotdl
-        spotdl_ver = getattr(spotdl, '__version__', '')
-    except Exception:
+        spotdl_ver = _meta_version('spotdl')
+    except PackageNotFoundError:
         pass
+    except Exception:
+        # fallback: tenta import direto
+        try:
+            import spotdl as _sd
+            spotdl_ver = getattr(_sd, '__version__', '')
+        except Exception:
+            pass
     try:
-        import yt_dlp
-        ytdlp_ver = getattr(yt_dlp.version, '__version__', '')
-    except Exception:
+        ytdlp_ver = _meta_version('yt-dlp')
+    except PackageNotFoundError:
         pass
+    except Exception:
+        try:
+            import yt_dlp as _yt
+            ytdlp_ver = getattr(_yt.version, '__version__', '')
+        except Exception:
+            pass
     return spotdl_ver, ytdlp_ver
 
 
@@ -157,10 +170,10 @@ class _DownloadWorker(QThread):
             from spotdl.download.downloader import Downloader
             from spotdl.utils.config import DEFAULT_CONFIG
             from spotdl.utils.search import parse_query
-        except ImportError:
+        except Exception as _e:
+            import traceback as _tb
             self.sig_error.emit(
-                "O pacote 'spotdl' não está instalado.\n"
-                "Clique em “Atualizar componentes” para instalá-lo."
+                f”Erro ao carregar spotdl:\n{_e}\n\n{_tb.format_exc()[-800:]}”
             )
             return
 
