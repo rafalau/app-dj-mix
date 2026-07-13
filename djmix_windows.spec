@@ -6,20 +6,23 @@ from PyQt6.QtCore import QLibraryInfo
 
 block_cipher = None
 
-av_datas, av_binaries, av_hiddenimports = collect_all('av')
+av_datas,      av_binaries,      av_hiddenimports      = collect_all('av')
+spotdl_datas,  spotdl_binaries,  spotdl_hiddenimports  = collect_all('spotdl')
+ytdlp_datas,   ytdlp_binaries,   ytdlp_hiddenimports   = collect_all('yt_dlp')
 _qt_translations = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
 
 a = Analysis(
     ['main.py'],
     pathex=[],
-    binaries=[] + av_binaries,
+    binaries=[] + av_binaries + spotdl_binaries + ytdlp_binaries,
     datas=[
-        ('fonts',      'fonts'),
-        ('assets',     'assets'),
-        ('version.py', '.'),
-        ('updater.py', '.'),
+        ('fonts',               'fonts'),
+        ('assets',              'assets'),
+        ('version.py',          '.'),
+        ('updater.py',          '.'),
+        ('spotify_download.py', '.'),
         (f'{_qt_translations}/qtbase_pt_BR.qm', 'translations'),
-    ] + av_datas,
+    ] + av_datas + spotdl_datas + ytdlp_datas,
     hiddenimports=[
         'sounddevice',
         'soundfile',
@@ -41,7 +44,22 @@ a = Analysis(
         'urllib.request',
         'version',
         'updater',
-    ] + av_hiddenimports,
+        'spotify_download',
+        'spotdl',
+        'spotdl.utils.spotify',
+        'spotdl.utils.config',
+        'spotdl.utils.search',
+        'spotdl.download.downloader',
+        'yt_dlp',
+        'yt_dlp.utils',
+        'yt_dlp.extractor',
+        'yt_dlp.postprocessor',
+        'brotli',
+        'certifi',
+        'requests',
+        'urllib3',
+        'websockets',
+    ] + av_hiddenimports + spotdl_hiddenimports + ytdlp_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
