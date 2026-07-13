@@ -4223,6 +4223,7 @@ class _JsonImportProgressDialog(QDialog):
 class PlaylistPanel(QWidget):
     sig_play      = pyqtSignal(str)
     sig_play_pre  = pyqtSignal(str)
+    sig_stop      = pyqtSignal()
     sig_cue       = pyqtSignal(str)
     sig_focus     = pyqtSignal(str)
     sig_activated = pyqtSignal(object)   # emite self quando o painel é clicado
@@ -4401,8 +4402,7 @@ class PlaylistPanel(QWidget):
         self._list.customContextMenuRequested.connect(self._ctx)
         self._list.clicked.connect(lambda _: self.sig_activated.emit(self))
         self._list.viewport().installEventFilter(self)
-        self._list.doubleClicked.connect(
-            lambda idx: self.sig_play.emit(self._model.path_at(idx.row()) or '') if idx.isValid() else None)
+        self._list.doubleClicked.connect(self._on_double_click)
         self._list.selectionModel().currentChanged.connect(
             lambda cur, _: self.sig_focus.emit(self._model.path_at(cur.row()) or '') if cur.isValid() else None)
         # clicked() dispara mesmo clicando na música que já era a "atual" do
@@ -4461,6 +4461,15 @@ class PlaylistPanel(QWidget):
         self._style_state = 'focused'
         self._list.setStyleSheet(_SS_PANEL['focused'])
         self._hdr.setStyleSheet(_SS_PANEL['hdr_focused'])
+
+    def _on_double_click(self, idx):
+        if not idx.isValid():
+            return
+        path = self._model.path_at(idx.row()) or ''
+        if path and path == self._model._playing:
+            self.sig_stop.emit()
+        else:
+            self.sig_play.emit(path)
 
     def _list_key_press(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
@@ -4956,6 +4965,7 @@ class PlaylistPanel(QWidget):
 class TabPage(QWidget):
     sig_play      = pyqtSignal(str)
     sig_play_pre  = pyqtSignal(str)
+    sig_stop      = pyqtSignal()
     sig_cue       = pyqtSignal(str)
     sig_focus     = pyqtSignal(str)
     sig_activated = pyqtSignal(object)
@@ -4980,6 +4990,7 @@ class TabPage(QWidget):
             )
             panel.sig_play.connect(self.sig_play)
             panel.sig_play_pre.connect(self.sig_play_pre)
+            panel.sig_stop.connect(self.sig_stop)
             panel.sig_cue.connect(self.sig_cue)
             panel.sig_focus.connect(self.sig_focus)
             panel.sig_activated.connect(self.sig_activated)
@@ -7545,6 +7556,7 @@ class MainWindow(QMainWindow):
             page = TabPage(i, cols, rows)
             page.sig_play.connect(self._play)
             page.sig_play_pre.connect(self._play_pre)
+            page.sig_stop.connect(self._stop)
             page.sig_cue.connect(self._on_cue)
             page.sig_focus.connect(self._on_focus)
             page.sig_activated.connect(self._set_active_panel)
@@ -8090,6 +8102,7 @@ class MainWindow(QMainWindow):
         new_page = TabPage(tab_idx, cols, rows)
         new_page.sig_play.connect(self._play)
         new_page.sig_play_pre.connect(self._play_pre)
+        new_page.sig_stop.connect(self._stop)
         new_page.sig_cue.connect(self._on_cue)
         new_page.sig_focus.connect(self._on_focus)
         new_page.sig_activated.connect(self._set_active_panel)
@@ -8995,6 +9008,7 @@ class MainWindow(QMainWindow):
                         page = TabPage(i, cols, rows)
                         page.sig_play.connect(self._play)
                         page.sig_play_pre.connect(self._play_pre)
+                        page.sig_stop.connect(self._stop)
                         page.sig_cue.connect(self._on_cue)
                         page.sig_focus.connect(self._on_focus)
                         page.sig_activated.connect(self._set_active_panel)
