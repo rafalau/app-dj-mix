@@ -1,20 +1,51 @@
 # djmix_windows.spec — PyInstaller spec para DJ Mix Player (Windows)
 # Para buildar: pyinstaller djmix_windows.spec
 
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, copy_metadata
 from PyQt6.QtCore import QLibraryInfo
 
 block_cipher = None
 
-av_datas,      av_binaries,      av_hiddenimports      = collect_all('av')
-spotdl_datas,  spotdl_binaries,  spotdl_hiddenimports  = collect_all('spotdl')
-ytdlp_datas,   ytdlp_binaries,   ytdlp_hiddenimports   = collect_all('yt_dlp')
+def _ca(pkg):
+    try:
+        return collect_all(pkg)
+    except Exception:
+        return [], [], []
+
+av_datas,        av_binaries,        av_hiddenimports        = _ca('av')
+spotdl_datas,    spotdl_binaries,    spotdl_hiddenimports    = _ca('spotdl')
+ytdlp_datas,     ytdlp_binaries,     ytdlp_hiddenimports     = _ca('yt_dlp')
+spotipy_datas,   spotipy_binaries,   spotipy_hiddenimports   = _ca('spotipy')
+ytmusic_datas,   ytmusic_binaries,   ytmusic_hiddenimports   = _ca('ytmusicapi')
+rich_datas,      rich_binaries,      rich_hiddenimports      = _ca('rich')
+pydantic_datas,  pydantic_binaries,  pydantic_hiddenimports  = _ca('pydantic')
+fastapi_datas,   fastapi_binaries,   fastapi_hiddenimports   = _ca('fastapi')
+uvicorn_datas,   uvicorn_binaries,   uvicorn_hiddenimports   = _ca('uvicorn')
+
 _qt_translations = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+
+# copy_metadata garante que importlib.metadata consiga encontrar os pacotes no bundle
+_meta = []
+for _pkg in [
+    'spotdl', 'yt-dlp', 'spotipy', 'ytmusicapi', 'mutagen',
+    'beautifulsoup4', 'pydantic', 'rapidfuzz', 'rich', 'requests',
+    'certifi', 'urllib3', 'websockets', 'syncedlyrics', 'soundcloud-v2',
+    'python-slugify', 'platformdirs', 'fastapi', 'uvicorn',
+    'pykakasi', 'python-multipart', 'spotipyfree', 'datastar-py',
+]:
+    try:
+        _meta += copy_metadata(_pkg)
+    except Exception:
+        pass
 
 a = Analysis(
     ['main.py'],
     pathex=[],
-    binaries=[] + av_binaries + spotdl_binaries + ytdlp_binaries,
+    binaries=(
+        av_binaries + spotdl_binaries + ytdlp_binaries +
+        spotipy_binaries + ytmusic_binaries + rich_binaries +
+        pydantic_binaries + fastapi_binaries + uvicorn_binaries
+    ),
     datas=[
         ('fonts',               'fonts'),
         ('assets',              'assets'),
@@ -22,44 +53,54 @@ a = Analysis(
         ('updater.py',          '.'),
         ('spotify_download.py', '.'),
         (f'{_qt_translations}/qtbase_pt_BR.qm', 'translations'),
-    ] + av_datas + spotdl_datas + ytdlp_datas,
+    ] + (
+        av_datas + spotdl_datas + ytdlp_datas +
+        spotipy_datas + ytmusic_datas + rich_datas +
+        pydantic_datas + fastapi_datas + uvicorn_datas +
+        _meta
+    ),
     hiddenimports=[
-        'sounddevice',
-        'soundfile',
-        'cffi',
-        '_cffi_backend',
-        'numpy',
-        'pygame',
-        'pygame.mixer',
-        'pygame.sndarray',
-        'mutagen',
-        'mutagen.mp3',
-        'mutagen.flac',
-        'mutagen.mp4',
-        'mutagen.ogg',
-        'mutagen.wave',
-        'av',
-        'av.audio',
-        'av.audio.resampler',
-        'urllib.request',
-        'version',
-        'updater',
-        'spotify_download',
-        'spotdl',
-        'spotdl.utils.spotify',
-        'spotdl.utils.config',
-        'spotdl.utils.search',
-        'spotdl.download.downloader',
-        'yt_dlp',
-        'yt_dlp.utils',
-        'yt_dlp.extractor',
-        'yt_dlp.postprocessor',
-        'brotli',
-        'certifi',
-        'requests',
-        'urllib3',
-        'websockets',
-    ] + av_hiddenimports + spotdl_hiddenimports + ytdlp_hiddenimports,
+        # áudio principal
+        'sounddevice', 'soundfile', 'cffi', '_cffi_backend',
+        'numpy', 'pygame', 'pygame.mixer', 'pygame.sndarray',
+        'mutagen', 'mutagen.mp3', 'mutagen.flac', 'mutagen.mp4',
+        'mutagen.ogg', 'mutagen.wave',
+        'av', 'av.audio', 'av.audio.resampler',
+        # app
+        'urllib.request', 'version', 'updater', 'spotify_download',
+        # spotdl core
+        'spotdl', 'spotdl.utils.spotify', 'spotdl.utils.config',
+        'spotdl.utils.search', 'spotdl.download.downloader',
+        'spotdl.types.song', 'spotdl.types.album', 'spotdl.types.playlist',
+        'spotdl.utils.formatter', 'spotdl.utils.ffmpeg',
+        'spotdl.utils.metadata', 'spotdl.utils.provider',
+        # yt-dlp
+        'yt_dlp', 'yt_dlp.utils', 'yt_dlp.extractor', 'yt_dlp.postprocessor',
+        'yt_dlp.compat', 'yt_dlp.networking',
+        # dependências spotdl
+        'spotipy', 'spotipy.oauth2', 'spotipy.client',
+        'ytmusicapi',
+        'bs4', 'beautifulsoup4',
+        'rapidfuzz', 'rapidfuzz.fuzz', 'rapidfuzz.process',
+        'syncedlyrics',
+        'platformdirs',
+        'python_slugify', 'slugify',
+        'soundcloud',
+        'pydantic', 'pydantic.v1',
+        'rich', 'rich.console', 'rich.progress',
+        'fastapi', 'uvicorn', 'uvicorn.main',
+        'starlette', 'anyio', 'sniffio',
+        'pykakasi',
+        'multipart',
+        # rede
+        'brotli', 'certifi', 'requests', 'urllib3',
+        'websockets', 'websockets.legacy',
+        'httpx', 'httpcore',
+    ] + (
+        av_hiddenimports + spotdl_hiddenimports + ytdlp_hiddenimports +
+        spotipy_hiddenimports + ytmusic_hiddenimports + rich_hiddenimports +
+        pydantic_hiddenimports + fastapi_hiddenimports + uvicorn_hiddenimports
+    ),
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
