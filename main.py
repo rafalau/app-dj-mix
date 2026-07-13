@@ -255,6 +255,11 @@ _PANEL_REGISTRY: dict[int, 'PlaylistPanel'] = {}  # id(panel) → panel, para dr
 # e fade do trecho de sonoplastia tocado para esse arquivo (ver SFXEngine)
 SFX_TRIM: dict[str, dict] = {}
 SFX_FADE_DEFAULT = 0.25   # fade in/out ligado por padrão; usuário desliga se quiser
+
+PLAY_DECK_LABELS: dict[int, str] = {}  # abs_idx → etiqueta personalizada
+PLAY_DECK_COLORS: dict[int, str] = {}  # abs_idx → cor hex do botão
+SFX_LABELS:       dict[int, str] = {}  # abs_idx → etiqueta personalizada
+SFX_COLORS:       dict[int, str] = {}  # abs_idx → cor hex do botão
 DEFAULT_SFX_TRIM = {'in': 0.0, 'out': 1.0, 'fade_in': SFX_FADE_DEFAULT, 'fade_out': SFX_FADE_DEFAULT}
 
 def get_sfx_trim(path: str) -> dict:
@@ -872,6 +877,13 @@ class Database:
         artist TEXT NOT NULL DEFAULT '',
         mtime  REAL DEFAULT 0
     );
+    CREATE TABLE IF NOT EXISTS slot_labels (
+        context TEXT    NOT NULL CHECK(context IN ('sfx','deck')),
+        slot    INTEGER NOT NULL,
+        label   TEXT    NOT NULL DEFAULT '',
+        color   TEXT    NOT NULL DEFAULT '',
+        PRIMARY KEY (context, slot)
+    );
     """
 
     def __init__(self):
@@ -1181,6 +1193,29 @@ class Database:
                         self._conn.execute(
                             "INSERT OR REPLACE INTO play_deck_slots(slot,track_id) VALUES(?,?)",
                             (i, track_id[0]))
+
+    # ── slot labels / colors ───────────────────────────────────────────────
+    def load_slot_labels(self, context: str) -> tuple[dict, dict]:
+        labels: dict[int, str] = {}
+        colors: dict[int, str] = {}
+        rows = self._conn.execute(
+            "SELECT slot, label, color FROM slot_labels WHERE context=?", (context,)).fetchall()
+        for slot, label, color in rows:
+            if label: labels[slot] = label
+            if color: colors[slot] = color
+        return labels, colors
+
+    def save_slot_labels(self, context: str, labels: dict, colors: dict) -> None:
+        all_slots = set(labels) | set(colors)
+        with self._conn:
+            self._conn.execute("DELETE FROM slot_labels WHERE context=?", (context,))
+            for slot in all_slots:
+                label = labels.get(slot, '')
+                color = colors.get(slot, '')
+                if label or color:
+                    self._conn.execute(
+                        "INSERT INTO slot_labels(context,slot,label,color) VALUES(?,?,?,?)",
+                        (context, slot, label, color))
 
     # ── played history ─────────────────────────────────────────────────────
     def load_played_history(self) -> set[str]:
@@ -6606,8 +6641,10 @@ class PlayDeckPanel(QWidget):
     def refresh_btn(self, abs_idx: int, path: str | None, playing: bool = False):
         if abs_idx < 0 or abs_idx >= len(self._btns):
             return
-        btn  = self._btns[abs_idx]
-        name = Path(path).stem if path else '— vazio —'
+        btn          = self._btns[abs_idx]
+        custom_label = PLAY_DECK_LABELS.get(abs_idx, '')
+        custom_color = PLAY_DECK_COLORS.get(abs_idx, '')
+        name = (custom_label if custom_label else Path(path).stem) if path else '— vazio —'
         if len(name) > 12:
             sp = name.rfind(' ', 0, 13)
             if sp > 3:
@@ -6618,7 +6655,7 @@ class PlayDeckPanel(QWidget):
                 rest = rest[:11] + '…'
             name = f'{line1}\n{rest}'
         btn.setText(f'{abs_idx + 1}\n{name}')
-        btn.setStyleSheet(self._btn_style(path, playing))
+        btn.setStyleSheet(self._btn_style(path, playing, custom_color))
 
     def set_docked(self, docked: bool):
         self._docked = docked
@@ -6638,7 +6675,7 @@ class PlayDeckPanel(QWidget):
         else:
             self.sig_dock_requested.emit()
 
-    def _btn_style(self, path: str | None, playing: bool = False) -> str:
+    def _btn_style(self, path: str | None, playing: bool = False, custom_color: str = '') -> str:
         if playing:
             bg, hover, border, fg = (
                 ('#fde3df', '#fbd0c9', '#e6432a', '#c23a1e') if THEME_IS_LIGHT else
@@ -6648,6 +6685,17 @@ class PlayDeckPanel(QWidget):
                     f"border:2px solid {border};border-radius:4px;"
                     f"font-size:9px;font-weight:bold;text-align:center;padding:2px;}}"
                     f"QPushButton:hover{{background:{hover};border-color:{fg};}}")
+        if custom_color and path:
+            col = QColor(custom_color)
+            lum = 0.299 * col.redF() + 0.587 * col.greenF() + 0.114 * col.blueF()
+            fg  = '#111111' if lum > 0.55 else '#ffffff'
+            h, s, v, _ = col.getHsvF()
+            hover  = QColor.fromHsvF(h, s, max(0.0, v - 0.08)).name()
+            border = QColor.fromHsvF(h, min(1.0, s + 0.15), max(0.0, v - 0.2)).name()
+            return (f"QPushButton{{background:{custom_color};color:{fg};"
+                    f"border:1px solid {border};border-radius:4px;"
+                    f"font-size:9px;font-weight:bold;text-align:center;padding:2px;}}"
+                    f"QPushButton:hover{{background:{hover};border-color:{border};}}")
         if path:
             bg, hover, border, fg = (
                 ('#e0f5e4', '#cceed2', '#2a8a3a', '#1a7a30') if THEME_IS_LIGHT else
@@ -8417,10 +8465,20 @@ class MainWindow(QMainWindow):
         """)
         current_path = self._play_deck_engine.get_slot(abs_idx)
         slot_lbl = str(abs_idx + 1)
-        a_set   = menu.addAction(f'Escolher arquivo para slot {slot_lbl}')
-        a_edit  = menu.addAction('Editar In/Out')
+        a_set      = menu.addAction(f'Escolher arquivo para slot {slot_lbl}')
+        a_edit     = menu.addAction('Editar In/Out')
         a_edit.setEnabled(bool(current_path))
-        a_clear = menu.addAction(f'✕  Limpar slot {slot_lbl}')
+        menu.addSeparator()
+        a_rename   = menu.addAction('Renomear etiqueta...')
+        a_color    = menu.addAction('Cor do botão...')
+        has_label  = abs_idx in PLAY_DECK_LABELS
+        has_color  = abs_idx in PLAY_DECK_COLORS
+        a_clr_lbl  = menu.addAction('Limpar etiqueta')
+        a_clr_lbl.setEnabled(has_label)
+        a_clr_col  = menu.addAction('Limpar cor')
+        a_clr_col.setEnabled(has_color)
+        menu.addSeparator()
+        a_clear    = menu.addAction(f'✕  Limpar slot {slot_lbl}')
         pos = btn.mapToGlobal(btn.rect().topLeft())
         pos.setY(pos.y() - menu.sizeHint().height())
         action = menu.exec(pos)
@@ -8432,6 +8490,37 @@ class MainWindow(QMainWindow):
                 self._pd_set_slot(abs_idx, path)
         elif action == a_edit and current_path:
             SFXTrimDialog(current_path, self._sfx_trim_engine, self).exec()
+        elif action == a_rename:
+            from PyQt6.QtWidgets import QInputDialog
+            cur_lbl = PLAY_DECK_LABELS.get(abs_idx, '')
+            text, ok = QInputDialog.getText(self, 'Renomear etiqueta', 'Nova etiqueta:', text=cur_lbl)
+            if ok:
+                if text.strip():
+                    PLAY_DECK_LABELS[abs_idx] = text.strip()
+                else:
+                    PLAY_DECK_LABELS.pop(abs_idx, None)
+                if self._deck_panel:
+                    self._deck_panel.refresh_btn(abs_idx, current_path,
+                                                 self._play_deck_engine.active_idx == abs_idx)
+        elif action == a_color:
+            from PyQt6.QtWidgets import QColorDialog
+            initial = QColor(PLAY_DECK_COLORS[abs_idx]) if has_color else QColor('#1a3a1a')
+            color = QColorDialog.getColor(initial, self, f'Cor do slot {slot_lbl}')
+            if color.isValid():
+                PLAY_DECK_COLORS[abs_idx] = color.name()
+                if self._deck_panel:
+                    self._deck_panel.refresh_btn(abs_idx, current_path,
+                                                 self._play_deck_engine.active_idx == abs_idx)
+        elif action == a_clr_lbl:
+            PLAY_DECK_LABELS.pop(abs_idx, None)
+            if self._deck_panel:
+                self._deck_panel.refresh_btn(abs_idx, current_path,
+                                             self._play_deck_engine.active_idx == abs_idx)
+        elif action == a_clr_col:
+            PLAY_DECK_COLORS.pop(abs_idx, None)
+            if self._deck_panel:
+                self._deck_panel.refresh_btn(abs_idx, current_path,
+                                             self._play_deck_engine.active_idx == abs_idx)
         elif action == a_clear:
             self._pd_set_slot(abs_idx, None)
 
@@ -8648,7 +8737,7 @@ class MainWindow(QMainWindow):
         for i in range(10):
             self._sfx_refresh_btn(page * 10 + i)
 
-    def _sfx_btn_style(self, path: str | None, playing: bool = False) -> str:
+    def _sfx_btn_style(self, path: str | None, playing: bool = False, custom_color: str = '') -> str:
         if playing:
             bg, hover, border, fg = (
                 ('#fde3df', '#fbd0c9', '#e6432a', '#c23a1e') if THEME_IS_LIGHT else
@@ -8659,6 +8748,19 @@ class MainWindow(QMainWindow):
                 f"border:2px solid {border};border-radius:4px;"
                 f"font-size:9px;font-weight:bold;text-align:center;padding:2px;}}"
                 f"QPushButton:hover{{background:{hover};border-color:{fg};}}"
+            )
+        if custom_color and path:
+            col = QColor(custom_color)
+            lum = 0.299 * col.redF() + 0.587 * col.greenF() + 0.114 * col.blueF()
+            fg  = '#111111' if lum > 0.55 else '#ffffff'
+            h, s, v, _ = col.getHsvF()
+            hover  = QColor.fromHsvF(h, s, max(0.0, v - 0.08)).name()
+            border = QColor.fromHsvF(h, min(1.0, s + 0.15), max(0.0, v - 0.2)).name()
+            return (
+                f"QPushButton{{background:{custom_color};color:{fg};"
+                f"border:1px solid {border};border-radius:4px;"
+                f"font-size:9px;font-weight:bold;text-align:center;padding:2px;}}"
+                f"QPushButton:hover{{background:{hover};border-color:{border};}}"
             )
         if path:
             bg, hover, border, fg = (
@@ -8683,14 +8785,16 @@ class MainWindow(QMainWindow):
         local = abs_idx % 10
         if page != self._sfx_page:
             return
-        path    = self._sfx_engine.get_slot(abs_idx)
-        playing = (self._sfx_engine.active_idx == abs_idx)
-        btn     = self._sfx_btns[local]
-        name    = Path(path).stem if path else '— vazio —'
+        path         = self._sfx_engine.get_slot(abs_idx)
+        playing      = (self._sfx_engine.active_idx == abs_idx)
+        btn          = self._sfx_btns[local]
+        custom_label = SFX_LABELS.get(abs_idx, '')
+        custom_color = SFX_COLORS.get(abs_idx, '')
+        name = (custom_label if custom_label else Path(path).stem) if path else '— vazio —'
         if len(name) > 14:
             name = name[:13] + '…'
         btn.setText(f'{local}\n{name}')
-        btn.setStyleSheet(self._sfx_btn_style(path, playing))
+        btn.setStyleSheet(self._sfx_btn_style(path, playing, custom_color))
 
     def _sfx_ctx(self, local_idx: int, btn: QPushButton):
         abs_idx  = self._sfx_page * 10 + local_idx
@@ -8704,10 +8808,20 @@ class MainWindow(QMainWindow):
             QMenu::item:selected{{background:{C['sel']};color:#ffffff;}}
         """)
         current_path = self._sfx_engine.get_slot(abs_idx)
-        a_set   = menu.addAction(f'Escolher arquivo para slot {slot_lbl}')
-        a_edit  = menu.addAction('Editar In/Out')
+        a_set      = menu.addAction(f'Escolher arquivo para slot {slot_lbl}')
+        a_edit     = menu.addAction('Editar In/Out')
         a_edit.setEnabled(bool(current_path))
-        a_clear = menu.addAction(f'✕  Limpar slot {slot_lbl}')
+        menu.addSeparator()
+        a_rename   = menu.addAction('Renomear etiqueta...')
+        a_color    = menu.addAction('Cor do botão...')
+        has_label  = abs_idx in SFX_LABELS
+        has_color  = abs_idx in SFX_COLORS
+        a_clr_lbl  = menu.addAction('Limpar etiqueta')
+        a_clr_lbl.setEnabled(has_label)
+        a_clr_col  = menu.addAction('Limpar cor')
+        a_clr_col.setEnabled(has_color)
+        menu.addSeparator()
+        a_clear    = menu.addAction(f'✕  Limpar slot {slot_lbl}')
         # abre para cima (o slot fica perto do rodapé da tela) em vez de para baixo
         pos = btn.mapToGlobal(btn.rect().topLeft())
         pos.setY(pos.y() - menu.sizeHint().height())
@@ -8721,6 +8835,29 @@ class MainWindow(QMainWindow):
         elif action == a_edit:
             if current_path:
                 SFXTrimDialog(current_path, self._sfx_trim_engine, self).exec()
+        elif action == a_rename:
+            from PyQt6.QtWidgets import QInputDialog
+            cur_lbl = SFX_LABELS.get(abs_idx, '')
+            text, ok = QInputDialog.getText(self, 'Renomear etiqueta', 'Nova etiqueta:', text=cur_lbl)
+            if ok:
+                if text.strip():
+                    SFX_LABELS[abs_idx] = text.strip()
+                else:
+                    SFX_LABELS.pop(abs_idx, None)
+                self._sfx_refresh_btn(abs_idx)
+        elif action == a_color:
+            from PyQt6.QtWidgets import QColorDialog
+            initial = QColor(SFX_COLORS[abs_idx]) if has_color else QColor('#1a3a1a')
+            color = QColorDialog.getColor(initial, self, f'Cor do slot {slot_lbl}')
+            if color.isValid():
+                SFX_COLORS[abs_idx] = color.name()
+                self._sfx_refresh_btn(abs_idx)
+        elif action == a_clr_lbl:
+            SFX_LABELS.pop(abs_idx, None)
+            self._sfx_refresh_btn(abs_idx)
+        elif action == a_clr_col:
+            SFX_COLORS.pop(abs_idx, None)
+            self._sfx_refresh_btn(abs_idx)
         elif action == a_clear:
             self._sfx_set_slot(abs_idx, None)
 
@@ -8914,6 +9051,8 @@ class MainWindow(QMainWindow):
             DB.save_sfx_slots([self._sfx_engine.get_slot(i) for i in range(50)])
             DB.save_play_deck_slots([self._play_deck_engine.get_slot(i) for i in range(128)])
             DB.save_sfx_trim(SFX_TRIM)
+            DB.save_slot_labels('sfx',  SFX_LABELS,       SFX_COLORS)
+            DB.save_slot_labels('deck', PLAY_DECK_LABELS,  PLAY_DECK_COLORS)
             DB.save_played_history(PLAYED_PATHS)
 
         except Exception as e:
@@ -8965,6 +9104,14 @@ class MainWindow(QMainWindow):
             CUE_FADEIN.update(cue_fi)
             CUE_DEFAULT_START.update(DB.load_default_cues())
 
+            # ── slot labels / colors (antes de refreshar botões) ───────────
+            sfx_lbl, sfx_col = DB.load_slot_labels('sfx')
+            SFX_LABELS.update(sfx_lbl)
+            SFX_COLORS.update(sfx_col)
+            deck_lbl, deck_col = DB.load_slot_labels('deck')
+            PLAY_DECK_LABELS.update(deck_lbl)
+            PLAY_DECK_COLORS.update(deck_col)
+
             # ── sfx slots ──────────────────────────────────────────────────
             sfx_slots = DB.load_sfx_slots()
             for i, path in enumerate(sfx_slots):
@@ -8978,7 +9125,6 @@ class MainWindow(QMainWindow):
                     self._play_deck_engine.set_slot(i, path)
                     if self._deck_panel:
                         self._deck_panel.refresh_btn(i, path)
-
 
             SFX_TRIM.update(DB.load_sfx_trim())
             _prune_sfx_cache()
