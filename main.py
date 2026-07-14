@@ -5190,7 +5190,13 @@ class PlaylistPanel(QWidget):
         self.set_active(bool(path) and self._model.contains(path))
 
     def to_dict(self) -> dict:
-        return {'name': self._name, 'songs': self._model.paths(), 'repeat': self._repeat}
+        return {
+            'name':             self._name,
+            'songs':            self._model.paths(),
+            'repeat':           self._repeat,
+            'automix':          self._automix,
+            'automix_fade_secs': self._automix_fade_secs,
+        }
 
     def clear_data(self) -> None:
         self._model.clear()
@@ -9582,6 +9588,19 @@ class MainWindow(QMainWindow):
                     panel_obj._lbl.setText(panel_obj._name)
                     panel_obj._repeat = int(d.get('repeat', 0)) % 3
                     panel_obj._apply_repeat_style()
+                    if d.get('automix'):
+                        panel_obj._automix = True
+                        panel_obj._apply_automix_style()
+                    try:
+                        fade = int(d.get('automix_fade_secs', 5))
+                        if fade in (5, 10, 15):
+                            panel_obj._automix_fade_secs = fade
+                            panel_obj._btn_automix.setToolTip(
+                                f'Auto Mix: crossfade automático de {fade}s entre músicas\n'
+                                f'Clique direito para alterar a duração'
+                            )
+                    except (TypeError, ValueError):
+                        pass
                     panel_obj.load_paths(d.get('songs', []), track_names)
                     panel_obj._upd_count()
 
