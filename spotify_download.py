@@ -15,7 +15,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QSize, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QPlainTextEdit, QProgressBar, QFileDialog, QListWidget, QListWidgetItem,
@@ -902,6 +902,7 @@ class SpotifyDownloadDialog(QDialog):
         self._overall_lbl.setText(f'0 de {len(names)}')
         for name in names:
             item = QListWidgetItem(f'⏳ {name}')
+            item.setSizeHint(QSize(0, 20))
             self._song_list.addItem(item)
             self._log(f'  · {name}')
 
