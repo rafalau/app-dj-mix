@@ -630,6 +630,7 @@ class SpotifyDownloadDialog(QDialog):
 
         self._song_list = QListWidget()
         self._song_list.setFixedHeight(90)
+        self._song_list.setSpacing(0)
         root.addWidget(self._song_list)
 
         log_lbl = QLabel('LOG')
@@ -706,7 +707,7 @@ class SpotifyDownloadDialog(QDialog):
                 background:{C['panel']};color:{C['text']};
                 border:1px solid {C['border2']};border-radius:5px;
             }}
-            QListWidget::item{{padding:3px 4px;}}
+            QListWidget::item{{padding:1px 4px;}}
             QListWidget::item:selected{{background:{C['sel']};color:#ffffff;}}
             QScrollBar:vertical{{background:{C['panel']};width:12px;border-radius:4px;margin:2px;}}
             QScrollBar::handle:vertical{{background:{C['border2']};border-radius:4px;min-height:24px;}}
@@ -941,6 +942,9 @@ class SpotifyDownloadDialog(QDialog):
         else:
             self._status_lbl.setText(f'Concluído: {ok_count} música(s) baixada(s) com sucesso.')
             self._log(f'Concluído: {ok_count} música(s) baixada(s) com sucesso.')
+            self._url_edit.clear()
+            self._yt_url_edit.clear()
+            self._song_list.clear()
 
     def closeEvent(self, event) -> None:
         if self._worker and self._worker.isRunning():
