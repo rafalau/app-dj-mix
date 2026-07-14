@@ -6508,17 +6508,18 @@ class _ThemeDialog(QDialog):
 
 
 class LayoutDialog(QDialog):
-    GROUPS = [
-        ('1 LINHA',  [(1, 1), (2, 1), (3, 1), (4, 1)]),
-        ('2 LINHAS', [(2, 2), (3, 2), (4, 2)]),
-        ('3 LINHAS', [(3, 3), (4, 3)]),
+    # todos os layouts disponíveis, em ordem (3 por linha no grid)
+    ALL_LAYOUTS = [
+        (1, 1), (2, 1), (3, 1),
+        (4, 1), (2, 2), (3, 2),
+        (4, 2), (3, 3), (4, 3),
     ]
 
     def __init__(self, current_cols: int, current_rows: int, parent=None):
         super().__init__(parent)
         self.setWindowTitle('Layout das Playlists')
         self.setModal(True)
-        self.setFixedSize(580, 530)
+        self.setFixedSize(430, 370)
         self.setStyleSheet(f"background:{C['bg']};color:{C['text']};")
         self._cols = current_cols
         self._rows = current_rows
@@ -6528,7 +6529,6 @@ class LayoutDialog(QDialog):
         root.setContentsMargins(30, 26, 30, 26)
         root.setSpacing(0)
 
-        # título
         title = QLabel('LAYOUT DAS PLAYLISTS')
         title.setStyleSheet(
             f"color:{C['accent_lt']};font-size:13px;"
@@ -6543,27 +6543,16 @@ class LayoutDialog(QDialog):
         root.addWidget(sep)
         root.addSpacing(20)
 
-        for group_label, layouts in self.GROUPS:
-            lbl = QLabel(group_label)
-            lbl.setStyleSheet(
-                f"color:{C['text_dim']};font-size:9px;"
-                f"font-weight:bold;letter-spacing:2px;")
-            root.addWidget(lbl)
-            root.addSpacing(10)
-
-            row_box = QHBoxLayout()
-            row_box.setSpacing(14)
-            row_box.setContentsMargins(0, 0, 0, 0)
-            for cols, rows in layouts:
-                btn = LayoutPickerBtn(cols, rows, self)
-                btn.setChecked(cols == current_cols and rows == current_rows)
-                btn.clicked.connect(lambda _, c=cols, r=rows: self._pick(c, r))
-                self._btns.append(btn)
-                row_box.addWidget(btn)
-            row_box.addStretch()
-            root.addLayout(row_box)
-            root.addSpacing(24)
-
+        grid = QGridLayout()
+        grid.setSpacing(14)
+        grid.setContentsMargins(0, 0, 0, 0)
+        for i, (cols, rows) in enumerate(self.ALL_LAYOUTS):
+            btn = LayoutPickerBtn(cols, rows, self)
+            btn.setChecked(cols == current_cols and rows == current_rows)
+            btn.clicked.connect(lambda _, c=cols, r=rows: self._pick(c, r))
+            self._btns.append(btn)
+            grid.addWidget(btn, i // 3, i % 3)
+        root.addLayout(grid)
         root.addStretch()
 
     def _pick(self, cols: int, rows: int):
