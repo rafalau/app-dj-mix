@@ -4532,9 +4532,9 @@ class PlaylistPanel(QWidget):
     def _apply_automix_style(self):
         if self._automix:
             self._btn_automix.setStyleSheet(
-                "QPushButton{background:#b85c00;color:white;"
+                "QPushButton{background:#1a7a3a;color:white;"
                 "border:none;border-radius:3px;font-size:8px;font-weight:bold;}"
-                "QPushButton:hover{background:#d46800;}"
+                "QPushButton:hover{background:#22aa44;}"
             )
         else:
             self._btn_automix.setStyleSheet(
