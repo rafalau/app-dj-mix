@@ -4342,14 +4342,6 @@ class PlaylistPanel(QWidget):
         hl.addWidget(self._lbl)
         hl.addStretch()
 
-        self._btn_repeat = QPushButton('↻')
-        self._btn_repeat.setFixedSize(26, 20)
-        self._btn_repeat.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._btn_repeat.setToolTip('Repetir: OFF')
-        self._btn_repeat.clicked.connect(self._cycle_repeat)
-        self._apply_repeat_style()
-        hl.addWidget(self._btn_repeat)
-
         self._btn_automix = QPushButton('AUTO MIX')
         self._btn_automix.setFixedSize(58, 20)
         self._btn_automix.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -4358,6 +4350,14 @@ class PlaylistPanel(QWidget):
         self._btn_automix.setVisible(False)
         self._apply_automix_style()
         hl.addWidget(self._btn_automix)
+
+        self._btn_repeat = QPushButton('↻')
+        self._btn_repeat.setFixedSize(26, 20)
+        self._btn_repeat.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_repeat.setToolTip('Repetir: OFF')
+        self._btn_repeat.clicked.connect(self._cycle_repeat)
+        self._apply_repeat_style()
+        hl.addWidget(self._btn_repeat)
 
         self._btn_shuf = QPushButton('⇄')
         self._btn_shuf.setFixedSize(26, 20)
