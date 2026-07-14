@@ -7,5 +7,4 @@ Description: DJ Mix Player
  seleção de saída de áudio e sonoplastia (CUE).
 Section: sound
 Priority: optional
-Depends: libc6 (>= 2.17), libpulse0
-Recommends: ffmpeg
+Depends: libc6 (>= 2.17), libpulse0, ffmpeg
