@@ -4294,19 +4294,21 @@ class _JsonImportProgressDialog(QDialog):
 
 
 class PlaylistPanel(QWidget):
-    sig_play      = pyqtSignal(str)
-    sig_play_pre  = pyqtSignal(str)
-    sig_stop      = pyqtSignal()
-    sig_cue       = pyqtSignal(str)
-    sig_focus     = pyqtSignal(str)
-    sig_activated = pyqtSignal(object)   # emite self quando o painel é clicado
+    sig_play             = pyqtSignal(str)
+    sig_play_pre         = pyqtSignal(str)
+    sig_stop             = pyqtSignal()
+    sig_cue              = pyqtSignal(str)
+    sig_focus            = pyqtSignal(str)
+    sig_activated        = pyqtSignal(object)   # emite self quando o painel é clicado
+    sig_automix_changed  = pyqtSignal(bool)
 
     def __init__(self, name: str, color: str, parent=None):
         super().__init__(parent)
         self._name         = name
         self._default_name = name
         self._color        = color
-        self._repeat = 0   # 0=off  1=repeat one  2=repeat all
+        self._repeat   = 0   # 0=off  1=repeat one  2=repeat all
+        self._automix  = False
         self._style_state  = None
         self._hdr_inactive = f"background:{PLAYLIST_COLORS['header']};border-radius:3px 3px 0 0;"
         self.setAcceptDrops(True)
@@ -4347,6 +4349,15 @@ class PlaylistPanel(QWidget):
         self._btn_repeat.clicked.connect(self._cycle_repeat)
         self._apply_repeat_style()
         hl.addWidget(self._btn_repeat)
+
+        self._btn_automix = QPushButton('AUTO MIX')
+        self._btn_automix.setFixedSize(58, 20)
+        self._btn_automix.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_automix.setToolTip('Auto Mix: crossfade automático de 5s entre músicas')
+        self._btn_automix.clicked.connect(self._toggle_automix)
+        self._btn_automix.setVisible(False)
+        self._apply_automix_style()
+        hl.addWidget(self._btn_automix)
 
         self._btn_shuf = QPushButton('⇄')
         self._btn_shuf.setFixedSize(26, 20)
@@ -4509,6 +4520,28 @@ class PlaylistPanel(QWidget):
         self._scroll_dir   = 0
         self._scroll_speed = 0
         self._scroll_timer.timeout.connect(self._do_drag_scroll)
+
+    def set_automix_visible(self, visible: bool) -> None:
+        self._btn_automix.setVisible(visible)
+
+    def _toggle_automix(self):
+        self._automix = not self._automix
+        self._apply_automix_style()
+        self.sig_automix_changed.emit(self._automix)
+
+    def _apply_automix_style(self):
+        if self._automix:
+            self._btn_automix.setStyleSheet(
+                "QPushButton{background:#b85c00;color:white;"
+                "border:none;border-radius:3px;font-size:8px;font-weight:bold;}"
+                "QPushButton:hover{background:#d46800;}"
+            )
+        else:
+            self._btn_automix.setStyleSheet(
+                f"QPushButton{{background:rgba(255,255,255,.12);color:{PLAYLIST_COLORS['header_text']};"
+                "border:none;border-radius:3px;font-size:8px;}"
+                "QPushButton:hover{background:rgba(255,255,255,.28);}"
+            )
 
     def _apply_hdr_btn_style(self, btn: QPushButton) -> None:
         btn.setStyleSheet(
@@ -5181,6 +5214,8 @@ class TabPage(QWidget):
             panel.sig_cue.connect(self.sig_cue)
             panel.sig_focus.connect(self.sig_focus)
             panel.sig_activated.connect(self.sig_activated)
+            if self._cols == 1 and self._rows == 1:
+                panel.set_automix_visible(True)
             self._panels.append(panel)
             g.addWidget(panel, r, c)
         for c in range(self._cols):  g.setColumnStretch(c, 1)
@@ -7414,6 +7449,15 @@ class MainWindow(QMainWindow):
         self._splash_msg('Inicializando áudio...', 20)
         self._engine        = AudioEngine()
         self._pre_engine    = AudioEngine()
+        self._xfade_engine  = AudioEngine()
+        self._xfade_active      = False
+        self._xfade_next_path: str | None = None
+        self._xfade_next_row: int = -1
+        self._xfade_step        = 0
+        self._xfade_target_vol: float = 1.0
+        self._xfade_timer       = QTimer(self)
+        self._xfade_timer.setInterval(100)
+        self._xfade_timer.timeout.connect(self._xfade_tick)
         self._pre_current:  str | None = None
         self._pre_load_play = False
         self._cue_engine    = CueEngine()
@@ -7964,6 +8008,10 @@ class MainWindow(QMainWindow):
         pt.sig_seek  .connect(pe.seek)
         pt.sig_volume.connect(pe.set_volume)
 
+        xe = self._xfade_engine
+        xe.sig_loaded.connect(self._on_xfade_loaded)
+        xe.sig_ended .connect(self._on_xfade_ended)
+
         self._cue_window.sig_cue_changed.connect(self._on_cue_changed)
 
         for i, b in enumerate(self._cue_btns):
@@ -8344,6 +8392,8 @@ class MainWindow(QMainWindow):
 
     # ── slots ─────────────────────────────────────────────────────────────
     def _play(self, path: str):
+        if self._xfade_active:
+            self._cancel_xfade()
         self._switch_player_tab(0)
         self._current      = path
         self._pending_path = path
@@ -8401,6 +8451,8 @@ class MainWindow(QMainWindow):
             cb()
 
     def _stop(self):
+        if self._xfade_active:
+            self._cancel_xfade()
         self._engine.stop()
         self._current = None
         for pg in self._pages:
@@ -8409,6 +8461,14 @@ class MainWindow(QMainWindow):
 
     def _on_pos(self, frac: float):
         self._transport.set_pos(frac, self._engine.pos_seconds())
+        if (not self._xfade_active
+                and self._cur_panel is not None
+                and getattr(self._cur_panel, '_automix', False)):
+            dur = self._engine.duration
+            if dur > 10:
+                remaining = dur - self._engine.pos_seconds()
+                if 0 < remaining <= 5.0:
+                    self._start_xfade()
 
     def _on_vu(self, l: float, r: float):
         self._hvu_l.set_level(l)
@@ -8433,6 +8493,9 @@ class MainWindow(QMainWindow):
                 self._cur_panel._list.scrollTo(self._cur_panel._model.index(row))
 
     def _on_ended(self):
+        if self._xfade_active:
+            self._complete_xfade()
+            return
         if self._cur_panel is not None and self._cur_row >= 0:
             repeat = self._cur_panel._repeat
             songs  = self._cur_panel._model.paths()
@@ -8461,6 +8524,133 @@ class MainWindow(QMainWindow):
         for pg in self._pages:
             pg.set_playing(None)
         self._refresh_cue_buttons()
+
+    # ── auto mix (crossfade) ─────────────────────────────────────────────────
+    def _start_xfade(self):
+        panel = self._cur_panel
+        if panel is None:
+            return
+        songs  = panel._model.paths()
+        repeat = panel._repeat
+        if repeat == 1:
+            next_row = self._cur_row
+        else:
+            next_row = self._cur_row + 1
+            if next_row >= len(songs):
+                if repeat == 2 and songs:
+                    next_row = 0
+                else:
+                    return
+        if next_row < 0 or next_row >= len(songs):
+            return
+
+        self._xfade_active     = True
+        self._xfade_next_path  = songs[next_row]
+        self._xfade_next_row   = next_row
+        self._xfade_step       = 0
+        self._xfade_target_vol = self._engine._volume
+
+        self._xfade_engine.set_volume(0.0)
+        self._xfade_engine.load(self._xfade_next_path)
+        self._xfade_timer.start()
+
+    def _on_xfade_loaded(self, success: bool):
+        if success and self._xfade_active:
+            self._xfade_engine.play()
+
+    def _on_xfade_ended(self):
+        pass  # xfade track ended before main; harmless
+
+    def _xfade_tick(self):
+        if not self._xfade_active:
+            self._xfade_timer.stop()
+            return
+        self._xfade_step += 1
+        t   = min(self._xfade_step / 50, 1.0)
+        vol = self._xfade_target_vol
+        self._engine.set_volume(vol * (1.0 - t))
+        self._xfade_engine.set_volume(vol * t)
+        if self._xfade_step >= 50:
+            self._xfade_timer.stop()
+
+    def _cancel_xfade(self):
+        self._xfade_timer.stop()
+        self._xfade_active = False
+        self._xfade_engine.stop()
+        self._engine.set_volume(self._xfade_target_vol)
+
+    def _complete_xfade(self):
+        self._xfade_timer.stop()
+        self._xfade_active = False
+
+        next_path = self._xfade_next_path
+        next_row  = self._xfade_next_row
+        panel     = self._cur_panel
+        old_main  = self._engine
+        old_xfade = self._xfade_engine
+
+        self._rewire_main_engine(old_main, old_xfade)
+        self._rewire_xfade_engine(old_xfade, old_main)
+
+        self._engine       = old_xfade
+        self._xfade_engine = old_main
+
+        self._engine.set_volume(self._xfade_target_vol)
+        self._xfade_engine.stop()
+
+        self._current      = next_path
+        self._pending_path = next_path
+        self._cur_row      = next_row
+
+        self._transport.set_song(display_name(next_path))
+        self._transport.set_cover(get_cover_pixmap(next_path))
+        self._transport.set_duration(self._engine.duration)
+        self._transport.set_state('playing')
+        for pg in self._pages:
+            pg.set_playing(next_path)
+        self._refresh_cue_buttons()
+        if panel:
+            panel._list.setCurrentIndex(panel._model.index(next_row))
+            panel._list.scrollTo(panel._model.index(next_row))
+
+    def _rewire_main_engine(self, old_e, new_e):
+        t = self._transport
+        for sig, slot in [
+            (t.sig_play,   old_e.play),
+            (t.sig_pause,  old_e.pause),
+            (t.sig_seek,   old_e.seek),
+            (t.sig_volume, old_e.set_volume),
+        ]:
+            try: sig.disconnect(slot)
+            except Exception: pass
+        for sig, slot in [
+            (old_e.sig_pos,    self._on_pos),
+            (old_e.sig_state,  t.set_state),
+            (old_e.sig_dur,    t.set_duration),
+            (old_e.sig_vu,     self._on_vu),
+            (old_e.sig_ended,  self._on_ended),
+            (old_e.sig_loaded, self._on_load_result),
+        ]:
+            try: sig.disconnect(slot)
+            except Exception: pass
+        t.sig_play  .connect(new_e.play)
+        t.sig_pause .connect(new_e.pause)
+        t.sig_seek  .connect(new_e.seek)
+        t.sig_volume.connect(new_e.set_volume)
+        new_e.sig_pos   .connect(self._on_pos)
+        new_e.sig_state .connect(t.set_state)
+        new_e.sig_dur   .connect(t.set_duration)
+        new_e.sig_vu    .connect(self._on_vu)
+        new_e.sig_ended .connect(self._on_ended)
+        new_e.sig_loaded.connect(self._on_load_result)
+
+    def _rewire_xfade_engine(self, old_xe, new_xe):
+        try: old_xe.sig_loaded.disconnect(self._on_xfade_loaded)
+        except Exception: pass
+        try: old_xe.sig_ended .disconnect(self._on_xfade_ended)
+        except Exception: pass
+        new_xe.sig_loaded.connect(self._on_xfade_loaded)
+        new_xe.sig_ended .connect(self._on_xfade_ended)
 
     # ── pré-escuta ────────────────────────────────────────────────────────────
     def _switch_player_tab(self, idx: int):
