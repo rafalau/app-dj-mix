@@ -4307,8 +4307,9 @@ class PlaylistPanel(QWidget):
         self._name         = name
         self._default_name = name
         self._color        = color
-        self._repeat   = 0   # 0=off  1=repeat one  2=repeat all
-        self._automix  = False
+        self._repeat            = 0   # 0=off  1=repeat one  2=repeat all
+        self._automix           = False
+        self._automix_fade_secs = 5
         self._style_state  = None
         self._hdr_inactive = f"background:{PLAYLIST_COLORS['header']};border-radius:3px 3px 0 0;"
         self.setAcceptDrops(True)
@@ -4345,8 +4346,10 @@ class PlaylistPanel(QWidget):
         self._btn_automix = QPushButton('AUTO MIX')
         self._btn_automix.setFixedSize(58, 20)
         self._btn_automix.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._btn_automix.setToolTip('Auto Mix: crossfade automático de 5s entre músicas')
+        self._btn_automix.setToolTip('Auto Mix: crossfade automático de 5s entre músicas\nClique direito para alterar a duração')
         self._btn_automix.clicked.connect(self._toggle_automix)
+        self._btn_automix.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._btn_automix.customContextMenuRequested.connect(self._automix_ctx_menu)
         self._btn_automix.setVisible(False)
         self._apply_automix_style()
         hl.addWidget(self._btn_automix)
@@ -4528,6 +4531,31 @@ class PlaylistPanel(QWidget):
         self._automix = not self._automix
         self._apply_automix_style()
         self.sig_automix_changed.emit(self._automix)
+
+    def _automix_ctx_menu(self):
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            f"QMenu{{background:{C['panel2']};border:1px solid {C['border2']};"
+            f"color:{C['text']};padding:4px;}}"
+            f"QMenu::item{{padding:6px 18px;border-radius:3px;font-size:12px;}}"
+            f"QMenu::item:selected{{background:{C['sel']};color:#fff;}}"
+            f"QMenu::item:checked{{font-weight:bold;}}"
+        )
+        lbl = menu.addAction('DURAÇÃO DO FADE:')
+        lbl.setEnabled(False)
+        menu.addSeparator()
+        for secs in (5, 10, 15):
+            act = menu.addAction(f'{secs} segundos')
+            act.setCheckable(True)
+            act.setChecked(self._automix_fade_secs == secs)
+            act.setData(secs)
+        chosen = menu.exec(QCursor.pos())
+        if chosen and chosen.data():
+            self._automix_fade_secs = chosen.data()
+            self._btn_automix.setToolTip(
+                f'Auto Mix: crossfade automático de {self._automix_fade_secs}s entre músicas\n'
+                f'Clique direito para alterar a duração'
+            )
 
     def _apply_automix_style(self):
         if self._automix:
@@ -7454,6 +7482,7 @@ class MainWindow(QMainWindow):
         self._xfade_next_path: str | None = None
         self._xfade_next_row: int = -1
         self._xfade_step        = 0
+        self._xfade_total_steps = 50
         self._xfade_target_vol: float = 1.0
         self._xfade_timer       = QTimer(self)
         self._xfade_timer.setInterval(100)
@@ -8464,10 +8493,11 @@ class MainWindow(QMainWindow):
         if (not self._xfade_active
                 and self._cur_panel is not None
                 and getattr(self._cur_panel, '_automix', False)):
-            dur = self._engine.duration
-            if dur > 10:
+            dur        = self._engine.duration
+            fade_secs  = getattr(self._cur_panel, '_automix_fade_secs', 5)
+            if dur > fade_secs * 2:
                 remaining = dur - self._engine.pos_seconds()
-                if 0 < remaining <= 5.0:
+                if 0 < remaining <= fade_secs:
                     self._start_xfade()
 
     def _on_vu(self, l: float, r: float):
@@ -8544,11 +8574,12 @@ class MainWindow(QMainWindow):
         if next_row < 0 or next_row >= len(songs):
             return
 
-        self._xfade_active     = True
-        self._xfade_next_path  = songs[next_row]
-        self._xfade_next_row   = next_row
-        self._xfade_step       = 0
-        self._xfade_target_vol = self._engine._volume
+        self._xfade_active      = True
+        self._xfade_next_path   = songs[next_row]
+        self._xfade_next_row    = next_row
+        self._xfade_step        = 0
+        self._xfade_total_steps = getattr(panel, '_automix_fade_secs', 5) * 10
+        self._xfade_target_vol  = self._engine._volume
 
         self._xfade_engine.set_volume(0.0)
         self._xfade_engine.load(self._xfade_next_path)
@@ -8571,11 +8602,11 @@ class MainWindow(QMainWindow):
             self._xfade_timer.stop()
             return
         self._xfade_step += 1
-        t   = min(self._xfade_step / 50, 1.0)
+        t   = min(self._xfade_step / self._xfade_total_steps, 1.0)
         vol = self._xfade_target_vol
         self._engine.set_volume(vol * (1.0 - t))
         self._xfade_engine.set_volume(vol * t)
-        if self._xfade_step >= 50:
+        if self._xfade_step >= self._xfade_total_steps:
             self._xfade_timer.stop()
 
     def _cancel_xfade(self):
