@@ -9361,7 +9361,7 @@ class MainWindow(QMainWindow):
             subprocess.Popen(
                 f'cmd /c timeout /t 1 /nobreak >nul && start "" "{exe}"',
                 shell=True,
-                creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+                creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW,
             )
             os._exit(0)
         else:
