@@ -8556,6 +8556,11 @@ class MainWindow(QMainWindow):
 
     def _on_xfade_loaded(self, success: bool):
         if success and self._xfade_active:
+            path        = self._xfade_next_path
+            default_idx = CUE_DEFAULT_START.get(path) if path else None
+            slots       = CUE_POINTS.get(path) if path else None
+            if default_idx is not None and slots and slots[default_idx] is not None:
+                self._xfade_engine.seek(slots[default_idx])
             self._xfade_engine.play()
 
     def _on_xfade_ended(self):
