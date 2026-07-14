@@ -8362,20 +8362,10 @@ class MainWindow(QMainWindow):
         )
 
     def _tab_layout_ctx_menu(self, tab_idx: int):
-        _ctx_style = f"""
-            QMenu{{background:{C['panel2']};border:1px solid {C['border2']};
-                   color:{C['text']};padding:4px;}}
-            QMenu::item{{padding:6px 18px;border-radius:3px;font-size:13px;}}
-            QMenu::item:selected{{background:{C['sel']};color:#ffffff;}}
-        """
-        menu = QMenu(self)
-        menu.setStyleSheet(_ctx_style)
-        act = menu.addAction('SELECIONAR LAYOUT...')
-        if menu.exec(QCursor.pos()) == act:
-            cols, rows = self._tab_layouts[tab_idx]
-            dlg = LayoutDialog(cols, rows, parent=self)
-            if dlg.exec():
-                self._set_tab_layout(tab_idx, *dlg.chosen())
+        cols, rows = self._tab_layouts[tab_idx]
+        dlg = LayoutDialog(cols, rows, parent=self)
+        if dlg.exec():
+            self._set_tab_layout(tab_idx, *dlg.chosen())
 
     def _set_tab_layout(self, tab_idx: int, cols: int, rows: int):
         if (cols, rows) == self._tab_layouts[tab_idx]:
