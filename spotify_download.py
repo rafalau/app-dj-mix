@@ -19,7 +19,7 @@ from PyQt6.QtCore import Qt, QSize, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QPlainTextEdit, QProgressBar, QFileDialog, QListWidget, QListWidgetItem,
-    QMessageBox, QWidget, QStackedWidget, QButtonGroup,
+    QMessageBox, QWidget,
 )
 
 
@@ -496,13 +496,16 @@ class SpotifyDownloadDialog(QDialog):
             | Qt.WindowType.WindowMaximizeButtonHint
             | Qt.WindowType.WindowCloseButtonHint
         )
-        self._worker: _DownloadWorker | None = None
+        self._worker: _DownloadWorker | _YtDlpWorker | None = None
         self._song_names: list[str] = []
         self._song_last_msg: dict[int, str] = {}
         self._version_worker: _VersionCheckWorker | None = None
         self._update_worker: _UpdateWorker | None = None
         self._folder = default_download_folder(default_folder)
         self._C = dict(colors) if colors else dict(_FALLBACK_COLORS)
+        self._pending_spotify: list[str] = []
+        self._ok_total = 0
+        self._failed_total: list[str] = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 18)
@@ -512,65 +515,27 @@ class SpotifyDownloadDialog(QDialog):
         title.setObjectName('title')
         root.addWidget(title)
 
-        # ── Alternância de fonte: dois botões estilo aba, sem "corpo" de
-        # QTabWidget (o pane dele brigava com o resto do layout) ──────────
-        source_row = QHBoxLayout()
-        source_row.setSpacing(4)
-        self._btn_src_ytm = QPushButton('YOUTUBE MUSIC')
-        self._btn_src_ytm.setObjectName('srcBtn')
-        self._btn_src_ytm.setCheckable(True)
-        self._btn_src_ytm.setChecked(True)
-        self._btn_src_spotify = QPushButton('SPOTIFY')
-        self._btn_src_spotify.setObjectName('srcBtn')
-        self._btn_src_spotify.setCheckable(True)
-        self._src_group = QButtonGroup(self)
-        self._src_group.setExclusive(True)
-        self._src_group.addButton(self._btn_src_ytm, 0)
-        self._src_group.addButton(self._btn_src_spotify, 1)
-        self._src_group.idClicked.connect(self._on_source_changed)
-        source_row.addWidget(self._btn_src_ytm)
-        source_row.addWidget(self._btn_src_spotify)
-        source_row.addStretch()
-        root.addLayout(source_row)
-
-        self._source_stack = QStackedWidget()
-        root.addWidget(self._source_stack)
-
-        # ── YouTube Music (padrão) ────────────────────────────────────
-        ytm_widget = QWidget()
-        yt_layout = QVBoxLayout(ytm_widget)
-        yt_layout.setContentsMargins(0, 8, 0, 0)
-        yt_hint = QLabel(
-            'Cole uma ou mais URLs do YouTube/YouTube Music (vídeo, playlist ou álbum), '
-            'uma por linha. Baixa direto — sem passar pelo Spotify. Metadados (título, '
-            'artista, capa) vêm do próprio vídeo.'
+        hint = QLabel(
+            'Cole URLs do YouTube, YouTube Music ou Spotify — uma por linha. '
+            'A fonte é detectada automaticamente.'
         )
-        yt_hint.setWordWrap(True)
-        yt_hint.setObjectName('hint')
-        yt_layout.addWidget(yt_hint)
-        self._yt_url_edit = QPlainTextEdit()
-        self._yt_url_edit.setPlaceholderText(
-            'https://music.youtube.com/watch?v=...\nhttps://www.youtube.com/watch?v=...')
-        self._yt_url_edit.setFixedHeight(80)
-        yt_layout.addWidget(self._yt_url_edit)
-        self._source_stack.addWidget(ytm_widget)
+        hint.setWordWrap(True)
+        hint.setObjectName('hint')
+        root.addWidget(hint)
 
-        # ── Spotify ────────────────────────────────────────────────────
-        spotify_widget = QWidget()
-        sp_layout = QVBoxLayout(spotify_widget)
-        sp_layout.setContentsMargins(0, 8, 0, 0)
-        sp_hint = QLabel(
-            'Cole uma ou mais URLs do Spotify (música, playlist ou álbum), uma por linha.'
-        )
-        sp_hint.setWordWrap(True)
-        sp_hint.setObjectName('hint')
-        sp_layout.addWidget(sp_hint)
         self._url_edit = QPlainTextEdit()
         self._url_edit.setPlaceholderText(
-            'https://open.spotify.com/playlist/...\nhttps://open.spotify.com/track/...')
-        self._url_edit.setFixedHeight(80)
-        sp_layout.addWidget(self._url_edit)
-        self._source_stack.addWidget(spotify_widget)
+            'https://music.youtube.com/watch?v=...\n'
+            'https://www.youtube.com/watch?v=...\n'
+            'https://open.spotify.com/track/...'
+        )
+        self._url_edit.setFixedHeight(90)
+        root.addWidget(self._url_edit)
+
+        self._invalid_lbl = QLabel('')
+        self._invalid_lbl.setWordWrap(True)
+        self._invalid_lbl.setObjectName('hint')
+        root.addWidget(self._invalid_lbl)
 
         lbl_folder = QLabel('PASTA DE DESTINO')
         lbl_folder.setObjectName('section')
@@ -696,13 +661,6 @@ class SpotifyDownloadDialog(QDialog):
                 border:1px solid {C['border2']};border-radius:5px;padding:5px 8px;
             }}
             QLineEdit:read-only{{color:{C['text_dim']};}}
-            QPushButton#srcBtn{{
-                background:{C['panel2']};color:{C['text_dim']};
-                border:1px solid {C['border2']};border-radius:5px;
-                padding:6px 16px;font-size:11px;font-weight:bold;letter-spacing:1px;
-            }}
-            QPushButton#srcBtn:checked{{background:{C['accent']};color:#ffffff;border-color:{C['accent']};}}
-            QPushButton#srcBtn:hover{{border-color:{C['accent_lt']};}}
             QListWidget{{
                 background:{C['panel']};color:{C['text']};
                 border:1px solid {C['border2']};border-radius:5px;
@@ -840,14 +798,28 @@ class SpotifyDownloadDialog(QDialog):
             self._folder = folder
             self._folder_edit.setText(folder)
 
-    # ── fonte (YouTube Music / Spotify) ─────────────────────────────────────
-    def _on_source_changed(self, idx: int) -> None:
-        self._source_stack.setCurrentIndex(idx)
+    # ── classificação de URLs ───────────────────────────────────────────────
+    @staticmethod
+    def _classify(queries: list[str]) -> tuple[list[str], list[str], list[str]]:
+        """Separa queries em (spotify, youtube, inválidas).
+        Spotify: contém open.spotify.com
+        YouTube: contém youtube.com, youtu.be ou music.youtube.com
+        Inválidas: URLs de outros domínios (não spotify/youtube)"""
+        spotify, youtube, invalid = [], [], []
+        for q in queries:
+            low = q.lower()
+            if 'open.spotify.com' in low:
+                spotify.append(q)
+            elif any(d in low for d in ('youtube.com', 'youtu.be', 'music.youtube.com')):
+                youtube.append(q)
+            elif low.startswith('http://') or low.startswith('https://'):
+                invalid.append(q)
+            else:
+                youtube.append(q)  # texto livre → busca no YouTube Music
+        return spotify, youtube, invalid
 
     def _set_source_controls_enabled(self, enabled: bool) -> None:
-        self._btn_src_ytm.setEnabled(enabled)
-        self._btn_src_spotify.setEnabled(enabled)
-        self._source_stack.setEnabled(enabled)
+        self._url_edit.setEnabled(enabled)
 
     # ── log ────────────────────────────────────────────────────────────────
     def _log(self, msg: str) -> None:
@@ -856,17 +828,34 @@ class SpotifyDownloadDialog(QDialog):
 
     # ── download ───────────────────────────────────────────────────────────
     def _start_download(self) -> None:
-        is_spotify = self._btn_src_spotify.isChecked()
-        url_edit = self._url_edit if is_spotify else self._yt_url_edit
-        raw = url_edit.toPlainText().strip()
+        raw = self._url_edit.toPlainText().strip()
         if not raw:
-            QMessageBox.warning(self, 'Baixar Música', 'Cole ao menos uma URL.')
+            QMessageBox.warning(self, 'Baixar Música', 'Cole ao menos uma URL ou busca.')
             return
-        queries = [line.strip() for line in raw.splitlines() if line.strip()]
+        all_queries = [line.strip() for line in raw.splitlines() if line.strip()]
+        spotify_q, yt_q, invalid_q = self._classify(all_queries)
+
+        if invalid_q:
+            self._invalid_lbl.setText(
+                '⚠ URL(s) não reconhecida(s) (não é YouTube nem Spotify) — ignorada(s):\n'
+                + '\n'.join(f'  • {u}' for u in invalid_q)
+            )
+            self._invalid_lbl.setStyleSheet('color:#cc6633;font-size:11px;')
+        else:
+            self._invalid_lbl.setText('')
+
+        valid_total = len(spotify_q) + len(yt_q)
+        if not valid_total:
+            QMessageBox.warning(self, 'Baixar Música',
+                                'Nenhuma URL válida do YouTube ou Spotify encontrada.')
+            return
 
         self._song_list.clear()
         self._log_edit.clear()
-        self._song_last_msg: dict[int, str] = {}
+        self._song_last_msg = {}
+        self._ok_total = 0
+        self._failed_total = []
+        self._pending_spotify = spotify_q
         self._status_lbl.setText('')
         self._overall_bar.setRange(0, 1)
         self._overall_bar.setValue(0)
@@ -874,10 +863,15 @@ class SpotifyDownloadDialog(QDialog):
         self._btn_download.setEnabled(False)
         self._btn_cancel.setEnabled(True)
         self._set_source_controls_enabled(False)
-        self._log(f'Iniciando ({"Spotify" if is_spotify else "YouTube Music"}): {len(queries)} link(s)/busca(s).')
 
-        worker_cls = _DownloadWorker if is_spotify else _YtDlpWorker
-        self._worker = worker_cls(queries, self._folder, parent=self)
+        if yt_q:
+            self._log(f'Iniciando YouTube Music: {len(yt_q)} link(s)/busca(s).')
+            self._launch_worker(_YtDlpWorker, yt_q)
+        else:
+            self._launch_spotify()
+
+    def _launch_worker(self, cls, queries: list[str]) -> None:
+        self._worker = cls(queries, self._folder, parent=self)
         self._worker.sig_status.connect(self._status_lbl.setText)
         self._worker.sig_status.connect(self._log)
         self._worker.sig_search_done.connect(self._on_search_done)
@@ -886,6 +880,12 @@ class SpotifyDownloadDialog(QDialog):
         self._worker.sig_error.connect(self._on_error)
         self._worker.sig_finished.connect(self._on_finished)
         self._worker.start()
+
+    def _launch_spotify(self) -> None:
+        q = self._pending_spotify
+        self._pending_spotify = []
+        self._log(f'Iniciando Spotify: {len(q)} link(s).')
+        self._launch_worker(_DownloadWorker, q)
 
     def _cancel_download(self) -> None:
         if self._worker:
@@ -930,21 +930,31 @@ class SpotifyDownloadDialog(QDialog):
         QMessageBox.warning(self, 'Baixar Música', message.splitlines()[0][:200])
 
     def _on_finished(self, ok_count: int, failed: list[str]) -> None:
+        self._ok_total += ok_count
+        self._failed_total += failed
+
+        # Se ainda há Spotify pendente, encadeia agora
+        if self._pending_spotify:
+            self._launch_spotify()
+            return
+
+        # Tudo concluído
         self._btn_download.setEnabled(True)
         self._btn_cancel.setEnabled(False)
         self._set_source_controls_enabled(True)
-        if failed:
+        ok = self._ok_total
+        fail = self._failed_total
+        if fail:
             self._status_lbl.setText(
-                f'Concluído: {ok_count} baixada(s), {len(failed)} falhou(aram) — veja o LOG.'
+                f'Concluído: {ok} baixada(s), {len(fail)} falhou(aram) — veja o LOG.'
             )
-            self._log(f'Concluído: {ok_count} baixada(s), {len(failed)} falhou(aram):')
-            for name in failed:
+            self._log(f'Concluído: {ok} baixada(s), {len(fail)} falhou(aram):')
+            for name in fail:
                 self._log(f'  ✖ {name}')
         else:
-            self._status_lbl.setText(f'Concluído: {ok_count} música(s) baixada(s) com sucesso.')
-            self._log(f'Concluído: {ok_count} música(s) baixada(s) com sucesso.')
+            self._status_lbl.setText(f'Concluído: {ok} música(s) baixada(s) com sucesso.')
+            self._log(f'Concluído: {ok} música(s) baixada(s) com sucesso.')
             self._url_edit.clear()
-            self._yt_url_edit.clear()
             self._song_list.clear()
 
     def closeEvent(self, event) -> None:
