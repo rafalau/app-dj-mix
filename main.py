@@ -4313,6 +4313,10 @@ class PlaylistPanel(QWidget):
         _PANEL_REGISTRY[id(self)] = self
         self._build()
         self._model._panel_id = id(self)
+        self._norm_cache: list[tuple[str, str, str]] = []
+        self._model.modelReset.connect(self._rebuild_norm_cache)
+        self._model.rowsInserted.connect(self._rebuild_norm_cache)
+        self._model.rowsRemoved.connect(self._rebuild_norm_cache)
 
     def _build(self):
         layout = QVBoxLayout(self)
@@ -4413,7 +4417,11 @@ class PlaylistPanel(QWidget):
         _pi.end()
         self._filter_edit.addAction(
             QIcon(_px), QLineEdit.ActionPosition.LeadingPosition)
-        self._filter_edit.textChanged.connect(self.filter)
+        self._filter_timer = QTimer()
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(150)
+        self._filter_timer.timeout.connect(self._do_filter)
+        self._filter_edit.textChanged.connect(lambda _: self._filter_timer.start())
         shl.addWidget(self._filter_edit)
 
         self._btn_clear = QPushButton('✕')
@@ -5079,17 +5087,42 @@ class PlaylistPanel(QWidget):
         self._model.load_paths(paths, names)
         self._upd_count()
 
-    def filter(self, q: str) -> None:
-        q_n = _normalize(q) if q else ''
+    def _rebuild_norm_cache(self) -> None:
+        cache = []
         for i in range(self._model.rowCount()):
             path = self._model.path_at(i) or ''
             name = self._model.name_at(i) or ''
-            hidden = bool(q_n) and (
-                q_n not in _normalize(name)
-                and q_n not in _normalize(Path(path).name)
-                and q_n not in _normalize(get_artist(path))
-            )
-            self._list.setRowHidden(i, hidden)
+            cache.append((
+                _normalize(name),
+                _normalize(Path(path).name),
+                _normalize(get_artist(path)),
+            ))
+        self._norm_cache = cache
+
+    def filter(self, q: str) -> None:
+        self._filter_edit.blockSignals(True)
+        self._filter_edit.setText(q)
+        self._filter_edit.blockSignals(False)
+        self._filter_timer.stop()
+        self._do_filter()
+
+    def _do_filter(self) -> None:
+        q_n = _normalize(self._filter_edit.text()) if self._filter_edit.text() else ''
+        cache = self._norm_cache
+        if not cache:
+            cache = [('' , '', '')] * self._model.rowCount()
+        self._list.setUpdatesEnabled(False)
+        try:
+            for i, (n_name, n_file, n_artist) in enumerate(cache):
+                hidden = bool(q_n) and (
+                    q_n not in n_name
+                    and q_n not in n_file
+                    and q_n not in n_artist
+                )
+                if self._list.isRowHidden(i) != hidden:
+                    self._list.setRowHidden(i, hidden)
+        finally:
+            self._list.setUpdatesEnabled(True)
 
     def set_playing(self, path: str | None) -> None:
         self._model.set_playing(path)
