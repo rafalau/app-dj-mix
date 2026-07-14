@@ -6519,7 +6519,7 @@ class LayoutDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle('Layout das Playlists')
         self.setModal(True)
-        self.setFixedSize(430, 370)
+        self.setFixedSize(520, 390)
         self.setStyleSheet(f"background:{C['bg']};color:{C['text']};")
         self._cols = current_cols
         self._rows = current_rows
