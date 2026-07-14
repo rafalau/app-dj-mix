@@ -949,4 +949,9 @@ class SpotifyDownloadDialog(QDialog):
     def closeEvent(self, event) -> None:
         if self._worker and self._worker.isRunning():
             self._worker.cancel()
+        self._song_list.clear()
+        self._log_edit.clear()
+        self._status_lbl.setText('')
+        self._overall_lbl.setText('')
+        self._overall_bar.setValue(0)
         super().closeEvent(event)
