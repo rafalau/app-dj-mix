@@ -260,6 +260,24 @@ class _DownloadWorker(QThread):
         self.sig_finished.emit(ok, failed)
 
 
+def _ffmpeg_location() -> str | None:
+    """Retorna o diretório que contém ffmpeg.exe para passar ao yt-dlp.
+    Prioridade: 1) bundled no _MEIPASS (build), 2) ~/.spotdl/ffmpeg.exe (source)."""
+    import os
+    if getattr(sys, 'frozen', False):
+        meipass = getattr(sys, '_MEIPASS', '')
+        if meipass and os.path.isfile(os.path.join(meipass, 'ffmpeg.exe')):
+            return meipass
+    try:
+        from spotdl.utils.ffmpeg import get_local_ffmpeg
+        lf = get_local_ffmpeg()
+        if lf and lf.is_file():
+            return str(lf.parent)
+    except Exception:
+        pass
+    return None
+
+
 def _embed_thumbnail_mp3(filepath: str, thumbnail_url: str) -> bool:
     """Baixa a thumbnail e embute como capa via mutagen. Feito à mão (em vez de
     usar o EmbedThumbnail do yt-dlp) porque aquele depende de conversão via
@@ -386,6 +404,7 @@ class _YtDlpWorker(QThread):
                 elif d.get('status') == 'finished':
                     self.sig_song_progress.emit(idx, 99, 'Convertendo')
 
+            _ff = _ffmpeg_location()
             ydl_opts = {
                 'format': 'bestaudio/best',
                 'outtmpl': str(Path(self._output_dir) / '%(title)s.%(ext)s'),
@@ -398,6 +417,7 @@ class _YtDlpWorker(QThread):
                 'noprogress': True,
                 'noplaylist': True,
                 'progress_hooks': [hook],
+                **({'ffmpeg_location': _ff} if _ff else {}),
             }
 
             success = False

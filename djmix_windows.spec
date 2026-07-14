@@ -21,6 +21,17 @@ rich_datas,      rich_binaries,      rich_hiddenimports      = _ca('rich')
 pydantic_datas,  pydantic_binaries,  pydantic_hiddenimports  = _ca('pydantic')
 fastapi_datas,   fastapi_binaries,   fastapi_hiddenimports   = _ca('fastapi')
 uvicorn_datas,   uvicorn_binaries,   uvicorn_hiddenimports   = _ca('uvicorn')
+pykakasi_datas,  pykakasi_binaries,  pykakasi_hiddenimports  = _ca('pykakasi')
+
+# ffmpeg do spotdl (~/.spotdl/ffmpeg.exe) — necessário para conversão de áudio
+from pathlib import Path as _Path
+_spotdl_ffmpeg = _Path.home() / '.spotdl' / 'ffmpeg.exe'
+_spotdl_ffprobe = _Path.home() / '.spotdl' / 'ffprobe.exe'
+_ffmpeg_datas = []
+if _spotdl_ffmpeg.is_file():
+    _ffmpeg_datas.append((str(_spotdl_ffmpeg), '.'))
+if _spotdl_ffprobe.is_file():
+    _ffmpeg_datas.append((str(_spotdl_ffprobe), '.'))
 
 _qt_translations = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
 
@@ -44,7 +55,8 @@ a = Analysis(
     binaries=(
         av_binaries + spotdl_binaries + ytdlp_binaries +
         spotipy_binaries + ytmusic_binaries + rich_binaries +
-        pydantic_binaries + fastapi_binaries + uvicorn_binaries
+        pydantic_binaries + fastapi_binaries + uvicorn_binaries +
+        pykakasi_binaries
     ),
     datas=[
         ('fonts',               'fonts'),
@@ -57,6 +69,7 @@ a = Analysis(
         av_datas + spotdl_datas + ytdlp_datas +
         spotipy_datas + ytmusic_datas + rich_datas +
         pydantic_datas + fastapi_datas + uvicorn_datas +
+        pykakasi_datas + _ffmpeg_datas +
         _meta
     ),
     hiddenimports=[
@@ -99,7 +112,8 @@ a = Analysis(
     ] + (
         av_hiddenimports + spotdl_hiddenimports + ytdlp_hiddenimports +
         spotipy_hiddenimports + ytmusic_hiddenimports + rich_hiddenimports +
-        pydantic_hiddenimports + fastapi_hiddenimports + uvicorn_hiddenimports
+        pydantic_hiddenimports + fastapi_hiddenimports + uvicorn_hiddenimports +
+        pykakasi_hiddenimports
     ),
     hookspath=[],
     hooksconfig={},
