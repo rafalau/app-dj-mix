@@ -15,6 +15,8 @@ import threading
 import unicodedata
 import urllib.request
 import sqlite3
+import logging
+import traceback
 from pathlib import Path
 
 try:
@@ -816,6 +818,25 @@ PANEL_HEADERS = [
 DATA_FILE = Path.home() / '.djmixplayer' / 'playlists.json'
 DB_FILE   = Path.home() / '.djmixplayer' / 'library.db'
 SFX_CACHE_DIR = Path.home() / '.djmixplayer' / 'sfx_cache'
+LOG_FILE  = Path.home() / '.djmixplayer' / 'djmixplayer.log'
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+def _setup_logging() -> logging.Logger:
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    from logging.handlers import RotatingFileHandler
+    _logger = logging.getLogger('djmixplayer')
+    _logger.setLevel(logging.DEBUG)
+    if not _logger.handlers:
+        _fh = RotatingFileHandler(
+            str(LOG_FILE), maxBytes=1_000_000, backupCount=3, encoding='utf-8'
+        )
+        _fh.setFormatter(logging.Formatter(
+            '%(asctime)s [%(levelname)s] %(message)s', datefmt='%Y-%m-%d %H:%M:%S'
+        ))
+        _logger.addHandler(_fh)
+    return _logger
+
+log = _setup_logging()
 
 
 class Database:
@@ -1021,19 +1042,27 @@ class Database:
         """Return 8 pages × N panels as list[list[dict{name,repeat,songs}]]."""
         pages: list[list[dict]] = [[] for _ in range(8)]
         pls = self._conn.execute(
-            "SELECT id, page, panel, name, repeat FROM playlists ORDER BY page, panel").fetchall()
+            "SELECT id, page, panel, name, repeat FROM playlists ORDER BY page, panel"
+        ).fetchall()
+        if not pls:
+            return pages
+        # Uma única query para todas as faixas de todas as playlists — elimina N+1
+        all_tracks = self._conn.execute(
+            "SELECT pt.playlist_id, t.path "
+            "FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id "
+            "ORDER BY pt.playlist_id, pt.position"
+        ).fetchall()
+        tracks_by_pl: dict[int, list[str]] = {}
+        for pl_id, path in all_tracks:
+            tracks_by_pl.setdefault(pl_id, []).append(path)
         for pl_id, page, panel, name, repeat in pls:
             if 0 <= page < 8 and panel >= 0:
                 while len(pages[page]) <= panel:
                     pages[page].append({'name': '', 'repeat': 0, 'songs': []})
-                rows = self._conn.execute(
-                    "SELECT t.path FROM playlist_tracks pt "
-                    "JOIN tracks t ON t.id = pt.track_id "
-                    "WHERE pt.playlist_id=? ORDER BY pt.position", (pl_id,)).fetchall()
                 pages[page][panel] = {
                     'name': name,
                     'repeat': repeat,
-                    'songs': [r[0] for r in rows],
+                    'songs': tracks_by_pl.get(pl_id, []),
                 }
         return pages
 
@@ -1333,6 +1362,33 @@ class Database:
 DB = Database()
 
 
+def _reset_database() -> None:
+    """Faz backup do banco corrompido/incompatível e remove para forçar início limpo."""
+    import shutil, datetime
+    stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    log.info(f'Iniciando reset do banco (stamp={stamp})')
+    for path in (DB_FILE, DATA_FILE):
+        if path.exists():
+            try:
+                bak = path.with_name(path.name + f'.bak_{stamp}')
+                shutil.move(str(path), str(bak))
+                log.info(f'Backup: {path} → {bak}')
+            except Exception:
+                log.warning(f'Não foi possível mover {path}, tentando deletar:\n' + traceback.format_exc())
+                try:
+                    path.unlink()
+                    log.info(f'Deletado: {path}')
+                except Exception:
+                    log.error(f'Falha ao deletar {path}:\n' + traceback.format_exc())
+    # Fecha conexão antiga se houver
+    try:
+        DB.close()
+    except Exception:
+        pass
+    DB._conn = None
+    log.info('Reset concluído')
+
+
 # ── Helpers ───────────────────────────────────────────────────────────────────
 def get_duration(path: str) -> str:
     try:
@@ -1513,6 +1569,8 @@ def _prime_artist_cache() -> None:
         pass
 
 
+_ARTIST_UNSAVED: dict[str, str] = {}   # lidos via get_artist() ainda não persistidos
+
 def get_artist(path: str) -> str:
     """Artista dos metadados (cacheado em memória + banco — filtro/busca
     chamam isso a cada tecla digitada / arquivo escaneado, então não dá pra
@@ -1530,7 +1588,23 @@ def get_artist(path: str) -> str:
         except Exception:
             pass
     _ARTIST_CACHE[path] = artist
+    # Acumula para persistir no banco em lote (evita 1 write por chamada)
+    _ARTIST_UNSAVED[path] = artist
+    if len(_ARTIST_UNSAVED) >= 50:
+        _flush_artist_cache()
     return artist
+
+
+def _flush_artist_cache() -> None:
+    """Persiste metadados de artista lidos on-demand no banco."""
+    if not _ARTIST_UNSAVED:
+        return
+    try:
+        entries = [(p, a, _file_mtime(p)) for p, a in _ARTIST_UNSAVED.items()]
+        DB.save_artist_cache(entries)
+        _ARTIST_UNSAVED.clear()
+    except Exception:
+        pass
 
 
 def _file_mtime(path: str) -> float:
@@ -3975,7 +4049,7 @@ class PlaylistModel(QAbstractListModel):
         self.beginResetModel()
         self._paths    = list(paths)
         self._path_set = set(paths)
-        self._names    = dict(names)
+        self._names    = names          # referência compartilhada — não copia 50k entradas
         self._missing  = dict(missing) if missing else {}
         self.endResetModel()
 
@@ -4317,9 +4391,10 @@ class PlaylistPanel(QWidget):
         self._build()
         self._model._panel_id = id(self)
         self._norm_cache: list[tuple[str, str, str]] = []
-        self._model.modelReset.connect(self._rebuild_norm_cache)
-        self._model.rowsInserted.connect(self._rebuild_norm_cache)
-        self._model.rowsRemoved.connect(self._rebuild_norm_cache)
+        self._norm_cache_dirty = True
+        self._model.modelReset.connect(self._mark_norm_cache_dirty)
+        self._model.rowsInserted.connect(self._mark_norm_cache_dirty)
+        self._model.rowsRemoved.connect(self._mark_norm_cache_dirty)
 
     def _build(self):
         layout = QVBoxLayout(self)
@@ -5148,6 +5223,9 @@ class PlaylistPanel(QWidget):
         self._model.load_paths(paths, names)
         self._upd_count()
 
+    def _mark_norm_cache_dirty(self) -> None:
+        self._norm_cache_dirty = True
+
     def _rebuild_norm_cache(self) -> None:
         cache = []
         for i in range(self._model.rowCount()):
@@ -5159,6 +5237,7 @@ class PlaylistPanel(QWidget):
                 _normalize(get_artist(path)),
             ))
         self._norm_cache = cache
+        self._norm_cache_dirty = False
 
     def filter(self, q: str) -> None:
         self._filter_edit.blockSignals(True)
@@ -5169,6 +5248,8 @@ class PlaylistPanel(QWidget):
 
     def _do_filter(self) -> None:
         q_n = _normalize(self._filter_edit.text()) if self._filter_edit.text() else ''
+        if self._norm_cache_dirty:
+            self._rebuild_norm_cache()
         cache = self._norm_cache
         if not cache:
             cache = [('' , '', '')] * self._model.rowCount()
@@ -7547,6 +7628,8 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(300, self._refresh_panel_styles)
         if HAS_UPDATER:
             QTimer.singleShot(4000, self._check_update)
+        # Inicia carregamento de metadados em background após o app abrir
+        QTimer.singleShot(800, self._start_metadata_loader)
 
     def _splash_msg(self, msg: str, progress: int = 0) -> None:
         if self._splash is not None:
@@ -7733,6 +7816,15 @@ class MainWindow(QMainWindow):
         tbl.addWidget(btn_clear_played)
 
         tbl.addStretch()
+
+        # Indicador de carregamento de metadados em background
+        self._lbl_meta = QLabel('')
+        self._lbl_meta.setStyleSheet(
+            f'color:{C["text_dim"]};font-size:10px;background:transparent;'
+        )
+        self._lbl_meta.setVisible(False)
+        tbl.addWidget(self._lbl_meta)
+        tbl.addSpacing(8)
 
         # Settings gear button
         self._btn_settings = QPushButton('⚙')
@@ -8314,6 +8406,40 @@ class MainWindow(QMainWindow):
                 panel.set_active(False)
 
     # ── tab navigation ────────────────────────────────────────────────────
+    def _load_tab_panels(self, idx: int) -> None:
+        """Popula os painéis de uma aba (lazy — só na primeira visita)."""
+        if idx in getattr(self, '_lazy_loaded_tabs', set()):
+            return
+        pages_data  = getattr(self, '_lazy_pages_data',  [])
+        track_names = getattr(self, '_lazy_track_names', {})
+        if idx >= len(self._pages):
+            return
+        page       = self._pages[idx]
+        page_panels = pages_data[idx] if idx < len(pages_data) else []
+        for panel_idx, panel_obj in enumerate(page.get_panels()):
+            d = page_panels[panel_idx] if panel_idx < len(page_panels) else {}
+            panel_obj._name = d.get('name', panel_obj._default_name)
+            panel_obj._lbl.setText(panel_obj._name)
+            panel_obj._repeat = int(d.get('repeat', 0)) % 3
+            panel_obj._apply_repeat_style()
+            if d.get('automix'):
+                panel_obj._automix = True
+                panel_obj._apply_automix_style()
+            try:
+                fade = int(d.get('automix_fade_secs', 5))
+                if fade in (5, 10, 15):
+                    panel_obj._automix_fade_secs = fade
+                    panel_obj._btn_automix.setToolTip(
+                        f'Auto Mix: crossfade automático de {fade}s entre músicas\n'
+                        f'Clique direito para alterar a duração'
+                    )
+            except (TypeError, ValueError):
+                pass
+            panel_obj.load_paths(d.get('songs', []), track_names)
+            panel_obj._upd_count()
+        self._lazy_loaded_tabs.add(idx)
+        log.info(f'_load_tab_panels: aba {idx} carregada')
+
     def _switch_tab(self, idx: int):
         self._stack.setCurrentIndex(idx)
         self._update_tab_btns(idx)
@@ -9432,11 +9558,7 @@ class MainWindow(QMainWindow):
             # playlists — collect current state from UI
             pages_data = []
             for page in self._pages:
-                panel_dicts = []
-                for panel_obj in page.get_panels():
-                    panel_dicts.append(panel_obj.to_dict())
-                pages_data.append(panel_dicts)
-
+                pages_data.append([p.to_dict() for p in page.get_panels()])
             DB.save_playlists(pages_data)
             DB.save_cue_points(CUE_POINTS, CUE_FADEIN)
             DB.save_default_cues(CUE_DEFAULT_START)
@@ -9448,28 +9570,50 @@ class MainWindow(QMainWindow):
             DB.save_played_history(PLAYED_PATHS)
 
         except Exception as e:
+            log.error('Erro ao salvar dados (_save):\n' + traceback.format_exc())
             print(f"save data: {e}")
-            import traceback; traceback.print_exc()
+            traceback.print_exc()
 
     def _load(self) -> None:
         # ── open database ──────────────────────────────────────────────────
         if not DB_FILE.exists() and DATA_FILE.exists():
             # One-time migration from legacy JSON
+            log.info(f'Migrando playlists.json → library.db  (arquivo: {DATA_FILE})')
             splash = getattr(self, '_splash', None)
             if splash:
                 splash.set_status('Migrando biblioteca para banco de dados...', 60)
-            DB.migrate_from_json(DATA_FILE, splash=splash)
-            # Rename old file to .bak so we don't migrate again
             try:
-                DATA_FILE.rename(DATA_FILE.with_suffix('.json.bak'))
-            except Exception:
-                pass
+                DB.migrate_from_json(DATA_FILE, splash=splash)
+                log.info('Migração concluída com sucesso')
+                try:
+                    DATA_FILE.rename(DATA_FILE.with_suffix('.json.bak'))
+                except Exception:
+                    pass
+            except Exception as _mig_err:
+                log.error('Falha na migração do JSON:\n' + traceback.format_exc())
+                print(f"[DJ Mix] Falha na migração do JSON: {_mig_err} — iniciando banco limpo.")
+                try:
+                    import datetime
+                    _stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+                    _err_name = DATA_FILE.with_name(f'playlists_erro_{_stamp}.json')
+                    DATA_FILE.rename(_err_name)
+                    log.info(f'JSON problemático renomeado para: {_err_name}')
+                except Exception:
+                    pass
+                # Remove banco parcialmente criado para forçar início limpo
+                try:
+                    if DB_FILE.exists():
+                        DB_FILE.unlink()
+                        log.info('Banco parcial removido — próxima abertura será limpa')
+                except Exception:
+                    pass
 
         if not DB_FILE.exists():
             return
 
         try:
             # ── settings ───────────────────────────────────────────────────
+            log.info('_load: carregando settings')
             settings = DB.get_settings()
 
             self._main_device  = settings.get('main_device', '')
@@ -9477,9 +9621,12 @@ class MainWindow(QMainWindow):
             self._music_folder = settings.get('music_folder', '')
             global _MUSIC_FOLDER
             _MUSIC_FOLDER = self._music_folder
+            log.info(f'_load: main_device={self._main_device!r}  cue_device={self._cue_device!r}')
             if self._main_device:
+                log.info('_load: configurando dispositivo de saída principal')
                 self._engine.set_device(self._main_device)
             if self._cue_device:
+                log.info('_load: configurando dispositivo de cue')
                 self._cue_engine.set_device(self._cue_device)
                 self._pre_engine.set_device(self._cue_device)
             self._refresh_search_btn()
@@ -9491,12 +9638,15 @@ class MainWindow(QMainWindow):
                 pass
 
             # ── cue points ─────────────────────────────────────────────────
+            log.info('_load: carregando cue points')
             cue_pts, cue_fi = DB.load_cue_points()
             CUE_POINTS.update(cue_pts)
             CUE_FADEIN.update(cue_fi)
             CUE_DEFAULT_START.update(DB.load_default_cues())
+            log.info(f'_load: {len(cue_pts)} cue points carregados')
 
             # ── slot labels / colors (antes de refreshar botões) ───────────
+            log.info('_load: carregando labels de slots')
             sfx_lbl, sfx_col = DB.load_slot_labels('sfx')
             SFX_LABELS.update(sfx_lbl)
             SFX_COLORS.update(sfx_col)
@@ -9505,12 +9655,14 @@ class MainWindow(QMainWindow):
             PLAY_DECK_COLORS.update(deck_col)
 
             # ── sfx slots ──────────────────────────────────────────────────
+            log.info('_load: carregando SFX slots')
             sfx_slots = DB.load_sfx_slots()
             for i, path in enumerate(sfx_slots):
                 if path:
                     self._sfx_engine.set_slot(i, path)
                     self._sfx_refresh_btn(i)
 
+            log.info('_load: carregando play deck slots')
             pd_slots = DB.load_play_deck_slots()
             for i, path in enumerate(pd_slots):
                 if path:
@@ -9518,13 +9670,17 @@ class MainWindow(QMainWindow):
                     if self._deck_panel:
                         self._deck_panel.refresh_btn(i, path)
 
+            log.info('_load: carregando SFX trim / pruning cache')
             SFX_TRIM.update(DB.load_sfx_trim())
             _prune_sfx_cache()
 
             # ── played history ─────────────────────────────────────────────
+            log.info('_load: carregando histórico de reprodução')
             PLAYED_PATHS.update(DB.load_played_history())
+            log.info(f'_load: {len(PLAYED_PATHS)} faixas no histórico')
 
             # ── per-tab layouts ────────────────────────────────────────────
+            log.info('_load: aplicando layouts de abas')
             saved_layouts_str = settings.get('tab_layouts', '')
             if saved_layouts_str:
                 parsed: list[tuple[int, int]] = []
@@ -9556,36 +9712,58 @@ class MainWindow(QMainWindow):
                 self._update_tab_btns(0)
 
             # ── playlists (no file I/O — reads from DB cache) ──────────────
+            log.info('_load: consultando playlists no banco')
             pages_data = DB.load_playlists()
+            log.info('_load: consultando nomes de faixas')
             track_names = DB.get_track_names()
+            log.info(f'_load: {len(track_names)} faixas encontradas — populando painéis')
 
-            for page_idx, page in enumerate(self._pages):
-                page_panels = pages_data[page_idx] if page_idx < len(pages_data) else []
-                for panel_idx, panel_obj in enumerate(page.get_panels()):
-                    d = page_panels[panel_idx] if panel_idx < len(page_panels) else {}
-                    panel_obj._name = d.get('name', panel_obj._default_name)
-                    panel_obj._lbl.setText(panel_obj._name)
-                    panel_obj._repeat = int(d.get('repeat', 0)) % 3
-                    panel_obj._apply_repeat_style()
-                    if d.get('automix'):
-                        panel_obj._automix = True
-                        panel_obj._apply_automix_style()
-                    try:
-                        fade = int(d.get('automix_fade_secs', 5))
-                        if fade in (5, 10, 15):
-                            panel_obj._automix_fade_secs = fade
-                            panel_obj._btn_automix.setToolTip(
-                                f'Auto Mix: crossfade automático de {fade}s entre músicas\n'
-                                f'Clique direito para alterar a duração'
-                            )
-                    except (TypeError, ValueError):
-                        pass
-                    panel_obj.load_paths(d.get('songs', []), track_names)
-                    panel_obj._upd_count()
+            _all_panels = [
+                (pi, panel_obj, (pages_data[pi] if pi < len(pages_data) else [])[pj]
+                 if pj < len(pages_data[pi] if pi < len(pages_data) else []) else {})
+                for pi, page in enumerate(self._pages)
+                for pj, panel_obj in enumerate(page.get_panels())
+            ]
+            _total = len(_all_panels)
+            _done = 0
+            _songs_done = 0
+
+            for page_idx, panel_obj, d in _all_panels:
+                panel_obj._name = d.get('name', panel_obj._default_name)
+                panel_obj._lbl.setText(panel_obj._name)
+                panel_obj._repeat = int(d.get('repeat', 0)) % 3
+                panel_obj._apply_repeat_style()
+                if d.get('automix'):
+                    panel_obj._automix = True
+                    panel_obj._apply_automix_style()
+                try:
+                    fade = int(d.get('automix_fade_secs', 5))
+                    if fade in (5, 10, 15):
+                        panel_obj._automix_fade_secs = fade
+                        panel_obj._btn_automix.setToolTip(
+                            f'Auto Mix: crossfade automático de {fade}s entre músicas\n'
+                            f'Clique direito para alterar a duração'
+                        )
+                except (TypeError, ValueError):
+                    pass
+                songs = d.get('songs', [])
+                panel_obj.load_paths(songs, track_names)
+                panel_obj._upd_count()
+                _done += 1
+                _songs_done += len(songs)
+                _pct = 80 + int(19 * _done / max(_total, 1))
+                self._splash_msg(
+                    f'Carregando playlists... ({_done}/{_total} painéis'
+                    f' · {_songs_done:,} músicas)'.replace(',', '.'),
+                    _pct,
+                )
+
+            log.info(f'_load: {_done} painéis carregados, {_songs_done} músicas')
 
         except Exception as e:
+            log.error('Erro ao carregar dados (_load):\n' + traceback.format_exc())
             print(f"load data: {e}")
-            import traceback; traceback.print_exc()
+            traceback.print_exc()
 
     def _on_validation_done(self, exists_map: dict) -> None:
         missing = {p: not v for p, v in exists_map.items()}
@@ -9593,12 +9771,41 @@ class MainWindow(QMainWindow):
             for panel in page.get_panels():
                 panel._model.update_missing(missing)
 
+    # ── Background metadata loading ───────────────────────────────────────
+    def _start_metadata_loader(self) -> None:
+        all_paths = list({
+            p
+            for page in self._pages
+            for panel in page.get_panels()
+            for p in panel._model.paths()
+        })
+        if not all_paths:
+            return
+        self._meta_loader = _MetadataLoader(all_paths, parent=self)
+        self._meta_loader.sig_progress.connect(self._on_meta_progress)
+        self._meta_loader.sig_done.connect(self._on_meta_done)
+        self._meta_loader.start()
+
+    def _on_meta_progress(self, done: int, total: int) -> None:
+        if hasattr(self, '_lbl_meta'):
+            self._lbl_meta.setVisible(True)
+            self._lbl_meta.setText(f'metadados {done:,}/{total:,}'.replace(',', '.'))
+
+    def _on_meta_done(self) -> None:
+        if hasattr(self, '_lbl_meta'):
+            self._lbl_meta.setVisible(False)
+        log.info('_MetadataLoader: metadados carregados')
+
     def closeEvent(self, ev):
         self._teardown()
         ev.accept()
 
     def _teardown(self):
         QApplication.instance().removeEventFilter(self)
+        if hasattr(self, '_meta_loader') and self._meta_loader.isRunning():
+            self._meta_loader.requestInterruption()
+            self._meta_loader.wait(2000)
+        _flush_artist_cache()   # persiste qualquer metadado lido on-demand
         self._save()
         self._engine.stop()
         self._cue_engine.stop()
@@ -9782,9 +9989,133 @@ class _SplashScreen(QWidget):
         self.deleteLater()
 
 
+# ── Background metadata loader ────────────────────────────────────────────────
+class _MetadataLoader(QThread):
+    """Lê metadados de artista em background para todos os caminhos não cacheados."""
+    sig_progress = pyqtSignal(int, int)   # (feitos, total)
+    sig_done     = pyqtSignal()
+
+    def __init__(self, paths: list[str], parent=None):
+        super().__init__(parent)
+        self._paths = paths
+
+    def run(self):
+        _prime_artist_cache()   # carrega o que já está no banco
+        uncached = [p for p in self._paths if p not in _ARTIST_CACHE]
+        total = len(uncached)
+        if total == 0:
+            self.sig_done.emit()
+            return
+        batch: dict[str, str] = {}
+        for i, path in enumerate(uncached):
+            if self.isInterruptionRequested():
+                break
+            artist = ''
+            if HAS_MUTAGEN:
+                try:
+                    f = MutagenFile(path, easy=True)
+                    if f:
+                        artist = (f.get('artist', [''])[0] or '').strip()
+                except Exception:
+                    pass
+            _ARTIST_CACHE[path] = artist
+            batch[path] = artist
+            if len(batch) >= 200 or i == total - 1:
+                try:
+                    entries = [(p, a, _file_mtime(p)) for p, a in batch.items()]
+                    DB.save_artist_cache(entries)
+                except Exception:
+                    pass
+                batch.clear()
+            if i % 50 == 0:
+                self.sig_progress.emit(i + 1, total)
+        self.sig_progress.emit(total, total)
+        self.sig_done.emit()
+
+
+# ── Modo de recuperação ───────────────────────────────────────────────────────
+def _show_recovery_dialog() -> None:
+    """Exibido quando o usuário segura SHIFT ao abrir o app."""
+    from PyQt6.QtWidgets import QDialog, QVBoxLayout, QLabel, QPushButton, QHBoxLayout
+    dlg = QDialog()
+    dlg.setWindowTitle('DJ Mix Player — Modo de Recuperação')
+    dlg.setMinimumWidth(460)
+    lay = QVBoxLayout(dlg)
+    lay.setSpacing(12)
+
+    title = QLabel('<b style="font-size:14px">⚠ Modo de Recuperação</b>')
+    title.setTextFormat(Qt.TextFormat.RichText)
+    lay.addWidget(title)
+
+    info = QLabel(
+        'Você abriu o app segurando <b>SHIFT</b>.<br><br>'
+        'O que deseja fazer?'
+    )
+    info.setTextFormat(Qt.TextFormat.RichText)
+    info.setWordWrap(True)
+    lay.addWidget(info)
+
+    lay.addSpacing(4)
+
+    btn_normal  = QPushButton('Continuar normalmente')
+    btn_reset   = QPushButton('Resetar banco de dados (iniciar do zero)')
+    btn_exit    = QPushButton('Sair')
+
+    btn_reset.setToolTip(
+        'Faz backup automático de library.db e playlists.json\n'
+        f'na pasta: {DB_FILE.parent}\n'
+        'e inicia o app com banco limpo.'
+    )
+
+    lay.addWidget(btn_normal)
+    lay.addWidget(btn_reset)
+
+    sep = QLabel(f'<small>Log em: {LOG_FILE}</small>')
+    sep.setTextFormat(Qt.TextFormat.RichText)
+    sep.setWordWrap(True)
+    lay.addWidget(sep)
+
+    lay.addWidget(btn_exit)
+
+    result = {'action': 'normal'}
+
+    def _do_normal():
+        result['action'] = 'normal'
+        dlg.accept()
+
+    def _do_reset():
+        result['action'] = 'reset'
+        dlg.accept()
+
+    def _do_exit():
+        result['action'] = 'exit'
+        dlg.reject()
+
+    btn_normal.clicked.connect(_do_normal)
+    btn_reset.clicked.connect(_do_reset)
+    btn_exit.clicked.connect(_do_exit)
+
+    dlg.exec()
+
+    if result['action'] == 'exit':
+        log.info('Usuário escolheu sair no modo de recuperação')
+        sys.exit(0)
+    elif result['action'] == 'reset':
+        log.info('Usuário escolheu reset no modo de recuperação')
+        _reset_database()
+        log.info('Reset concluído via modo de recuperação')
+
+
 # ── Entry point ───────────────────────────────────────────────────────────────
 def main():
+    log.info('=' * 60)
+    log.info(f'Iniciando {APP_NAME} v{APP_VERSION}')
+    log.info(f'Python {sys.version}  |  plataforma: {sys.platform}')
+    log.info(f'DB: {DB_FILE}')
+    log.info(f'Log: {LOG_FILE}')
+
     if not HAS_PYGAME:
+        log.warning('pygame não encontrado')
         print("AVISO: pygame não encontrado. Execute: pip install pygame")
 
     app = QApplication(sys.argv)
@@ -9803,7 +10134,42 @@ def main():
     if _loaded:
         app.installTranslator(_translator)
 
-    DB.open()
+    # ── Modo recuperação (SHIFT na inicialização) ──────────────────────────
+    _shift_held = bool(
+        QApplication.queryKeyboardModifiers() & Qt.KeyboardModifier.ShiftModifier
+    )
+    if _shift_held:
+        log.info('SHIFT detectado — abrindo modo de recuperação')
+        _show_recovery_dialog()
+
+    try:
+        DB.open()
+        log.info('Banco de dados aberto com sucesso')
+    except Exception as _db_err:
+        log.error('Falha ao abrir banco de dados:\n' + traceback.format_exc())
+        from PyQt6.QtWidgets import QMessageBox
+        _mb = QMessageBox()
+        _mb.setWindowTitle('Erro ao abrir banco de dados')
+        _mb.setIcon(QMessageBox.Icon.Critical)
+        _mb.setText(
+            'Não foi possível abrir o banco de dados do DJ Mix Player.\n\n'
+            f'Detalhe: {_db_err}\n\n'
+            'Deseja limpar os dados e iniciar do zero?\n'
+            '(Um backup será feito automaticamente antes de apagar.)\n\n'
+            f'Log completo em:\n{LOG_FILE}'
+        )
+        _mb.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        _mb.setDefaultButton(QMessageBox.StandardButton.No)
+        if _mb.exec() == QMessageBox.StandardButton.Yes:
+            log.info('Usuário autorizou reset do banco — limpando...')
+            _reset_database()
+            DB.open()
+            log.info('Banco recriado limpo após reset')
+        else:
+            log.info('Usuário recusou reset — encerrando')
+            sys.exit(1)
     _apply_theme(DB.get_settings().get('theme', 'dark'))
 
     app.setWindowIcon(QIcon(str(_base / 'assets' / 'icon.ico')))
