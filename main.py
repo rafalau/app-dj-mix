@@ -923,6 +923,14 @@ class Database:
             self._conn.execute("ALTER TABLE tracks ADD COLUMN default_cue INTEGER DEFAULT -1")
         except sqlite3.OperationalError:
             pass   # coluna já existe
+        try:
+            self._conn.execute("ALTER TABLE playlists ADD COLUMN automix INTEGER DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            self._conn.execute("ALTER TABLE playlists ADD COLUMN automix_fade_secs INTEGER DEFAULT 5")
+        except sqlite3.OperationalError:
+            pass
         # Migra cue_points para suportar slot 0-5 (era 0-4)
         row = self._conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='cue_points'"
@@ -1042,7 +1050,7 @@ class Database:
         """Return 8 pages × N panels as list[list[dict{name,repeat,songs}]]."""
         pages: list[list[dict]] = [[] for _ in range(8)]
         pls = self._conn.execute(
-            "SELECT id, page, panel, name, repeat FROM playlists ORDER BY page, panel"
+            "SELECT id, page, panel, name, repeat, automix, automix_fade_secs FROM playlists ORDER BY page, panel"
         ).fetchall()
         if not pls:
             return pages
@@ -1055,13 +1063,15 @@ class Database:
         tracks_by_pl: dict[int, list[str]] = {}
         for pl_id, path in all_tracks:
             tracks_by_pl.setdefault(pl_id, []).append(path)
-        for pl_id, page, panel, name, repeat in pls:
+        for pl_id, page, panel, name, repeat, automix, automix_fade_secs in pls:
             if 0 <= page < 8 and panel >= 0:
                 while len(pages[page]) <= panel:
                     pages[page].append({'name': '', 'repeat': 0, 'songs': []})
                 pages[page][panel] = {
                     'name': name,
                     'repeat': repeat,
+                    'automix': bool(automix),
+                    'automix_fade_secs': automix_fade_secs or 5,
                     'songs': tracks_by_pl.get(pl_id, []),
                 }
         return pages
@@ -1071,14 +1081,17 @@ class Database:
         with self._conn:
             for page_idx, page in enumerate(pages_data):
                 for panel_idx, panel in enumerate(page):
-                    name   = panel.get('name', '')
-                    repeat = int(panel.get('repeat', 0))
-                    songs  = panel.get('songs', [])
+                    name             = panel.get('name', '')
+                    repeat           = int(panel.get('repeat', 0))
+                    automix          = int(bool(panel.get('automix', False)))
+                    automix_fade_secs = int(panel.get('automix_fade_secs', 5))
+                    songs            = panel.get('songs', [])
                     # upsert playlist
                     self._conn.execute(
-                        "INSERT INTO playlists(page,panel,name,repeat) VALUES(?,?,?,?) "
-                        "ON CONFLICT(page,panel) DO UPDATE SET name=excluded.name, repeat=excluded.repeat",
-                        (page_idx, panel_idx, name, repeat))
+                        "INSERT INTO playlists(page,panel,name,repeat,automix,automix_fade_secs) VALUES(?,?,?,?,?,?) "
+                        "ON CONFLICT(page,panel) DO UPDATE SET name=excluded.name, repeat=excluded.repeat,"
+                        " automix=excluded.automix, automix_fade_secs=excluded.automix_fade_secs",
+                        (page_idx, panel_idx, name, repeat, automix, automix_fade_secs))
                     pl_id = self._conn.execute(
                         "SELECT id FROM playlists WHERE page=? AND panel=?",
                         (page_idx, panel_idx)).fetchone()[0]
@@ -8692,6 +8705,7 @@ class MainWindow(QMainWindow):
         self._xfade_total_steps = getattr(panel, '_automix_fade_secs', 5) * 10
         self._xfade_target_vol  = self._engine._volume
 
+        self._xfade_engine.set_device(self._main_device)
         self._xfade_engine.set_volume(0.0)
         self._xfade_engine.load(self._xfade_next_path)
         self._xfade_timer.start()
