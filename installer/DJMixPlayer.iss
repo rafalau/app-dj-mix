@@ -3,7 +3,7 @@
 ; Compilar: iscc installer\DJMixPlayer.iss
 
 #define MyAppName      "DJ Mix Player"
-#define MyAppVersion   "1.2.2"
+#define MyAppVersion   "1.2.3"
 #define MyAppPublisher "Rafael Lauriano"
 #define MyAppURL       "https://github.com/rafalau/app-dj-mix"
 #define MyAppExeName   "DJMixPlayer.exe"
@@ -39,7 +39,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 CloseApplications=yes
 CloseApplicationsFilter={#MyAppExeName}
-RestartApplications=no
+RestartApplications=yes
 
 [Languages]
 Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"

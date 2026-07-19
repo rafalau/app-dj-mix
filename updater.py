@@ -1,14 +1,16 @@
 """
-Verificador de atualizações via GitHub Releases.
-Roda em thread separada para não travar a UI.
+Verificador e instalador de atualizações via manifest JSON (hospedado no Dropbox).
+Download e instalação rodam em thread separada para não travar a UI.
 """
+import hashlib
 import json
+import os
+import subprocess
 import sys
 import threading
 import urllib.request
-import urllib.error
 
-from version import APP_VERSION, APP_NAME, GITHUB_REPO, APP_URL
+from version import APP_VERSION, APP_NAME, UPDATE_MANIFEST_URL
 
 
 def _parse_ver(v: str) -> tuple:
@@ -17,15 +19,12 @@ def _parse_ver(v: str) -> tuple:
     except Exception:
         return (0,)
 
-_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
-
-def _fetch_latest() -> dict | None:
+def _fetch_manifest() -> dict | None:
     try:
         req = urllib.request.Request(
-            _API,
-            headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}",
-                     "Accept": "application/vnd.github+json"},
+            UPDATE_MANIFEST_URL,
+            headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"},
         )
         with urllib.request.urlopen(req, timeout=8) as resp:
             return json.loads(resp.read().decode())
@@ -33,36 +32,93 @@ def _fetch_latest() -> dict | None:
         return None
 
 
+def _platform_key() -> str | None:
+    if sys.platform.startswith("win"):
+        return "windows"
+    if sys.platform.startswith("linux"):
+        return "linux"
+    return None
+
+
 def check_for_update(on_update_found, on_no_update=None):
     """
-    Chama on_update_found(tag, download_url, body) se houver versão nova.
-    Executa em thread background — callbacks devem usar signal/slot para thread-safety.
+    Chama on_update_found(version, url, sha256, changelog) se houver versão nova
+    para a plataforma atual. Executa em thread background — callbacks devem
+    usar signal/slot (Qt) para thread-safety.
     """
     def _run():
-        data = _fetch_latest()
+        data = _fetch_manifest()
         if not data:
             return
-        tag = data.get("tag_name", "").lstrip("v")
-        try:
-            is_newer = _parse_ver(tag) > _parse_ver(APP_VERSION)
-        except Exception:
+        version = str(data.get("version", "")).lstrip("v")
+        is_newer = bool(version) and _parse_ver(version) > _parse_ver(APP_VERSION)
+        if not is_newer:
+            if on_no_update:
+                on_no_update()
             return
-        if is_newer:
-            assets = data.get("assets", [])
-            if sys.platform.startswith("win"):
-                ext = ".exe"
-            elif sys.platform.startswith("linux"):
-                ext = ".deb"
-            else:
-                ext = None
-            dl_url = next(
-                (a["browser_download_url"] for a in assets
-                 if ext and a["name"].endswith(ext)),
-                data.get("html_url", APP_URL),
-            )
-            body = data.get("body", "")
-            on_update_found(tag, dl_url, body)
-        elif on_no_update:
-            on_no_update()
+        plat = _platform_key()
+        info = data.get(plat) if plat else None
+        if not info or not info.get("url"):
+            if on_no_update:
+                on_no_update()
+            return
+        on_update_found(version, info["url"], info.get("sha256", ""), data.get("changelog", ""))
 
     threading.Thread(target=_run, daemon=True).start()
+
+
+def download_update(url: str, dest_path: str, sha256: str, on_progress=None) -> None:
+    """
+    Baixa o instalador/pacote para dest_path, chamando on_progress(baixado, total)
+    a cada bloco lido. Levanta exceção se o download falhar ou o checksum não bater.
+    Deve ser chamado em thread background.
+    """
+    req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        total = int(resp.headers.get("Content-Length", 0))
+        downloaded = 0
+        hasher = hashlib.sha256()
+        with open(dest_path, "wb") as f:
+            while True:
+                chunk = resp.read(262144)
+                if not chunk:
+                    break
+                f.write(chunk)
+                hasher.update(chunk)
+                downloaded += len(chunk)
+                if on_progress:
+                    on_progress(downloaded, total)
+
+    if sha256 and hasher.hexdigest().lower() != sha256.lower():
+        os.remove(dest_path)
+        raise ValueError("Checksum não confere — arquivo baixado corrompido ou inválido.")
+
+
+def install_windows(installer_path: str) -> None:
+    """
+    Dispara o instalador Inno Setup em modo silencioso, desanexado do processo atual.
+    O instalador fecha o app (CloseApplications) e reabre (RestartApplications)
+    depois de substituir os arquivos.
+    """
+    DETACHED_PROCESS = 0x00000008
+    CREATE_NEW_PROCESS_GROUP = 0x00000200
+    subprocess.Popen(
+        [installer_path, "/VERYSILENT", "/SUPPRESSMSGBOXES",
+         "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS", "/NORESTART"],
+        creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+        close_fds=True,
+    )
+
+
+def install_linux(deb_path: str) -> bool:
+    """
+    Instala o .deb via pkexec (prompt gráfico de senha). Retorna True se ok.
+    Bloqueia até o usuário responder ao prompt — chamar em thread background.
+    """
+    result = subprocess.run(["pkexec", "dpkg", "-i", deb_path], capture_output=True, text=True)
+    return result.returncode == 0
+
+
+def relaunch_linux() -> None:
+    """Reabre o executável atual (já substituído pelo dpkg) num processo novo."""
+    subprocess.Popen([sys.executable], start_new_session=True)

@@ -23,7 +23,7 @@ DEB_FILE=$(ls -t djmixplayer_*_amd64.deb 2>/dev/null | head -1)
 if [ -z "$DEB_FILE" ]; then
     echo ""
     echo "ERRO: Nenhum arquivo djmixplayer_*_amd64.deb encontrado neste diretório."
-    echo "Faça o download em: https://github.com/rafalau/app-dj-mix/releases/latest"
+    echo "Baixe o .deb mais recente da pasta compartilhada do Dropbox e coloque-o aqui."
     exit 1
 fi
 

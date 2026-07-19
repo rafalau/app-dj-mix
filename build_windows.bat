@@ -37,19 +37,14 @@ if "%ISCC%"=="" (
 %ISCC% installer\DJMixPlayer.iss
 if errorlevel 1 ( echo ERRO no Inno Setup & pause & exit /b 1 )
 
-:: ── 4. Upload GitHub ─────────────────────────────────────────────────────────
-echo [4/4] Fazendo upload para o GitHub...
-where gh >nul 2>&1
-if errorlevel 1 (
-    echo AVISO: gh CLI nao encontrado.
-    echo        Instale em: https://cli.github.com
-    echo        Depois rode: gh release upload v1.2.0 dist\installer\DJMixPlayer_Setup_v1.2.0.exe --repo rafalau/app-dj-mix --clobber
-    goto :done
-)
-
-gh release upload v1.2.0 "dist\installer\DJMixPlayer_Setup_v1.2.0.exe" --repo rafalau/app-dj-mix --clobber
-if errorlevel 1 ( echo ERRO no upload & pause & exit /b 1 )
-echo Upload concluido!
+:: ── 4. Manifest de atualizacao ───────────────────────────────────────────────
+echo [4/4] Instalador pronto em dist\installer\
+echo.
+echo Proximo passo (manual):
+echo   1. Suba dist\installer\DJMixPlayer_Setup_v*.exe para a pasta compartilhada do Dropbox
+echo   2. Pegue o link de compartilhamento (troque ?dl=0 por ?dl=1 no final)
+echo   3. Rode: py -3 packaging\make_manifest.py "<url_windows?dl=1>" "<url_linux?dl=1>"
+echo   4. Suba o dist\version.json gerado para o Dropbox (mesmo link do version.py)
 
 :done
 echo.

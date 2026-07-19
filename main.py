@@ -11,6 +11,7 @@ import math
 import time
 import random
 import hashlib
+import tempfile
 import threading
 import unicodedata
 import urllib.request
@@ -20,7 +21,7 @@ import traceback
 from pathlib import Path
 
 try:
-    from version import APP_VERSION, APP_NAME, GITHUB_REPO, APP_URL, APP_AUTHOR
+    from version import APP_VERSION, APP_NAME, APP_URL, APP_AUTHOR
     from updater import check_for_update
     HAS_UPDATER = True
 except Exception:
@@ -7038,9 +7039,19 @@ class PlayDeckPanel(QWidget):
 
 # ── Diálogo de atualização disponível ────────────────────────────────────────
 class _UpdateDialog(QDialog):
-    def __init__(self, tag: str, dl_url: str, body: str, current: str, parent=None):
+    _sig_progress = pyqtSignal(int, int)   # baixado, total
+    _sig_error    = pyqtSignal(str)
+    _sig_done     = pyqtSignal()
+
+    def __init__(self, tag: str, dl_url: str, sha256: str, body: str, current: str, parent=None):
         super().__init__(parent)
         self._dl_url = dl_url
+        self._sha256 = sha256
+        self._tag = tag
+        self._updating = False
+        self._sig_progress.connect(self._on_progress)
+        self._sig_error.connect(self._on_error)
+        self._sig_done.connect(self._on_done)
         self.setWindowTitle('Atualização disponível')
         self.setModal(True)
         self.setFixedWidth(460)
@@ -7080,33 +7091,52 @@ class _UpdateDialog(QDialog):
             txt.setFixedHeight(120)
             root.addWidget(txt)
 
+        # progresso (oculto até iniciar a atualização)
+        self._progress = QProgressBar()
+        self._progress.setRange(0, 100)
+        self._progress.setTextVisible(True)
+        self._progress.setFixedHeight(18)
+        self._progress.setStyleSheet(
+            f"QProgressBar{{background:{C['panel']};border:1px solid {C['border2']};"
+            f"border-radius:4px;color:{C['text']};font-size:10px;text-align:center;}}"
+            f"QProgressBar::chunk{{background:{C['accent']};border-radius:4px;}}"
+        )
+        self._progress.hide()
+        root.addWidget(self._progress)
+
+        self._status_lbl = QLabel('')
+        self._status_lbl.setStyleSheet(f"font-size:11px;color:{C['text_dim']};")
+        self._status_lbl.hide()
+        root.addWidget(self._status_lbl)
+
         # botões
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
         btn_row.addStretch()
 
-        btn_later = QPushButton('Agora não')
-        btn_later.setFixedHeight(36)
-        btn_later.setStyleSheet(
+        self._later_btn = QPushButton('Agora não')
+        self._later_btn.setFixedHeight(36)
+        self._later_btn.setStyleSheet(
             f"QPushButton{{background:{C['panel2']};color:{C['text_dim']};"
             f"border:1px solid {C['border2']};border-radius:5px;font-size:13px;font-weight:bold;padding:0 22px;}}"
             f"QPushButton:hover{{background:{C['hover']};color:{C['text']};}}"
         )
-        btn_later.clicked.connect(self.reject)
+        self._later_btn.clicked.connect(self.reject)
 
-        btn_download = QPushButton('  Baixar atualização')
-        btn_download.setFixedHeight(36)
-        btn_download.setIcon(self._download_icon())
-        btn_download.setIconSize(QSize(16, 16))
-        btn_download.setStyleSheet(
+        self._download_btn = QPushButton('  Atualizar agora')
+        self._download_btn.setFixedHeight(36)
+        self._download_btn.setIcon(self._download_icon())
+        self._download_btn.setIconSize(QSize(16, 16))
+        self._download_btn.setStyleSheet(
             f"QPushButton{{background:{C['accent']};color:#ffffff;"
             f"border:none;border-radius:5px;font-size:13px;font-weight:bold;padding:0 22px;}}"
             f"QPushButton:hover{{background:{C['accent_lt']};color:#ffffff;}}"
+            f"QPushButton:disabled{{background:{C['panel2']};color:{C['text_dim']};}}"
         )
-        btn_download.clicked.connect(self._do_download)
+        self._download_btn.clicked.connect(self._start_update)
 
-        btn_row.addWidget(btn_later)
-        btn_row.addWidget(btn_download)
+        btn_row.addWidget(self._later_btn)
+        btn_row.addWidget(self._download_btn)
         root.addLayout(btn_row)
 
     @staticmethod
@@ -7127,14 +7157,80 @@ class _UpdateDialog(QDialog):
         p.end()
         return QIcon(px)
 
-    def _do_download(self) -> None:
-        import webbrowser
-        webbrowser.open(self._dl_url)
-        self.accept()
+    def _start_update(self) -> None:
+        self._updating = True
+        self._download_btn.setEnabled(False)
+        self._later_btn.setEnabled(False)
+        self._progress.show()
+        self._status_lbl.setText('Baixando atualização...')
+        self._status_lbl.show()
+        threading.Thread(target=self._run_update, daemon=True).start()
+
+    def _run_update(self) -> None:
+        ext = '.exe' if sys.platform.startswith('win') else '.deb'
+        fd, tmp_path = tempfile.mkstemp(suffix=ext, prefix='djmix_update_')
+        os.close(fd)
+        try:
+            from updater import download_update, install_windows, install_linux, relaunch_linux
+            download_update(self._dl_url, tmp_path, self._sha256,
+                             on_progress=lambda d, t: self._sig_progress.emit(d, t))
+            if sys.platform.startswith('win'):
+                install_windows(tmp_path)
+            elif sys.platform.startswith('linux'):
+                ok = install_linux(tmp_path)
+                os.remove(tmp_path)
+                if not ok:
+                    raise RuntimeError('Instalação cancelada ou senha não informada.')
+                relaunch_linux()
+            else:
+                raise RuntimeError('Plataforma não suportada para atualização automática.')
+        except Exception as e:
+            self._sig_error.emit(str(e))
+            return
+        self._sig_done.emit()
+
+    def _on_progress(self, downloaded: int, total: int) -> None:
+        if total > 0:
+            self._progress.setRange(0, 100)
+            self._progress.setValue(int(downloaded * 100 / total))
+            self._status_lbl.setText(
+                f'Baixando... {downloaded // (1024 * 1024)}MB / {total // (1024 * 1024)}MB')
+        else:
+            self._progress.setRange(0, 0)
+            self._status_lbl.setText(f'Baixando... {downloaded // (1024 * 1024)}MB')
+
+    def _on_error(self, msg: str) -> None:
+        self._updating = False
+        self._status_lbl.setText(f'Erro: {msg}')
+        self._download_btn.setEnabled(True)
+        self._later_btn.setEnabled(True)
+
+    def _on_done(self) -> None:
+        if sys.platform.startswith('linux'):
+            # dpkg já substituiu os arquivos; o processo antigo continua rodando
+            # com o código antigo em memória — precisa sair pra dar lugar ao novo.
+            self._status_lbl.setText('Reiniciando o DJ Mix Player...')
+            QTimer.singleShot(400, QApplication.instance().quit)
+        else:
+            # No Windows quem fecha e reabre o app é o próprio instalador
+            # (CloseApplications/RestartApplications no .iss) — não adiantar aqui
+            # evita corrida com o Restart Manager do Inno Setup.
+            self._status_lbl.setText('Instalando atualização — o app vai fechar e reabrir sozinho...')
+
+    def reject(self) -> None:
+        if getattr(self, '_updating', False):
+            return
+        super().reject()
+
+    def closeEvent(self, e) -> None:
+        if getattr(self, '_updating', False):
+            e.ignore()
+            return
+        super().closeEvent(e)
 
 
 class SettingsDialog(QDialog):
-    _sig_update_found = pyqtSignal(str, str, str)   # tag, url, body
+    _sig_update_found = pyqtSignal(str, str, str, str)   # version, url, sha256, changelog
     _sig_no_update    = pyqtSignal()
 
     def __init__(self, devices: list, main_device: str, cue_device: str,
@@ -7374,7 +7470,7 @@ class SettingsDialog(QDialog):
             self._update_btn_ref.setEnabled(False)
         # Emitir sinais é thread-safe — o slot roda na thread principal
         check_for_update(
-            on_update_found=lambda tag, url, body: self._sig_update_found.emit(tag, url, body),
+            on_update_found=lambda ver, url, sha256, changelog: self._sig_update_found.emit(ver, url, sha256, changelog),
             on_no_update=lambda: self._sig_no_update.emit(),
         )
 
@@ -7413,10 +7509,10 @@ class SettingsDialog(QDialog):
             }}
         """
 
-    def _on_update_found(self, tag: str, dl_url: str, body: str):
+    def _on_update_found(self, ver: str, dl_url: str, sha256: str, changelog: str):
         if self._update_btn_ref:
             self._update_btn_ref.setEnabled(True)
-        _UpdateDialog(tag, dl_url, body, APP_VERSION, parent=self).exec()
+        _UpdateDialog(ver, dl_url, sha256, changelog, APP_VERSION, parent=self).exec()
 
     def _on_no_update(self):
         if self._update_btn_ref:
@@ -7557,7 +7653,7 @@ class SFXVolumeDialog(QDialog):
 
 # ── Main Window ───────────────────────────────────────────────────────────────
 class MainWindow(QMainWindow):
-    _sig_update = pyqtSignal(str, str, str)   # tag, dl_url, body
+    _sig_update = pyqtSignal(str, str, str, str)   # version, dl_url, sha256, changelog
 
     def __init__(self, splash: '_SplashScreen | None' = None):
         super().__init__()
@@ -7652,11 +7748,11 @@ class MainWindow(QMainWindow):
     def _check_update(self):
         if HAS_UPDATER:
             check_for_update(
-                on_update_found=lambda tag, url, body: self._sig_update.emit(tag, url, body)
+                on_update_found=lambda ver, url, sha256, changelog: self._sig_update.emit(ver, url, sha256, changelog)
             )
 
-    def _show_update_dialog(self, tag: str, dl_url: str, body: str):
-        _UpdateDialog(tag, dl_url, body, APP_VERSION, parent=self).exec()
+    def _show_update_dialog(self, ver: str, dl_url: str, sha256: str, changelog: str):
+        _UpdateDialog(ver, dl_url, sha256, changelog, APP_VERSION, parent=self).exec()
 
     # ── UI construction ───────────────────────────────────────────────────
     def _build(self):
