@@ -63,6 +63,7 @@ a = Analysis(
         ('assets',              'assets'),
         ('version.py',          '.'),
         ('updater.py',          '.'),
+        ('license.py',          '.'),
         ('spotify_download.py', '.'),
         (f'{_qt_translations}/qtbase_pt_BR.qm', 'translations'),
     ] + (
@@ -80,7 +81,10 @@ a = Analysis(
         'mutagen.ogg', 'mutagen.wave',
         'av', 'av.audio', 'av.audio.resampler',
         # app
-        'urllib.request', 'version', 'updater', 'spotify_download',
+        'urllib.request', 'version', 'updater', 'license', 'spotify_download',
+        'cryptography', 'cryptography.hazmat.primitives.asymmetric.ed25519',
+        'cryptography.hazmat.primitives.serialization',
+        'cryptography.exceptions',
         # spotdl core
         'spotdl', 'spotdl.utils.spotify', 'spotdl.utils.config',
         'spotdl.utils.search', 'spotdl.download.downloader',
