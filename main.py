@@ -21,14 +21,13 @@ import traceback
 from pathlib import Path
 
 try:
-    from version import APP_VERSION, APP_NAME, APP_URL, APP_AUTHOR
+    from version import APP_VERSION, APP_NAME, APP_AUTHOR
     from updater import check_for_update
     HAS_UPDATER = True
 except Exception:
     APP_VERSION = '1.0.0'
     APP_NAME    = 'DJ Mix Player'
     APP_AUTHOR  = 'Rafael Lauriano'
-    APP_URL     = 'https://github.com/rafalau/app-dj-mix'
     HAS_UPDATER = False
 
 from PyQt6.QtWidgets import (
@@ -7355,12 +7354,7 @@ class SettingsDialog(QDialog):
         row2.addWidget(btn_update)
         root.addLayout(row2)
 
-        info_lbl = QLabel(
-            f'{APP_NAME} v{APP_VERSION}  ·  desenvolvido por {APP_AUTHOR}  ·  '
-            f'<a href="{APP_URL}" style="color:{C["accent_lt"]};text-decoration:none;">'
-            f'código aberto (MIT)</a>'
-        )
-        info_lbl.setOpenExternalLinks(True)
+        info_lbl = QLabel(f'{APP_NAME} v{APP_VERSION}  ·  desenvolvido por {APP_AUTHOR}')
         info_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         info_lbl.setStyleSheet(f"color:{C['text_dim']};font-size:11px;")
         root.addWidget(info_lbl)
