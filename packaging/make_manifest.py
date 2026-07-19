@@ -33,10 +33,11 @@ def find_one(pattern: str) -> Path | None:
 
 
 def main():
-    if len(sys.argv) != 3:
-        print(f"Uso: {sys.argv[0]} <url_windows_dropbox?dl=1> <url_linux_dropbox?dl=1>")
+    if len(sys.argv) < 2:
+        print(f"Uso: {sys.argv[0]} <url_windows?dl=1> [url_linux?dl=1]")
         sys.exit(1)
-    win_url, linux_url = sys.argv[1], sys.argv[2]
+    win_url = sys.argv[1]
+    linux_url = sys.argv[2] if len(sys.argv) >= 3 else ""
 
     win_installer = find_one(f"installer/DJMixPlayer_Setup_v{APP_VERSION}.exe")
     deb_pkg = find_one(f"djmixplayer_{APP_VERSION}_amd64.deb")
@@ -46,10 +47,10 @@ def main():
         manifest["windows"] = {"url": win_url, "sha256": sha256_of(win_installer)}
     else:
         print(f"AVISO: instalador Windows não encontrado (dist/installer/DJMixPlayer_Setup_v{APP_VERSION}.exe)")
-    if deb_pkg:
+    if linux_url and deb_pkg:
         manifest["linux"] = {"url": linux_url, "sha256": sha256_of(deb_pkg)}
-    else:
-        print(f"AVISO: pacote .deb não encontrado (dist/djmixplayer_{APP_VERSION}_amd64.deb)")
+    elif linux_url and not deb_pkg:
+        print(f"AVISO: pacote .deb não encontrado (dist/djmixplayer_{APP_VERSION}_amd64.deb) — entrada Linux omitida")
 
     out = Path("dist/version.json")
     out.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')

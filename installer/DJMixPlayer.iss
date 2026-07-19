@@ -3,7 +3,7 @@
 ; Compilar: iscc installer\DJMixPlayer.iss
 
 #define MyAppName      "DJ Mix Player"
-#define MyAppVersion   "1.2.7"
+#define MyAppVersion   "1.2.17"
 #define MyAppPublisher "Rafael Lauriano"
 #define MyAppURL       "https://github.com/rafalau/app-dj-mix"
 #define MyAppExeName   "DJMixPlayer.exe"
@@ -57,7 +57,7 @@ Name: "{group}\Desinstalar {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}";   Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{userappdata}\.djmixplayer"

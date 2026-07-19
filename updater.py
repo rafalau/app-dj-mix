@@ -101,11 +101,12 @@ def install_windows(installer_path: str) -> None:
     O instalador fecha o app (CloseApplications) e reabre (RestartApplications)
     depois de substituir os arquivos.
     """
+
     DETACHED_PROCESS = 0x00000008
     CREATE_NEW_PROCESS_GROUP = 0x00000200
     subprocess.Popen(
-        [installer_path, "/VERYSILENT", "/SUPPRESSMSGBOXES",
-         "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS", "/NORESTART"],
+        [installer_path, "/SILENT", "/SUPPRESSMSGBOXES",
+         "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS", "/NORESTART", "/TASKS=desktopicon"],
         creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
         close_fds=True,
     )

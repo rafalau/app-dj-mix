@@ -7215,10 +7215,8 @@ class _UpdateDialog(QDialog):
             self._status_lbl.setText('Fechando para concluir a atualização...')
             QTimer.singleShot(400, lambda: os._exit(0))
         else:
-            # No Windows quem fecha e reabre o app é o próprio instalador
-            # (CloseApplications/RestartApplications no .iss) — não adiantar aqui
-            # evita corrida com o Restart Manager do Inno Setup.
             self._status_lbl.setText('Instalando atualização — o app vai fechar e reabrir sozinho...')
+            QTimer.singleShot(1500, lambda: os._exit(0))
 
     def reject(self) -> None:
         if getattr(self, '_updating', False):
