@@ -7207,9 +7207,13 @@ class _UpdateDialog(QDialog):
     def _on_done(self) -> None:
         if sys.platform.startswith('linux'):
             # dpkg já substituiu os arquivos; o processo antigo continua rodando
-            # com o código antigo em memória — precisa sair pra dar lugar ao novo.
-            self._status_lbl.setText('Reiniciando o DJ Mix Player...')
-            QTimer.singleShot(400, QApplication.instance().quit)
+            # com o código antigo em memória. QApplication.quit() não basta aqui:
+            # chamado de dentro do loop aninhado deste diálogo modal (.exec()),
+            # ele só encerra esse loop, não o app inteiro — por isso um os._exit
+            # direto, que garante o encerramento real e libera os dispositivos de
+            # áudio antes do processo novo (relaunch_linux) tentar abri-los.
+            self._status_lbl.setText('Fechando para concluir a atualização...')
+            QTimer.singleShot(400, lambda: os._exit(0))
         else:
             # No Windows quem fecha e reabre o app é o próprio instalador
             # (CloseApplications/RestartApplications no .iss) — não adiantar aqui

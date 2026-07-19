@@ -5,6 +5,7 @@ Download e instalação rodam em thread separada para não travar a UI.
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import threading
@@ -120,5 +121,13 @@ def install_linux(deb_path: str) -> bool:
 
 
 def relaunch_linux() -> None:
-    """Reabre o executável atual (já substituído pelo dpkg) num processo novo."""
-    subprocess.Popen([sys.executable], start_new_session=True)
+    """
+    Aguarda o processo atual encerrar de vez (libera dispositivos de áudio)
+    e só então reabre o executável (já substituído pelo dpkg) num processo novo.
+    """
+    pid = os.getpid()
+    exe = shlex.quote(sys.executable)
+    subprocess.Popen(
+        ["/bin/sh", "-c", f"while kill -0 {pid} 2>/dev/null; do sleep 0.2; done; exec {exe}"],
+        start_new_session=True,
+    )
