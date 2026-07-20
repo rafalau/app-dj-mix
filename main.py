@@ -7490,7 +7490,7 @@ class SettingsDialog(QDialog):
             if _lp:
                 _ok, _info, _ = verify_license(_lp)
                 if _ok and _info:
-                    _val = f'  ·  válido até {_info.expiry}' if _info.expiry else ''
+                    _val = f'  ·  válido até {_info.expiry}' if _info.expiry else '  ·  Vitalícia'
                     _lic_text = f'Registrado para: {_info.user}{_val}'
                 else:
                     _lic_text = 'Licença não ativada'
