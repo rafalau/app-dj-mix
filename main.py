@@ -7362,7 +7362,7 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle('Configurações')
         self.setModal(True)
-        self.setFixedSize(520, 450)
+        self.setFixedSize(520, 470)
         self._save_callback  = save_callback
         self._reset_all      = False
         self._import_file    = ''
@@ -7483,6 +7483,27 @@ class SettingsDialog(QDialog):
         info_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         info_lbl.setStyleSheet(f"color:{C['text_dim']};font-size:11px;")
         root.addWidget(info_lbl)
+
+        try:
+            from license import find_license, verify_license
+            _lp = find_license()
+            if _lp:
+                _ok, _info, _ = verify_license(_lp)
+                if _ok and _info:
+                    _val = f'  ·  válido até {_info.expiry}' if _info.expiry else ''
+                    _lic_text = f'Registrado para: {_info.user}{_val}'
+                else:
+                    _lic_text = 'Licença não ativada'
+            else:
+                _lic_text = 'Licença não ativada'
+        except Exception:
+            _lic_text = ''
+
+        if _lic_text:
+            lic_lbl = QLabel(_lic_text)
+            lic_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lic_lbl.setStyleSheet(f"color:{C['text_dim']};font-size:11px;")
+            root.addWidget(lic_lbl)
 
         _btn_style_cancel = f"""
             QPushButton{{background:{C['panel']};color:{C['text']};
