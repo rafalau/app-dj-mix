@@ -3,7 +3,7 @@
 ; Compilar: iscc installer\DJMixPlayer.iss
 
 #define MyAppName      "DJ Mix Player"
-#define MyAppVersion   "1.3.3"
+#define MyAppVersion   "1.3.4"
 #define MyAppPublisher "Rafael Lauriano"
 #define MyAppURL       "https://github.com/rafalau/app-dj-mix"
 #define MyAppExeName   "DJMixPlayer.exe"
@@ -63,6 +63,9 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 Type: filesandordirs; Name: "{userappdata}\.djmixplayer"
 
 [Code]
+var
+  _LicBackup: String;
+
 procedure TryUninstall(UninstallString: String);
 var
   ResultCode: Integer;
@@ -77,8 +80,18 @@ function InitializeSetup(): Boolean;
 var
   UninstallString: String;
   PossiblePaths: TArrayOfString;
+  LicSrc: String;
   i: Integer;
 begin
+  // Faz backup do .lic antes de desinstalar para não perder a ativação
+  LicSrc := ExpandConstant('{userappdata}\.djmixplayer\license.lic');
+  _LicBackup := '';
+  if FileExists(LicSrc) then
+  begin
+    _LicBackup := ExpandConstant('{tmp}\djmix_license.lic.bak');
+    FileCopy(LicSrc, _LicBackup, False);
+  end;
+
   // 1. Busca pelo AppId atual no registro (HKCU e HKLM)
   if RegQueryStringValue(HKCU,
       'Software\Microsoft\Windows\CurrentVersion\Uninstall\{A7B3C4D5-E6F7-4890-ABCD-1234567890AB}_is1',
@@ -106,4 +119,24 @@ begin
     end;
   end;
   Result := True;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  LicDest: String;
+  LicDestDir: String;
+begin
+  // Após instalar, restaura o .lic do backup
+  if CurStep = ssPostInstall then
+  begin
+    if (_LicBackup <> '') and FileExists(_LicBackup) then
+    begin
+      LicDestDir := ExpandConstant('{userappdata}\.djmixplayer');
+      if not DirExists(LicDestDir) then
+        CreateDir(LicDestDir);
+      LicDest := LicDestDir + '\license.lic';
+      FileCopy(_LicBackup, LicDest, False);
+      DeleteFile(_LicBackup);
+    end;
+  end;
 end;
