@@ -13,7 +13,7 @@ Player de playlists para DJs com múltiplos painéis, sonoplastia, VU meters, CU
 | Sistema | Arquivo |
 |---------|---------|
 | Windows | `DJMixPlayer_Setup_v1.2.1.exe` |
-| Linux (Debian/Ubuntu) | `djmixplayer_1.2.1_amd64.deb` |
+| Linux (Debian/Ubuntu) | `DJMixPlayer_latest_amd64.deb` |
 
 ---
 
@@ -32,7 +32,7 @@ Basta executar o novo instalador — ele desinstala a versão anterior automatic
 ### Instalação Linux (Debian/Ubuntu)
 
 ```bash
-sudo dpkg -i djmixplayer_1.2.1_amd64.deb
+sudo dpkg -i DJMixPlayer_latest_amd64.deb
 sudo apt-get install -f   # instala dependências se necessário
 ```
 
@@ -113,7 +113,7 @@ python3 main.py
 ### Linux (.deb)
 ```bash
 bash build_deb.sh
-# Gera: dist/djmixplayer_X.X.X_amd64.deb
+# Gera: dist/DJMixPlayer_latest_amd64.deb
 ```
 
 ---

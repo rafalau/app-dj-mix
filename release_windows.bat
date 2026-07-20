@@ -10,7 +10,7 @@ echo ===========================================================
 ::  WIN_URL  = link de compartilhamento do Dropbox para
 ::             "DJMixPlayer_Setup_latest.exe"  (termine em dl=1)
 ::
-::  LINUX_URL = link para "djmixplayer_latest_amd64.deb"
+::  LINUX_URL = link para "DJMixPlayer_latest_amd64.deb"
 ::              Deixe vazio se nao tiver build Linux.
 :: -----------------------------------------------------------
 set "DROPBOX_DIR=D:\Dropbox\APLICATIVOS UTEIS"
@@ -87,7 +87,7 @@ if not exist "%EXE_SRC%" (
 echo     OK: %EXE_SRC%
 
 echo [4/5] Gerando version.json...
-py -3 packaging\make_manifest.py "%WIN_URL%" "%LINUX_URL%"
+py -3 packaging\make_manifest.py "%WIN_URL%" "%LINUX_URL%" "%DROPBOX_DIR%\build_updates\version.json"
 if errorlevel 1 ( echo ERRO ao gerar version.json & pause & exit /b 1 )
 
 py -3 -c "import json,sys; p='dist/version.json'; d=json.load(open(p,encoding='utf-8')); d['changelog']=sys.argv[1]; json.dump(d,open(p,'w',encoding='utf-8'),ensure_ascii=False,indent=2)" "!CHANGELOG!"

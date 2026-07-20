@@ -17,12 +17,12 @@ if dpkg -l djmixplayer 2>/dev/null | grep -q "^ii"; then
     sudo dpkg -r djmixplayer
 fi
 
-# Procura o .deb mais recente no diretório atual
-DEB_FILE=$(ls -t djmixplayer_*_amd64.deb 2>/dev/null | head -1)
+# Procura o .deb neste diretório
+DEB_FILE="DJMixPlayer_latest_amd64.deb"
 
-if [ -z "$DEB_FILE" ]; then
+if [ ! -f "$DEB_FILE" ]; then
     echo ""
-    echo "ERRO: Nenhum arquivo djmixplayer_*_amd64.deb encontrado neste diretório."
+    echo "ERRO: Nenhum arquivo DJMixPlayer_latest_amd64.deb encontrado neste diretório."
     echo "Baixe o .deb mais recente da pasta compartilhada do Dropbox e coloque-o aqui."
     exit 1
 fi

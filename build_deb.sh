@@ -4,6 +4,7 @@ set -e
 VERSION=$(python3 -c "from version import APP_VERSION; print(APP_VERSION)")
 PKG_NAME="djmixplayer_${VERSION}_amd64"
 DEB_DIR="dist/${PKG_NAME}"
+DEB_OUT="dist/DJMixPlayer_latest_amd64.deb"
 
 echo "=== DJ Mix Player — Build .deb (v${VERSION}) ==="
 
@@ -60,12 +61,12 @@ chmod 644 "$DEB_DIR/DEBIAN/control"
 chmod 755 "$DEB_DIR/DEBIAN/preinst"
 
 # ── 4. Gera o .deb ──────────────────────────────────────────────────────────
-echo "[4/4] Gerando ${PKG_NAME}.deb..."
-dpkg-deb --build --root-owner-group "$DEB_DIR" "dist/${PKG_NAME}.deb"
+echo "[4/4] Gerando DJMixPlayer_latest_amd64.deb..."
+dpkg-deb --build --root-owner-group "$DEB_DIR" "$DEB_OUT"
 
 echo ""
-echo "✓ Pronto: dist/${PKG_NAME}.deb"
+echo "✓ Pronto: ${DEB_OUT}"
 echo ""
 echo "Para instalar:"
-echo "  sudo dpkg -i dist/${PKG_NAME}.deb"
+echo "  sudo dpkg -i ${DEB_OUT}"
 echo "  sudo apt-get install -f   # resolve dependências se necessário"
