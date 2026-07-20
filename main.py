@@ -809,8 +809,9 @@ def _rebuild_panel_ss() -> None:
     # iguais, inclusive se o header mudar de cor); no tema claro mantém o
     # contorno de seleção de antes.
     border_inactive = h if not THEME_IS_LIGHT else sel
-    _fam  = ("font-family:'Roboto','DejaVu Sans','Arial',sans-serif;"
-             "font-size:15px;font-weight:bold;outline:none;")
+    _fw   = "300" if CURRENT_THEME == 'bpm' else "bold"
+    _fam  = (f"font-family:'Roboto','DejaVu Sans','Arial',sans-serif;"
+             f"font-size:15px;font-weight:{_fw};outline:none;")
     def _sc(sbg: str, sh: str) -> str:
         return (f"QScrollBar:vertical{{background:{sbg};width:12px;border-radius:4px;margin:2px;}}"
                 f"QScrollBar::handle:vertical{{background:{sh};border-radius:4px;min-height:24px;}}"
