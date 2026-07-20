@@ -781,14 +781,16 @@ CUE_SLOT_HUES_DIM  = ['#b8860b', '#b85000', '#007744', '#6600aa', '#aa0033', '#0
 C: dict[str, str] = {}
 PLAYLIST_COLORS: dict[str, str] = {}
 THEME_IS_LIGHT: bool = False
+CURRENT_THEME:  str  = 'dark'
 PRE_AC: tuple = ('#c05800', '#e06a00', '#8a3a00')   # accent do pré-escuta
 
 def _apply_theme(name: str) -> None:
-    global C, PLAYLIST_COLORS, THEME_IS_LIGHT, PRE_AC
+    global C, PLAYLIST_COLORS, THEME_IS_LIGHT, CURRENT_THEME, PRE_AC
     t = THEMES.get(name, THEMES['dark'])
     C = t['ui']
     PLAYLIST_COLORS = dict(t['playlist'])
-    THEME_IS_LIGHT = t.get('is_light', False)
+    THEME_IS_LIGHT  = t.get('is_light', False)
+    CURRENT_THEME   = name
     PRE_AC = t.get('pre_accent', ('#c05800', '#e06a00', '#8a3a00'))
     # cor derivada: playing item quando o mouse passa por cima
     PLAYLIST_COLORS['playing_hover_bg'] = _hex_lighten(PLAYLIST_COLORS['playing_bg'], 0.35)
@@ -4618,7 +4620,8 @@ class PlaylistPanel(QWidget):
         self._list.setUniformItemSizes(True)
         self._list.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self._list.setFont(QFont('Roboto', 15, QFont.Weight.Bold))
+        _pl_weight = QFont.Weight.Light if CURRENT_THEME == 'bpm' else QFont.Weight.Bold
+        self._list.setFont(QFont('Roboto', 15, _pl_weight))
         self.set_active(False)  # sets _style_state = 'inactive' so first refresh is free
         self._list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._list.customContextMenuRequested.connect(self._ctx)
