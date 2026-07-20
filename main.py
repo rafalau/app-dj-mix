@@ -809,9 +809,11 @@ def _rebuild_panel_ss() -> None:
     # iguais, inclusive se o header mudar de cor); no tema claro mantém o
     # contorno de seleção de antes.
     border_inactive = h if not THEME_IS_LIGHT else sel
-    _fw   = "300" if CURRENT_THEME == 'bpm' else "bold"
+    _fw   = "normal" if CURRENT_THEME == 'bpm' else "bold"
     _fam  = (f"font-family:'Roboto','DejaVu Sans','Arial',sans-serif;"
              f"font-size:15px;font-weight:{_fw};outline:none;")
+    _item_base = (f"height:22px;padding-left:4px;font-weight:{_fw};"
+                  f"font-family:'Roboto','DejaVu Sans','Arial',sans-serif;font-size:15px;")
     def _sc(sbg: str, sh: str) -> str:
         return (f"QScrollBar:vertical{{background:{sbg};width:12px;border-radius:4px;margin:2px;}}"
                 f"QScrollBar::handle:vertical{{background:{sh};border-radius:4px;min-height:24px;}}"
@@ -820,30 +822,28 @@ def _rebuild_panel_ss() -> None:
     _SS_PANEL['inactive'] = (
         f"QListView{{background:{bn};border:1px solid {border_inactive};border-top:none;"
         f"border-radius:0 0 3px 3px;color:{txt};{_fam}}}"
-        "QListView::item{height:22px;padding-left:4px;border-bottom:1px solid rgba(255,255,255,.06);}"
-        # cor do texto explícita — sem isso o Qt usa o branco padrão do tema do SO
-        # pro item selecionado, que fica ilegível num fundo claro
-        f"QListView::item:selected{{background:{sel};color:{txt};}}"
-        f"QListView::item:selected:active{{background:{sel};color:{txt};}}"
-        f"QListView::item:hover{{background:{hov};}}"
+        f"QListView::item{{{_item_base}border-bottom:1px solid rgba(255,255,255,.06);}}"
+        f"QListView::item:selected{{background:{sel};color:{txt};font-weight:{_fw};}}"
+        f"QListView::item:selected:active{{background:{sel};color:{txt};font-weight:{_fw};}}"
+        f"QListView::item:hover{{background:{hov};font-weight:{_fw};}}"
         "QListView::item:focus{outline:none;}"
         + _sc(_hex_darken(bn, .3), h))
     _SS_PANEL['active'] = (
         f"QListView{{background:{ba};border:1px solid {h_act};border-top:none;"
         f"border-radius:0 0 3px 3px;color:{txt};{_fam}}}"
-        "QListView::item{height:22px;padding-left:4px;border-bottom:1px solid rgba(255,255,255,.12);}"
-        f"QListView::item:selected{{background:{sel};color:{txt};}}"
-        f"QListView::item:selected:active{{background:{sel};color:{txt};}}"
-        f"QListView::item:hover{{background:{hov};}}"
+        f"QListView::item{{{_item_base}border-bottom:1px solid rgba(255,255,255,.12);}}"
+        f"QListView::item:selected{{background:{sel};color:{txt};font-weight:{_fw};}}"
+        f"QListView::item:selected:active{{background:{sel};color:{txt};font-weight:{_fw};}}"
+        f"QListView::item:hover{{background:{hov};font-weight:{_fw};}}"
         "QListView::item:focus{outline:none;}"
         + _sc(_hex_darken(ba, .3), h_act))
     _SS_PANEL['focused'] = (
         f"QListView{{background:{bs};border:1px solid {h_foc};border-top:none;"
         f"border-radius:0 0 3px 3px;color:{txt};{_fam}}}"
-        "QListView::item{height:22px;padding-left:4px;border-bottom:1px solid rgba(255,255,255,.08);}"
-        f"QListView::item:selected{{background:{sel};color:{txt};}}"
-        f"QListView::item:selected:active{{background:{sel};color:{txt};}}"
-        f"QListView::item:hover{{background:{hov};}}"
+        f"QListView::item{{{_item_base}border-bottom:1px solid rgba(255,255,255,.08);}}"
+        f"QListView::item:selected{{background:{sel};color:{txt};font-weight:{_fw};}}"
+        f"QListView::item:selected:active{{background:{sel};color:{txt};font-weight:{_fw};}}"
+        f"QListView::item:hover{{background:{hov};font-weight:{_fw};}}"
         "QListView::item:focus{outline:none;}"
         + _sc(_hex_darken(bs, .3), h_foc))
     _SS_PANEL['hdr_active']  = f"background:{h_act};border-radius:3px 3px 0 0;"
