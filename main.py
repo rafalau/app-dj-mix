@@ -3958,7 +3958,7 @@ class SongDelegate(QStyledItemDelegate):
             painter.drawPolygon(tri)
             # texto deslocado para dar espaço ao triângulo
             painter.setPen(fg_color)
-            font = option.font
+            font = QFont(option.font)   # cópia explícita — option é reutilizado pelo Qt entre items
             font.setBold(True)
             painter.setFont(font)
             right_pad = 50 if has_cues else 4
