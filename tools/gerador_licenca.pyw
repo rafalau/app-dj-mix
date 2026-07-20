@@ -95,8 +95,7 @@ class App(tk.Tk):
                  bg=BG, fg=FG2, font=FONT, anchor="w").pack(fill="x", **pad)
         self._mid = _styled_entry(self, width=36, font=MONO)
         self._mid.pack(fill="x", **pad)
-        self._mid.bind("<KeyRelease>", lambda e: self._mid.delete(0, "end") or
-                       self._mid.insert(0, self._mid.get().upper().replace(" ", "")))
+        self._mid.bind("<KeyRelease>", self._normalise_mid)
 
         # ── Nome ─────────────────────────────────────────────────────────────
         tk.Label(self, text="Nome do usuário",
@@ -141,6 +140,13 @@ class App(tk.Tk):
         # ── Botão ─────────────────────────────────────────────────────────────
         _btn(self, "Gerar e Salvar Licença (.lic)", self._generate, accent=True
              ).pack(pady=(0, 24), padx=24, fill="x")
+
+    def _normalise_mid(self, _event=None):
+        val = self._mid.get().upper().replace(" ", "")
+        pos = self._mid.index("insert")
+        self._mid.delete(0, "end")
+        self._mid.insert(0, val)
+        self._mid.icursor(min(pos, len(val)))
 
     def _spin(self, parent, from_, to, init, width) -> ttk.Spinbox:
         s = ttk.Spinbox(parent, from_=from_, to=to, width=width,
