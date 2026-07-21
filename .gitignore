@@ -3,6 +3,4 @@ __pycache__/
 build/
 dist/
 .venv/
-.flatpak-builder/
 *.AppImage
-*.flatpak
