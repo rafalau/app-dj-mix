@@ -750,16 +750,18 @@ THEMES: dict[str, dict] = {
         'playlist': {
             'header':        '#484848',
             'header_text':   '#e8e8e8',
-            'body_normal':   '#000000',
-            'body_selecting':'#001a33',
-            'body_active':   '#002244',
+            'body_normal':   '#111111',
+            'body_selecting':'#161616',
+            'body_active':   '#1a1a1a',
             'item_sel':      '#0044cc',
             'item_text':     '#00ccdd',
-            'item_hover':    '#003366',
-            'played_bg':     '#080808',
-            'played_text':   '#004455',
-            'playing_bg':    '#001a0a',
+            'item_hover':    '#2a2a2a',
+            'played_bg':     '#0a0a0a',
+            'played_text':   '#505050',
+            'playing_bg':    '#0d1a10',
             'playing_text':  '#00ff88',
+            'scrollbar_bg':  '#5a5a5a',
+            'scrollbar_handle': '#00ccdd',
         },
     },
 }
@@ -805,6 +807,8 @@ def _rebuild_panel_ss() -> None:
     sel = pc['item_sel'];      txt = pc['item_text'];       hov = pc['item_hover']
     h_act = pc.get('header_active')  or _hex_emphasize(ba, 0.35)
     h_foc = pc.get('header_focused') or _hex_emphasize(bs, 0.28)
+    sb_bg = pc.get('scrollbar_bg')
+    sb_h  = pc.get('scrollbar_handle')
     # Nos temas escuros a borda da playlist acompanha a cor do header (sempre
     # iguais, inclusive se o header mudar de cor); no tema claro mantém o
     # contorno de seleção de antes.
@@ -818,6 +822,7 @@ def _rebuild_panel_ss() -> None:
         return (f"QScrollBar:vertical{{background:{sbg};width:12px;border-radius:4px;margin:2px;}}"
                 f"QScrollBar::handle:vertical{{background:{sh};border-radius:4px;min-height:24px;}}"
                 f"QScrollBar::handle:vertical:hover{{background:{_hex_emphasize(sh,.3)};}}"
+                f"QScrollBar::sub-page:vertical,QScrollBar::add-page:vertical{{background:{sbg};}}"
                 "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}")
     _SS_PANEL['inactive'] = (
         f"QListView{{background:{bn};border:1px solid {border_inactive};border-top:none;"
@@ -827,7 +832,7 @@ def _rebuild_panel_ss() -> None:
         f"QListView::item:selected:active{{background:{sel};color:{txt};font-weight:{_fw};}}"
         f"QListView::item:hover{{background:{hov};font-weight:{_fw};}}"
         "QListView::item:focus{outline:none;}"
-        + _sc(_hex_darken(bn, .3), h))
+        + _sc(sb_bg or _hex_darken(bn, .3), sb_h or h))
     _SS_PANEL['active'] = (
         f"QListView{{background:{ba};border:1px solid {h_act};border-top:none;"
         f"border-radius:0 0 3px 3px;color:{txt};{_fam}}}"
@@ -836,7 +841,7 @@ def _rebuild_panel_ss() -> None:
         f"QListView::item:selected:active{{background:{sel};color:{txt};font-weight:{_fw};}}"
         f"QListView::item:hover{{background:{hov};font-weight:{_fw};}}"
         "QListView::item:focus{outline:none;}"
-        + _sc(_hex_darken(ba, .3), h_act))
+        + _sc(sb_bg or _hex_darken(ba, .3), sb_h or h_act))
     _SS_PANEL['focused'] = (
         f"QListView{{background:{bs};border:1px solid {h_foc};border-top:none;"
         f"border-radius:0 0 3px 3px;color:{txt};{_fam}}}"
@@ -845,7 +850,7 @@ def _rebuild_panel_ss() -> None:
         f"QListView::item:selected:active{{background:{sel};color:{txt};font-weight:{_fw};}}"
         f"QListView::item:hover{{background:{hov};font-weight:{_fw};}}"
         "QListView::item:focus{outline:none;}"
-        + _sc(_hex_darken(bs, .3), h_foc))
+        + _sc(sb_bg or _hex_darken(bs, .3), sb_h or h_foc))
     _SS_PANEL['hdr_active']  = f"background:{h_act};border-radius:3px 3px 0 0;"
     _SS_PANEL['hdr_focused'] = f"background:{h_foc};border-radius:3px 3px 0 0;"
 
