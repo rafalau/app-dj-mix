@@ -7362,7 +7362,7 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle('Configurações')
         self.setModal(True)
-        self.setFixedSize(520, 450)
+        self.setFixedSize(520, 468)
         self._save_callback  = save_callback
         self._reset_all      = False
         self._import_file    = ''
@@ -7479,6 +7479,11 @@ class SettingsDialog(QDialog):
         row2.addWidget(btn_update)
         root.addLayout(row2)
 
+        lic_lbl = QLabel(self._license_text())
+        lic_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lic_lbl.setStyleSheet(f"color:{C['text_dim']};font-size:11px;")
+        root.addWidget(lic_lbl)
+
         info_lbl = QLabel(f'{APP_NAME} v{APP_VERSION}  ·  desenvolvido por {APP_AUTHOR}')
         info_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         info_lbl.setStyleSheet(f"color:{C['text_dim']};font-size:11px;")
@@ -7510,6 +7515,24 @@ class SettingsDialog(QDialog):
         btn_row.addSpacing(8)
         btn_row.addWidget(btn_ok)
         root.addLayout(btn_row)
+
+    @staticmethod
+    def _license_text() -> str:
+        try:
+            from license import find_license, verify_license
+            lic_path = find_license()
+            if not lic_path:
+                return 'Licença não encontrada'
+            valid, info, err = verify_license(lic_path)
+            if not valid:
+                return f'Licença inválida — {err}'
+            if info.expiry:
+                from datetime import date
+                validade = date.fromisoformat(info.expiry).strftime('%d/%m/%Y')
+                return f'Licenciado para {info.user}  ·  válida até {validade}'
+            return f'Licenciado para {info.user}  ·  licença vitalícia'
+        except Exception:
+            return ''
 
     def _do_reset_all(self):
         msg = QMessageBox(self)
