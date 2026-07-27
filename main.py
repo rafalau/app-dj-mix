@@ -7570,6 +7570,13 @@ class ProfileDialog(QDialog):
         root.setContentsMargins(18, 16, 18, 16)
         root.setSpacing(12)
 
+        ativo = active_profile or '—'
+        self._lbl_ativo = QLabel(f'Perfil ativo:  {ativo}')
+        self._lbl_ativo.setStyleSheet(
+            f'color:{C["accent_lt"]};font-size:12px;font-weight:bold;'
+            f'background:{C["panel"]};border-radius:4px;padding:4px 10px;')
+        root.addWidget(self._lbl_ativo)
+
         lbl = QLabel('Perfis salvos:')
         lbl.setStyleSheet(f'color:{C["text"]};font-size:12px;font-weight:bold;')
         root.addWidget(lbl)
@@ -7654,6 +7661,7 @@ class ProfileDialog(QDialog):
             return
         self._loaded_name    = name
         self._active_profile = name
+        self._lbl_ativo.setText(f'Perfil ativo:  {name}')
         self.sig_load.emit(data)
         self.accept()
 
