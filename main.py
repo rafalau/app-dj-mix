@@ -952,6 +952,13 @@ class Database:
         color   TEXT    NOT NULL DEFAULT '',
         PRIMARY KEY (context, slot)
     );
+    CREATE TABLE IF NOT EXISTS profiles (
+        id         INTEGER PRIMARY KEY,
+        name       TEXT    UNIQUE NOT NULL,
+        data       TEXT    NOT NULL DEFAULT '{}',
+        created_at TEXT    DEFAULT (datetime('now')),
+        updated_at TEXT    DEFAULT (datetime('now'))
+    );
     """
 
     def __init__(self):
@@ -1161,6 +1168,54 @@ class Database:
             self._conn.execute("DELETE FROM playlists")
             # playlist_tracks é deletado em cascade (PRAGMA foreign_keys=ON)
 
+    # ── profiles ───────────────────────────────────────────────────────────
+    def list_profiles(self) -> list[str]:
+        rows = self._conn.execute(
+            "SELECT name FROM profiles ORDER BY name COLLATE NOCASE"
+        ).fetchall()
+        return [r[0] for r in rows]
+
+    def save_profile(self, name: str, data: dict) -> None:
+        import json as _json
+        blob = _json.dumps(data, ensure_ascii=False)
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO profiles(name,data) VALUES(?,?) "
+                "ON CONFLICT(name) DO UPDATE SET data=excluded.data,"
+                " updated_at=datetime('now')",
+                (name, blob))
+
+    def load_profile(self, name: str) -> dict | None:
+        import json as _json
+        row = self._conn.execute(
+            "SELECT data FROM profiles WHERE name=?", (name,)
+        ).fetchone()
+        return _json.loads(row[0]) if row else None
+
+    def delete_profile(self, name: str) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM profiles WHERE name=?", (name,))
+
+    def rename_profile(self, old: str, new: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE profiles SET name=? WHERE name=?", (new, old))
+
+    def export_all_profiles(self) -> dict[str, dict]:
+        import json as _json
+        rows = self._conn.execute("SELECT name, data FROM profiles").fetchall()
+        return {r[0]: _json.loads(r[1]) for r in rows}
+
+    def import_profiles(self, profiles: dict[str, dict]) -> None:
+        import json as _json
+        with self._conn:
+            for name, data in profiles.items():
+                blob = _json.dumps(data, ensure_ascii=False)
+                self._conn.execute(
+                    "INSERT INTO profiles(name,data) VALUES(?,?) "
+                    "ON CONFLICT(name) DO UPDATE SET data=excluded.data",
+                    (name, blob))
+
     # ── cue points ─────────────────────────────────────────────────────────
     def load_cue_points(self) -> tuple[dict, dict]:
         """Return (CUE_POINTS, CUE_FADEIN) dicts."""
@@ -1350,6 +1405,7 @@ class Database:
             'sfx_slots': sfx_slots,
             'play_deck_slots': pd_slots,
             'played_paths': list(played),
+            'profiles': self.export_all_profiles(),
         }
 
     def import_from_json(self, data: dict, splash=None) -> None:
@@ -1421,6 +1477,8 @@ class Database:
 
         played_list = data.get('played_paths', [])
         self.save_played_history(set(played_list))
+        if 'profiles' in data:
+            self.import_profiles(data['profiles'])
 
     def migrate_from_json(self, json_file: Path, splash=None) -> None:
         """One-time migration from playlists.json to SQLite."""
@@ -4393,6 +4451,8 @@ class JsonImporter(QThread):
             DB.save_sfx_slots(data.get('sfx_slots', []))
             DB.save_play_deck_slots(data.get('play_deck_slots', []))
             DB.save_played_history(set(data.get('played_paths', [])))
+            if 'profiles' in data:
+                DB.import_profiles(data.get('profiles', {}))
 
             self.sig_done.emit()
         except Exception as exc:
@@ -7471,6 +7531,187 @@ class ActivationDialog(QDialog):
         sys.exit(0)
 
 
+# ── Diálogo de Perfis ─────────────────────────────────────────────────────────
+class ProfileDialog(QDialog):
+    """Gerencia perfis de playlists, sonoplastia e Play Deck."""
+
+    sig_load = pyqtSignal(dict)   # emite dados do perfil para o MainWindow carregar
+
+    def __init__(self, current_data: dict, parent=None):
+        super().__init__(parent)
+        self._current_data = current_data
+        self.setWindowTitle('Perfis')
+        self.setFixedSize(440, 380)
+        self.setStyleSheet(f"""
+            QDialog{{background:{C['bg']};color:{C['text']};}}
+            QLabel{{color:{C['text']};font-size:13px;}}
+            QListWidget{{
+                background:{C['panel']};color:{C['text']};
+                border:1px solid {C['border2']};border-radius:5px;
+                font-size:13px;outline:none;
+            }}
+            QListWidget::item{{padding:6px 10px;}}
+            QListWidget::item:selected{{
+                background:{C['accent']};color:#fff;border-radius:3px;
+            }}
+            QListWidget::item:hover:!selected{{background:{C['hover']};border-radius:3px;}}
+            QPushButton{{
+                background:{C['panel2']};color:{C['text']};
+                border:1px solid {C['border2']};border-radius:5px;
+                font-size:12px;padding:5px 14px;min-height:28px;
+            }}
+            QPushButton:hover{{background:{C['hover']};border-color:{C['accent_lt']};}}
+            QPushButton:disabled{{color:{C['text_dim']};border-color:{C['border']};}}
+        """)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+
+        lbl = QLabel('Perfis salvos:')
+        lbl.setStyleSheet(f'color:{C["text"]};font-size:12px;font-weight:bold;')
+        root.addWidget(lbl)
+
+        body = QHBoxLayout()
+        body.setSpacing(10)
+
+        self._list = QListWidget()
+        self._list.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
+        self._list.itemSelectionChanged.connect(self._on_selection)
+        body.addWidget(self._list, 1)
+
+        btn_col = QVBoxLayout()
+        btn_col.setSpacing(6)
+
+        self._btn_load   = QPushButton('▶  Carregar')
+        self._btn_save   = QPushButton('💾  Salvar')
+        self._btn_saveas = QPushButton('📋  Salvar como...')
+        self._btn_rename = QPushButton('✏  Renomear')
+        self._btn_delete = QPushButton('🗑  Excluir')
+
+        self._btn_load.setToolTip('Carrega o perfil selecionado imediatamente')
+        self._btn_save.setToolTip('Sobrescreve o perfil selecionado com o estado atual')
+        self._btn_saveas.setToolTip('Salva o estado atual com um novo nome')
+
+        self._btn_load.clicked.connect(self._do_load)
+        self._btn_save.clicked.connect(self._do_save)
+        self._btn_saveas.clicked.connect(self._do_save_as)
+        self._btn_rename.clicked.connect(self._do_rename)
+        self._btn_delete.clicked.connect(self._do_delete)
+
+        for btn in (self._btn_load, self._btn_save, self._btn_saveas,
+                    self._btn_rename, self._btn_delete):
+            btn.setFixedHeight(32)
+            btn_col.addWidget(btn)
+
+        btn_col.addStretch()
+        body.addLayout(btn_col)
+        root.addLayout(body, 1)
+
+        close_btn = QPushButton('Fechar')
+        close_btn.setFixedHeight(30)
+        close_btn.clicked.connect(self.accept)
+        root.addWidget(close_btn, alignment=Qt.AlignmentFlag.AlignRight)
+
+        self._refresh_list()
+        self._on_selection()
+
+    def _refresh_list(self, select: str | None = None):
+        self._list.clear()
+        for name in DB.list_profiles():
+            self._list.addItem(name)
+        if select:
+            items = self._list.findItems(select, Qt.MatchFlag.MatchExactly)
+            if items:
+                self._list.setCurrentItem(items[0])
+        elif self._list.count() > 0:
+            self._list.setCurrentRow(0)
+        self._on_selection()
+
+    def _on_selection(self):
+        has = self._list.currentItem() is not None
+        self._btn_load.setEnabled(has)
+        self._btn_save.setEnabled(has)
+        self._btn_rename.setEnabled(has)
+        self._btn_delete.setEnabled(has)
+
+    def _selected_name(self) -> str | None:
+        item = self._list.currentItem()
+        return item.text() if item else None
+
+    def _do_load(self):
+        name = self._selected_name()
+        if not name:
+            return
+        data = DB.load_profile(name)
+        if data is None:
+            QMessageBox.warning(self, 'Perfis', f'Perfil "{name}" não encontrado.')
+            return
+        self.sig_load.emit(data)
+        self.accept()
+
+    def _do_save(self):
+        name = self._selected_name()
+        if not name:
+            return
+        msg = QMessageBox(self)
+        msg.setWindowTitle('Salvar perfil')
+        msg.setText(f'Sobrescrever o perfil "{name}" com o estado atual?')
+        msg.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        msg.setDefaultButton(QMessageBox.StandardButton.No)
+        msg.setStyleSheet(f'QMessageBox{{background:{C["bg"]};color:{C["text"]};}} QLabel{{color:{C["text"]};}}')
+        if msg.exec() == QMessageBox.StandardButton.Yes:
+            DB.save_profile(name, self._current_data)
+            self._refresh_list(select=name)
+
+    def _do_save_as(self):
+        from PyQt6.QtWidgets import QInputDialog
+        name, ok = QInputDialog.getText(self, 'Salvar como', 'Nome do novo perfil:')
+        name = name.strip()
+        if not ok or not name:
+            return
+        if DB.load_profile(name) is not None:
+            msg = QMessageBox(self)
+            msg.setWindowTitle('Perfil existente')
+            msg.setText(f'Já existe um perfil com o nome "{name}".\nSobrescrever?')
+            msg.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            msg.setDefaultButton(QMessageBox.StandardButton.No)
+            msg.setStyleSheet(f'QMessageBox{{background:{C["bg"]};color:{C["text"]};}} QLabel{{color:{C["text"]};}}')
+            if msg.exec() != QMessageBox.StandardButton.Yes:
+                return
+        DB.save_profile(name, self._current_data)
+        self._refresh_list(select=name)
+
+    def _do_rename(self):
+        old = self._selected_name()
+        if not old:
+            return
+        from PyQt6.QtWidgets import QInputDialog
+        new, ok = QInputDialog.getText(self, 'Renomear', 'Novo nome:', text=old)
+        new = new.strip()
+        if not ok or not new or new == old:
+            return
+        try:
+            DB.rename_profile(old, new)
+            self._refresh_list(select=new)
+        except Exception as e:
+            QMessageBox.warning(self, 'Erro', f'Não foi possível renomear: {e}')
+
+    def _do_delete(self):
+        name = self._selected_name()
+        if not name:
+            return
+        msg = QMessageBox(self)
+        msg.setWindowTitle('Excluir perfil')
+        msg.setText(f'Excluir o perfil "{name}"?')
+        msg.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        msg.setDefaultButton(QMessageBox.StandardButton.No)
+        msg.setStyleSheet(f'QMessageBox{{background:{C["bg"]};color:{C["text"]};}} QLabel{{color:{C["text"]};}}')
+        if msg.exec() == QMessageBox.StandardButton.Yes:
+            DB.delete_profile(name)
+            self._refresh_list()
+
+
 class SettingsDialog(QDialog):
     _sig_update_found = pyqtSignal(str, str, str, str)   # version, url, sha256, changelog
     _sig_no_update    = pyqtSignal()
@@ -8192,6 +8433,29 @@ class MainWindow(QMainWindow):
         self._lbl_meta.setVisible(False)
         tbl.addWidget(self._lbl_meta)
         tbl.addSpacing(8)
+
+        # Profiles button
+        self._btn_profiles = QPushButton('◈')
+        self._btn_profiles.setFixedSize(36, 36)
+        self._btn_profiles.setToolTip('Perfis (salvar/carregar playlists + sonoplastia)')
+        self._btn_profiles.setStyleSheet(f"""
+            QPushButton{{
+                background:transparent;
+                color:{C['text_dim']};
+                border:1px solid {C['border']};
+                border-radius:5px;
+                font-size:15px;
+                font-weight:bold;
+                padding:0;
+            }}
+            QPushButton:hover{{
+                color:{C['accent_lt']};
+                border-color:{C['border2']};
+            }}
+        """)
+        self._btn_profiles.clicked.connect(self._open_profiles)
+        tbl.addWidget(self._btn_profiles)
+        tbl.addSpacing(4)
 
         # Settings gear button
         self._btn_settings = QPushButton('⚙')
@@ -9540,6 +9804,74 @@ class MainWindow(QMainWindow):
         self._validator = FileValidator(DB, parent=self)
         self._validator.sig_done.connect(self._on_validation_done)
         self._validator.start()
+
+    def _collect_profile_data(self) -> dict:
+        """Coleta estado atual (playlists + slots) para salvar como perfil."""
+        pages_data = [[p.to_dict() for p in page.get_panels()]
+                      for page in self._pages]
+        sfx_slots  = [self._sfx_engine.get_slot(i) for i in range(50)]
+        pd_slots   = [self._play_deck_engine.get_slot(i) for i in range(128)]
+        return {'playlists': pages_data,
+                'sfx_slots': sfx_slots,
+                'play_deck_slots': pd_slots}
+
+    def _apply_profile(self, data: dict) -> None:
+        """Aplica um perfil imediatamente sem interromper a reprodução."""
+        playlists = data.get('playlists', [])
+        track_names = DB.get_track_names()
+
+        # ── playlists ──────────────────────────────────────────────────
+        for pi, page in enumerate(self._pages):
+            page_data = playlists[pi] if pi < len(playlists) else []
+            for pj, panel in enumerate(page.get_panels()):
+                d = page_data[pj] if pj < len(page_data) else {}
+                panel._name = d.get('name', panel._default_name)
+                panel._lbl.setText(panel._name)
+                panel._repeat = int(d.get('repeat', 0)) % 3
+                panel._apply_repeat_style()
+                panel._automix = bool(d.get('automix', False))
+                panel._apply_automix_style()
+                try:
+                    fade = int(d.get('automix_fade_secs', 5))
+                    if fade in (5, 10, 15):
+                        panel._automix_fade_secs = fade
+                except (TypeError, ValueError):
+                    pass
+                panel.load_paths(d.get('songs', []), track_names)
+                panel._upd_count()
+
+        # Restaura indicador de tocando (não para a música)
+        if self._current:
+            for page in self._pages:
+                page.set_playing(self._current)
+
+        # ── SFX slots ──────────────────────────────────────────────────
+        sfx_slots = data.get('sfx_slots', [])
+        for i in range(50):
+            path = sfx_slots[i] if i < len(sfx_slots) else None
+            self._sfx_engine.set_slot(i, path)
+            self._sfx_refresh_btn(i)
+
+        # ── Play Deck slots ────────────────────────────────────────────
+        pd_slots = data.get('play_deck_slots', [])
+        for i in range(128):
+            path = pd_slots[i] if i < len(pd_slots) else None
+            self._play_deck_engine.set_slot(i, path)
+            if self._deck_panel:
+                self._deck_panel.refresh_btn(i, path)
+
+        # Persiste no banco para sobreviver a reinicializações
+        DB.save_playlists([[p.to_dict() for p in pg.get_panels()]
+                           for pg in self._pages])
+        DB.save_sfx_slots([self._sfx_engine.get_slot(i) for i in range(50)])
+        DB.save_play_deck_slots(
+            [self._play_deck_engine.get_slot(i) for i in range(128)])
+
+    def _open_profiles(self):
+        current_data = self._collect_profile_data()
+        dlg = ProfileDialog(current_data=current_data, parent=self)
+        dlg.sig_load.connect(self._apply_profile)
+        dlg.exec()
 
     def _open_settings(self):
         dlg = SettingsDialog(
