@@ -7537,9 +7537,11 @@ class ProfileDialog(QDialog):
 
     sig_load = pyqtSignal(dict)   # emite dados do perfil para o MainWindow carregar
 
-    def __init__(self, current_data: dict, parent=None):
+    def __init__(self, current_data: dict, active_profile: str | None = None, parent=None):
         super().__init__(parent)
-        self._current_data = current_data
+        self._current_data  = current_data
+        self._active_profile = active_profile
+        self._loaded_name: str | None = None
         self.setWindowTitle('Perfis')
         self.setFixedSize(440, 380)
         self.setStyleSheet(f"""
@@ -7617,13 +7619,16 @@ class ProfileDialog(QDialog):
         self._on_selection()
 
     def _refresh_list(self, select: str | None = None):
+        target = select or self._active_profile
         self._list.clear()
         for name in DB.list_profiles():
             self._list.addItem(name)
-        if select:
-            items = self._list.findItems(select, Qt.MatchFlag.MatchExactly)
+        if target:
+            items = self._list.findItems(target, Qt.MatchFlag.MatchExactly)
             if items:
                 self._list.setCurrentItem(items[0])
+            elif self._list.count() > 0:
+                self._list.setCurrentRow(0)
         elif self._list.count() > 0:
             self._list.setCurrentRow(0)
         self._on_selection()
@@ -7647,6 +7652,8 @@ class ProfileDialog(QDialog):
         if data is None:
             QMessageBox.warning(self, 'Perfis', f'Perfil "{name}" não encontrado.')
             return
+        self._loaded_name    = name
+        self._active_profile = name
         self.sig_load.emit(data)
         self.accept()
 
@@ -8179,9 +8186,10 @@ class MainWindow(QMainWindow):
         self._pages:   list[TabPage] = []
         self._cur_panel     = None   # PlaylistPanel com a música atual
         self._cur_row       = -1     # índice da música atual no painel
-        self._main_device:  str = ''
-        self._cue_device:   str = ''
-        self._music_folder: str = ''
+        self._main_device:   str = ''
+        self._cue_device:    str = ''
+        self._music_folder:  str = ''
+        self._active_profile: str | None = None
         self._search_dlg: MusicSearchDialog | None = None
         self._download_dlg = None
         self._focused: str | None = None        # song with keyboard/mouse focus
@@ -9869,9 +9877,12 @@ class MainWindow(QMainWindow):
 
     def _open_profiles(self):
         current_data = self._collect_profile_data()
-        dlg = ProfileDialog(current_data=current_data, parent=self)
+        dlg = ProfileDialog(current_data=current_data,
+                            active_profile=self._active_profile, parent=self)
         dlg.sig_load.connect(self._apply_profile)
         dlg.exec()
+        if dlg._loaded_name:
+            self._active_profile = dlg._loaded_name
 
     def _open_settings(self):
         dlg = SettingsDialog(
