@@ -217,6 +217,18 @@ def _flat_icon(kind: str, size: int = 16, color: str = '#ffffff') -> QIcon:
                        QPoint(int(ax - size * 0.20), int(m + size * 0.16)),
                        QPoint(int(ax + size * 0.20), int(m + size * 0.16)))
 
+    elif kind == 'user':
+        # silhueta de pessoa: cabeça (círculo) + ombros (arco)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color))
+        head_r = size * 0.22
+        head_cx = size * 0.50
+        head_cy = size * 0.30
+        p.drawEllipse(QPointF(head_cx, head_cy), head_r, head_r)
+        from PyQt6.QtCore import QRectF
+        body_rect = QRectF(size * 0.08, size * 0.54, size * 0.84, size * 0.60)
+        p.drawChord(body_rect, 0, 180 * 16)
+
     p.end()
     return QIcon(px)
 
@@ -8450,23 +8462,25 @@ class MainWindow(QMainWindow):
         tbl.addWidget(self._lbl_meta)
         tbl.addSpacing(8)
 
-        # Profiles button
-        self._btn_profiles = QPushButton('👤  Perfil')
-        self._btn_profiles.setFixedSize(80, 36)
+        # Profiles button — mesmo estilo do RESET mas azul
+        _prof_bg     = '#0d2a4a' if not THEME_IS_LIGHT else '#dbeeff'
+        _prof_hover  = '#1a3d6e' if not THEME_IS_LIGHT else '#c0dbf5'
+        _prof_border = '#1e5fa8' if not THEME_IS_LIGHT else '#3a80cc'
+        _prof_fg     = '#5aacf5' if not THEME_IS_LIGHT else '#1a5ca8'
+        self._btn_profiles = QPushButton('  PERFIL')
+        self._btn_profiles.setIcon(_flat_icon('user', 13, _prof_fg))
+        self._btn_profiles.setIconSize(QSize(13, 13))
+        self._btn_profiles.setFixedHeight(34)
+        self._btn_profiles.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._btn_profiles.setToolTip('Perfis (salvar/carregar playlists + sonoplastia)')
         self._btn_profiles.setStyleSheet(f"""
             QPushButton{{
-                background:transparent;
-                color:{C['text_dim']};
-                border:1px solid {C['border']};
-                border-radius:5px;
-                font-size:12px;
-                font-weight:bold;
-                padding:0 8px;
+                background:{_prof_bg};color:{_prof_fg};
+                border:1px solid {_prof_border};border-radius:5px;
+                font-size:11px;font-weight:bold;letter-spacing:1px;padding:0 14px;
             }}
             QPushButton:hover{{
-                color:{C['accent_lt']};
-                border-color:{C['border2']};
+                background:{_prof_hover};border-color:{_prof_fg};
             }}
         """)
         self._btn_profiles.clicked.connect(self._open_profiles)
