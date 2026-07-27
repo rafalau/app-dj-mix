@@ -9905,6 +9905,7 @@ class MainWindow(QMainWindow):
         dlg.exec()
         if dlg._loaded_name:
             self._active_profile = dlg._loaded_name
+            DB.set_setting('active_profile', self._active_profile)
 
     def _open_settings(self):
         dlg = SettingsDialog(
@@ -10375,6 +10376,8 @@ class MainWindow(QMainWindow):
                 self._sfx_duck_level = max(0.0, min(1.0, float(settings.get('sfx_duck_level', 0.25))))
             except (TypeError, ValueError):
                 pass
+
+            self._active_profile = settings.get('active_profile') or None
 
             # ── cue points ─────────────────────────────────────────────────
             log.info('_load: carregando cue points')
