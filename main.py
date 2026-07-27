@@ -4854,6 +4854,20 @@ class PlaylistPanel(QWidget):
                 path = self._model.path_at(idx.row())
                 if path:
                     self.sig_play.emit(path)
+        elif event.key() == Qt.Key.Key_Delete:
+            sel_rows = sorted(
+                {i.row() for i in self._list.selectionModel().selectedRows()},
+                reverse=True)
+            if not sel_rows:
+                return
+            n = len(sel_rows)
+            msg = (f'Remover {n} música{"s" if n > 1 else ""} da playlist?')
+            if QMessageBox.question(self, 'Remover', msg) == QMessageBox.StandardButton.Yes:
+                for r in sel_rows:
+                    self._model.remove_row(r)
+                self._upd_count()
+        elif event.key() == Qt.Key.Key_A and (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            self._list.selectAll()
         else:
             QListView.keyPressEvent(self._list, event)
 
@@ -6740,6 +6754,8 @@ class ShortcutsDialog(QDialog):
             ('Ctrl+Alt+1',      'Focar playlist 11'),
             ('Ctrl+Alt+2',      'Focar playlist 12'),
             ('↑  ↓',            'Navegar nas músicas'),
+            ('Ctrl+A',          'Selecionar todas as músicas'),
+            ('Delete',          'Remover música(s) selecionada(s)'),
             ('Digitar',         'Filtrar músicas da playlist ativa'),
             ('Esc',             'Limpar filtro da playlist ativa'),
         ]),
