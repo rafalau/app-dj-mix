@@ -5192,11 +5192,18 @@ class PlaylistPanel(QWidget):
 
             menu.addSeparator()
             a_remove = menu.addAction(f'✕  Remover da lista  ({n} músicas)')
+            menu.addSeparator()
+            a_export_pl = menu.addAction('⬆  Exportar playlist...')
+            a_import_pl = menu.addAction('⬇  Importar playlist...')
             action = menu.exec(self._list.mapToGlobal(pos))
             if action == a_remove:
                 for r in sorted(sel_rows, reverse=True):
                     self._model.remove_row(r)
                 self._upd_count()
+            elif action == a_export_pl:
+                self._export_playlist()
+            elif action == a_import_pl:
+                self._import_playlist()
             else:
                 for act, dest_panel in send_actions:
                     if action == act:
@@ -5291,6 +5298,9 @@ class PlaylistPanel(QWidget):
             a_reset_played = menu.addAction('↺  Resetar tocadas desta playlist')
             menu.addSeparator()
             a_remove = menu.addAction('✕  Remover da lista')
+            menu.addSeparator()
+            a_export_pl = menu.addAction('⬆  Exportar playlist...')
+            a_import_pl = menu.addAction('⬇  Importar playlist...')
             action = menu.exec(self._list.mapToGlobal(pos))
             if   action == a_play:   self.sig_play.emit(path)
             elif action == a_cue:    self.sig_cue.emit(path)
@@ -5313,6 +5323,8 @@ class PlaylistPanel(QWidget):
             elif action == a_remove:
                 self._model.remove_row(idx.row())
                 self._upd_count()
+            elif action == a_export_pl: self._export_playlist()
+            elif action == a_import_pl: self._import_playlist()
             else:
                 for act, dest_panel in send_actions:
                     if action == act:
@@ -5338,6 +5350,9 @@ class PlaylistPanel(QWidget):
             a_shuf2 = menu.addAction('⇄  Embaralhar')
             menu.addSeparator()
             a_reset_played2 = menu.addAction('↺  Resetar tocadas desta playlist')
+            menu.addSeparator()
+            a_export_pl = menu.addAction('⬆  Exportar playlist...')
+            a_import_pl = menu.addAction('⬇  Importar playlist...')
             action = menu.exec(self._list.mapToGlobal(pos))
             if   action == a1:     self._add_files()
             elif action == a2:     self._add_folder()
@@ -5349,6 +5364,8 @@ class PlaylistPanel(QWidget):
                 for p in self._model.paths():
                     PLAYED_PATHS.discard(p)
                 self._list.viewport().update()
+            elif action == a_export_pl: self._export_playlist()
+            elif action == a_import_pl: self._import_playlist()
 
     # ── public ────────────────────────────────────────────────────────────
     def add_song(self, path: str, name: str = '') -> None:
@@ -5422,6 +5439,77 @@ class PlaylistPanel(QWidget):
             'automix':          self._automix,
             'automix_fade_secs': self._automix_fade_secs,
         }
+
+    def _export_playlist(self) -> None:
+        import re, json as _json
+        paths = self._model.paths()
+        safe  = re.sub(r'[\\/:*?"<>|]', '_', self._name)
+        dest, _ = QFileDialog.getSaveFileName(
+            self, 'Exportar Playlist', f'{safe}.json', 'JSON (*.json)')
+        if not dest:
+            return
+        data = {
+            'version': 1,
+            'name':    self._name,
+            'repeat':  self._repeat,
+            'automix': self._automix,
+            'automix_fade_secs': self._automix_fade_secs,
+            'songs':   paths,
+            'cue_points': {p: CUE_POINTS[p] for p in paths if p in CUE_POINTS},
+            'cue_fadein': {p: CUE_FADEIN[p]  for p in paths if p in CUE_FADEIN},
+        }
+        with open(dest, 'w', encoding='utf-8') as f:
+            _json.dump(data, f, ensure_ascii=False, indent=2)
+        QMessageBox.information(self, 'Exportar Playlist',
+                                f'Playlist exportada:\n{dest}')
+
+    def _import_playlist(self) -> None:
+        import json as _json
+        src, _ = QFileDialog.getOpenFileName(
+            self, 'Importar Playlist', '', 'JSON (*.json)')
+        if not src:
+            return
+        try:
+            with open(src, 'r', encoding='utf-8') as f:
+                data = _json.load(f)
+        except Exception as e:
+            QMessageBox.warning(self, 'Importar Playlist',
+                                f'Erro ao ler arquivo:\n{e}')
+            return
+        songs = data.get('songs', [])
+        if not songs:
+            QMessageBox.information(self, 'Importar Playlist',
+                                    'Nenhuma música no arquivo.')
+            return
+        replace = True
+        if self._model.paths():
+            msg = QMessageBox(self)
+            msg.setWindowTitle('Importar Playlist')
+            msg.setText('Esta playlist já possui músicas.\nO que deseja fazer?')
+            btn_rep = msg.addButton('Substituir', QMessageBox.ButtonRole.DestructiveRole)
+            btn_add = msg.addButton('Adicionar',  QMessageBox.ButtonRole.AcceptRole)
+            msg.addButton('Cancelar', QMessageBox.ButtonRole.RejectRole)
+            msg.exec()
+            clicked = msg.clickedButton()
+            if clicked is btn_rep:
+                replace = True
+            elif clicked is btn_add:
+                replace = False
+            else:
+                return
+        if replace:
+            self._model.clear()
+        for p in songs:
+            self._model.add_path(p, display_name(p))
+        for p, slots in data.get('cue_points', {}).items():
+            if isinstance(slots, list):
+                CUE_POINTS[p] = ([(float(v) if v is not None else None)
+                                  for v in slots] + [None]*6)[:6]
+        for p, flags in data.get('cue_fadein', {}).items():
+            if isinstance(flags, list):
+                CUE_FADEIN[p] = ([bool(v) for v in flags] + [True]*6)[:6]
+        DB.save_cue_points(CUE_POINTS, CUE_FADEIN)
+        self._upd_count()
 
     def clear_data(self) -> None:
         self._model.clear()
