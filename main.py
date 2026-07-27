@@ -1155,6 +1155,12 @@ class Database:
                             [(pl_id, path_to_id[p], pos)
                              for pos, p in enumerate(songs) if p in path_to_id])
 
+    def clear_playlists(self) -> None:
+        """Remove todas as playlists do banco (usado antes de import)."""
+        with self._conn:
+            self._conn.execute("DELETE FROM playlists")
+            # playlist_tracks é deletado em cascade (PRAGMA foreign_keys=ON)
+
     # ── cue points ─────────────────────────────────────────────────────────
     def load_cue_points(self) -> tuple[dict, dict]:
         """Return (CUE_POINTS, CUE_FADEIN) dicts."""
@@ -1363,6 +1369,9 @@ class Database:
         for path in data.get('sfx_slots', []):
             if path:
                 all_paths.append(path)
+        for path in data.get('play_deck_slots', []):
+            if path:
+                all_paths.append(path)
 
         all_paths = list(dict.fromkeys(all_paths))  # deduplicate, preserve order
         total = len(all_paths)
@@ -1389,6 +1398,7 @@ class Database:
                 else:
                     panels.append({'name': '', 'repeat': 0, 'songs': []})
             pages_data.append(panels)
+        self.clear_playlists()
         self.save_playlists(pages_data)
 
         cue_data = data.get('cue_points', {})
@@ -1400,7 +1410,7 @@ class Database:
                 cue_points[path] = ([(float(v) if v is not None else None) for v in slots] + [None]*6)[:6]
         for path, flags in fadein_data.items():
             if isinstance(flags, list):
-                cue_fadein[path] = ([bool(v) for v in flags] + [True]*5)[:5]
+                cue_fadein[path] = ([bool(v) for v in flags] + [True]*6)[:6]
         self.save_cue_points(cue_points, cue_fadein)
 
         sfx_raw = data.get('sfx_slots', [])
@@ -4367,6 +4377,7 @@ class JsonImporter(QThread):
                     panels.append(panel if isinstance(panel, dict)
                                   else {'name': '', 'repeat': 0, 'songs': []})
                 pages_data.append(panels)
+            DB.clear_playlists()
             DB.save_playlists(pages_data)
 
             cue_points: dict[str, list] = {}
@@ -4374,7 +4385,7 @@ class JsonImporter(QThread):
             for path, slots in data.get('cue_points', {}).items():
                 if isinstance(slots, list):
                     cue_points[path] = ([(float(v) if v is not None else None)
-                                         for v in slots] + [None]*5)[:5]
+                                         for v in slots] + [None]*6)[:6]
             for path, flags in data.get('cue_fadein', {}).items():
                 if isinstance(flags, list):
                     cue_fadein[path] = ([bool(v) for v in flags] + [True]*6)[:6]
@@ -5913,11 +5924,27 @@ class TransportBar(QWidget):
 
 
 class SFXEngine:
-    """Toca efeitos de sonoplastia via pygame (independente do engine principal)."""
+    """Toca efeitos de sonoplastia via sounddevice (ou pygame como fallback)."""
     def __init__(self, size: int = 50):
         self._slots: list[str | None] = [None] * size
-        self._active_idx: int | None   = None
-        self._active_sound              = None  # pygame.mixer.Sound em reprodução
+        self._active_idx: int | None  = None
+        self._device: int | None      = None
+        self._volume: float           = 1.0
+        # sounddevice stream state
+        self._stream     = None
+        self._play_data  = None   # numpy float32 array (frames × channels)
+        self._play_pos: int = 0
+        self._lock       = threading.Lock()
+        # pygame fallback
+        self._active_sound = None
+
+    def set_device(self, name: str) -> None:
+        """Define o dispositivo de saída pelo nome (igual ao configurado em Configurações)."""
+        if not name or name == 'Dispositivo padrão':
+            self._device = None
+        else:
+            pairs = _sd_output_devices()
+            self._device = next((idx for n, idx in pairs if n == name), None)
 
     def set_slot(self, idx: int, path: str | None):
         self._slots[idx] = path
@@ -5926,10 +5953,11 @@ class SFXEngine:
         return self._slots[idx]
 
     def set_volume(self, volume: float) -> None:
-        """Ajusta ao vivo o volume do som ativo, se houver."""
+        """Ajusta ao vivo o volume do som ativo."""
+        self._volume = max(0.0, min(1.0, volume))
         if self._active_sound is not None:
             try:
-                self._active_sound.set_volume(max(0.0, min(1.0, volume)))
+                self._active_sound.set_volume(self._volume)
             except Exception:
                 pass
 
@@ -5938,32 +5966,117 @@ class SFXEngine:
         return self._active_idx
 
     def stop(self):
-        """Para o som ativo (se houver)."""
+        """Para o som ativo (sounddevice ou pygame)."""
+        with self._lock:
+            self._play_data = None
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
         if self._active_sound is not None:
             try:
                 self._active_sound.stop()
             except Exception:
                 pass
-        self._active_sound = None
-        self._active_idx   = None
+            self._active_sound = None
+        self._active_idx = None
 
     def play(self, idx: int, volume: float = 1.0) -> float:
         """Para qualquer som ativo, toca o slot idx e retorna duração (0 se falhar)."""
         self.stop()
         path = self._slots[idx]
-        if not path or not HAS_PYGAME:
+        if not path:
+            return 0.0
+        self._volume = max(0.0, min(1.0, volume))
+        resolved = self._resolve_play_path(path)
+
+        # --- sounddevice (device-aware) ---
+        if HAS_SD and HAS_SF:
+            dur = self._play_sd(idx, resolved)
+            if dur > 0:
+                return dur
+
+        # --- pygame fallback ---
+        if not HAS_PYGAME:
             return 0.0
         _ensure_pygame_mixer()
         try:
-            sound = pygame.mixer.Sound(self._resolve_play_path(path))
-            sound.set_volume(max(0.0, min(1.0, volume)))
+            sound = pygame.mixer.Sound(resolved)
+            sound.set_volume(self._volume)
             sound.play()
             self._active_sound = sound
             self._active_idx   = idx
             return sound.get_length()
         except Exception as e:
-            print(f"SFX: {e}")
+            print(f"SFX pygame: {e}")
             return 0.0
+
+    def _play_sd(self, idx: int, path: str) -> float:
+        """Reproduz via sounddevice. Retorna duração ou 0 se falhar."""
+        try:
+            import numpy as np
+            data, sr = sf.read(path, dtype='float32', always_2d=True)
+        except Exception as e:
+            print(f"SFX sf.read: {e}")
+            return 0.0
+
+        nch = data.shape[1]
+        dur = len(data) / float(sr)
+
+        with self._lock:
+            self._play_data = data
+            self._play_pos  = 0
+
+        def _cb(outdata, frames, _time, _status):
+            with self._lock:
+                pd = self._play_data
+                if pd is None:
+                    outdata[:] = 0
+                    raise sd.CallbackStop()
+                start = self._play_pos
+                chunk = pd[start:start + frames]
+                n     = len(chunk)
+                vol   = self._volume
+                if n > 0:
+                    out_nch = outdata.shape[1]
+                    if chunk.shape[1] != out_nch:
+                        if chunk.shape[1] == 1:
+                            chunk = np.tile(chunk, (1, out_nch))
+                        else:
+                            chunk = chunk[:, :out_nch]
+                    outdata[:n] = chunk * vol
+                    if n < frames:
+                        outdata[n:] = 0
+                else:
+                    outdata[:] = 0
+                self._play_pos = start + n
+                if n < frames:
+                    self._play_data = None
+                    raise sd.CallbackStop()
+
+        kwargs: dict = dict(samplerate=int(sr), channels=nch,
+                            dtype='float32', callback=_cb)
+        if self._device is not None:
+            kwargs['device'] = self._device
+        try:
+            stream = sd.OutputStream(**kwargs)
+        except Exception:
+            try:
+                kwargs.pop('device', None)
+                stream = sd.OutputStream(**kwargs)
+            except Exception as e:
+                print(f"SFX sd.OutputStream: {e}")
+                with self._lock:
+                    self._play_data = None
+                return 0.0
+
+        self._stream     = stream
+        self._active_idx = idx
+        stream.start()
+        return dur
 
     # Formatos que pygame.mixer.Sound não consegue tocar de forma confiável
     # (SDL_mixer não tem codec nativo) — sempre converte para WAV em cache.
@@ -9370,6 +9483,8 @@ class MainWindow(QMainWindow):
             self._engine.set_device('')
             self._cue_engine.set_device('')
             self._pre_engine.set_device('')
+            self._sfx_engine.set_device('')
+            self._play_deck_engine.set_device('')
             try: self._refresh_search_btn()
             except Exception as e: print(f"reset/search_btn: {e}")
 
@@ -9455,6 +9570,8 @@ class MainWindow(QMainWindow):
             self._engine.set_device(self._main_device)
             self._cue_engine.set_device(self._cue_device)
             self._pre_engine.set_device(self._cue_device)
+            self._sfx_engine.set_device(self._main_device)
+            self._play_deck_engine.set_device(self._main_device)
             if new_folder != self._music_folder:
                 global _MUSIC_FOLDER
                 self._music_folder = new_folder
@@ -9880,6 +9997,8 @@ class MainWindow(QMainWindow):
             if self._main_device:
                 log.info('_load: configurando dispositivo de saída principal')
                 self._engine.set_device(self._main_device)
+                self._sfx_engine.set_device(self._main_device)
+                self._play_deck_engine.set_device(self._main_device)
             if self._cue_device:
                 log.info('_load: configurando dispositivo de cue')
                 self._cue_engine.set_device(self._cue_device)
