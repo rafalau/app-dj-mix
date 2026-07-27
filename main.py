@@ -8435,8 +8435,8 @@ class MainWindow(QMainWindow):
         tbl.addSpacing(8)
 
         # Profiles button
-        self._btn_profiles = QPushButton('◈')
-        self._btn_profiles.setFixedSize(36, 36)
+        self._btn_profiles = QPushButton('👤  Perfil')
+        self._btn_profiles.setFixedSize(80, 36)
         self._btn_profiles.setToolTip('Perfis (salvar/carregar playlists + sonoplastia)')
         self._btn_profiles.setStyleSheet(f"""
             QPushButton{{
@@ -8444,9 +8444,9 @@ class MainWindow(QMainWindow):
                 color:{C['text_dim']};
                 border:1px solid {C['border']};
                 border-radius:5px;
-                font-size:15px;
+                font-size:12px;
                 font-weight:bold;
-                padding:0;
+                padding:0 8px;
             }}
             QPushButton:hover{{
                 color:{C['accent_lt']};
