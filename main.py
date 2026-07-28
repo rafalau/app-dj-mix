@@ -4423,51 +4423,23 @@ class JsonImporter(QThread):
         return list(dict.fromkeys(paths))
 
     def run(self) -> None:
+        # Só insere as faixas no banco — o save de playlists fica na thread principal
+        # para evitar acesso concorrente ao DB._conn por _validator / _meta_loader.
         _backends_ready.wait(timeout=30)
-        data      = self._data
-        playlists = data if isinstance(data, list) else data.get('playlists', [])
-        settings  = {} if isinstance(data, list) else data.get('settings', {})
-        all_paths = self.collect_paths(data)
+        all_paths = self.collect_paths(self._data)
         total     = len(all_paths)
         try:
-            for i, path in enumerate(all_paths):
-                if self._cancelled:
-                    return
-                DB.ensure_track(path, display_name(path), _file_mtime(path))
-                if (i + 1) % 10 == 0 or i == total - 1:
-                    self.sig_progress.emit(i + 1, total)
-
-            if settings:
-                DB.set_settings({k: str(v) for k, v in settings.items()})
-
-            pages_data = []
-            for page in playlists:
-                panels = []
-                for panel in (page if isinstance(page, list) else [page]):
-                    panels.append(panel if isinstance(panel, dict)
-                                  else {'name': '', 'repeat': 0, 'songs': []})
-                pages_data.append(panels)
-            DB.clear_playlists()
-            DB.save_playlists(pages_data)
-
-            cue_points: dict[str, list] = {}
-            cue_fadein: dict[str, list] = {}
-            for path, slots in data.get('cue_points', {}).items():
-                if isinstance(slots, list):
-                    cue_points[path] = ([(float(v) if v is not None else None)
-                                         for v in slots] + [None]*6)[:6]
-            for path, flags in data.get('cue_fadein', {}).items():
-                if isinstance(flags, list):
-                    cue_fadein[path] = ([bool(v) for v in flags] + [True]*6)[:6]
-            DB.save_cue_points(cue_points, cue_fadein)
-            DB.save_sfx_slots(data.get('sfx_slots', []))
-            DB.save_play_deck_slots(data.get('play_deck_slots', []))
-            DB.save_played_history(set(data.get('played_paths', [])))
-            if 'profiles' in data:
-                DB.import_profiles(data.get('profiles', {}))
-
+            with DB._conn:
+                for i, path in enumerate(all_paths):
+                    if self._cancelled:
+                        return
+                    DB.ensure_track(path, display_name(path), _file_mtime(path))
+                    if (i + 1) % 10 == 0 or i == total - 1:
+                        self.sig_progress.emit(i + 1, total)
             self.sig_done.emit()
         except Exception as exc:
+            import traceback as _tb
+            _tb.print_exc()
             self.sig_error.emit(str(exc))
 
 
@@ -9809,35 +9781,103 @@ class MainWindow(QMainWindow):
             self._search_dlg.set_deck_names(names)
 
     def _start_json_import(self, data: dict) -> None:
-        total = len(JsonImporter.collect_paths(data))
-        prog  = _JsonImportProgressDialog(total, self)
-        worker = JsonImporter(data, self)
-        self._json_import_done = False
+        from PyQt6.QtWidgets import QApplication as _QApp
 
-        def on_done():
-            self._json_import_done = True
+        # Para threads de background que usam DB._conn
+        if hasattr(self, '_meta_loader') and self._meta_loader.isRunning():
+            self._meta_loader.requestInterruption()
+            self._meta_loader.wait(10000)
+        if hasattr(self, '_validator') and self._validator.isRunning():
+            self._validator.cancel()
+            self._validator.wait(10000)
+
+        all_paths = JsonImporter.collect_paths(data)
+        total     = len(all_paths)
+
+        prog      = _JsonImportProgressDialog(total, self)
+        cancelled = [False]
+        prog.rejected.connect(lambda: cancelled.__setitem__(0, True))
+        prog.show()
+        _QApp.processEvents()
+
+        # Insere todas as faixas na thread principal, em lotes, commitando entre lotes.
+        # processEvents() é chamado ENTRE transações — nunca dentro de "with DB._conn:".
+        BATCH = 50
+        try:
+            for batch_start in range(0, max(total, 1), BATCH):
+                if cancelled[0]:
+                    return
+                batch = all_paths[batch_start:batch_start + BATCH]
+                with DB._conn:
+                    for path in batch:
+                        DB.ensure_track(path, display_name(path), _file_mtime(path))
+                done = min(batch_start + BATCH, total)
+                prog.set_progress(done, total)
+                _QApp.processEvents()
+        except Exception as exc:
             prog.accept()
+            import traceback as _tb
+            _tb.print_exc()
+            QMessageBox.warning(self, 'Importar', f'Erro ao importar faixas: {exc}')
+            return
 
-        def on_error(err):
-            prog.accept()
-            QMessageBox.warning(self, 'Importar', f'Erro ao importar: {err}')
+        prog.accept()
+        _QApp.processEvents()
 
-        worker.sig_progress.connect(prog.set_progress)
-        worker.sig_done.connect(on_done)
-        worker.sig_error.connect(on_error)
-        prog.rejected.connect(worker.cancel)
-        worker.start()
-        prog.exec()
-        worker.wait()
+        if cancelled[0]:
+            return
 
-        if self._json_import_done:
-            for page in self._pages:
-                for panel in page.get_panels():
-                    panel.clear_data()
-            CUE_POINTS.clear()
-            CUE_FADEIN.clear()
-            PLAYED_PATHS.clear()
-            self._load()
+        # Todos os tracks estão commitados — salva o restante na thread principal
+        try:
+            playlists = data if isinstance(data, list) else data.get('playlists', [])
+            settings  = {} if isinstance(data, list) else data.get('settings', {})
+
+            if settings:
+                DB.set_settings({k: str(v) for k, v in settings.items()})
+
+            pages_data = []
+            for page in playlists:
+                panels = []
+                for panel in (page if isinstance(page, list) else [page]):
+                    panels.append(panel if isinstance(panel, dict)
+                                  else {'name': '', 'repeat': 0, 'songs': []})
+                pages_data.append(panels)
+
+            DB.clear_playlists()
+            DB.save_playlists(pages_data)
+
+            cue_points: dict[str, list] = {}
+            cue_fadein: dict[str, list] = {}
+            for path, slots in data.get('cue_points', {}).items():
+                if isinstance(slots, list):
+                    cue_points[path] = ([(float(v) if v is not None else None)
+                                         for v in slots] + [None]*6)[:6]
+            for path, flags in data.get('cue_fadein', {}).items():
+                if isinstance(flags, list):
+                    cue_fadein[path] = ([bool(v) for v in flags] + [True]*6)[:6]
+            DB.save_cue_points(cue_points, cue_fadein)
+            DB.save_sfx_slots(data.get('sfx_slots', []))
+            DB.save_play_deck_slots(data.get('play_deck_slots', []))
+            DB.save_played_history(set(data.get('played_paths', [])))
+            if 'profiles' in data:
+                DB.import_profiles(data.get('profiles', {}))
+        except Exception as _imp_err:
+            import traceback as _tb
+            _tb.print_exc()
+            QMessageBox.warning(self, 'Importar', f'Erro ao salvar dados: {_imp_err}')
+            return
+
+        for page in self._pages:
+            for panel in page.get_panels():
+                panel.clear_data()
+        CUE_POINTS.clear()
+        CUE_FADEIN.clear()
+        PLAYED_PATHS.clear()
+        SFX_LABELS.clear()
+        SFX_COLORS.clear()
+        PLAY_DECK_LABELS.clear()
+        PLAY_DECK_COLORS.clear()
+        self._load()
 
     def _do_full_reset(self):
         try:
@@ -10538,10 +10578,12 @@ class MainWindow(QMainWindow):
                         parsed.append((4, 2))
                 while len(parsed) < 8:
                     parsed.append((4, 2))
+                old_tab_layouts = list(self._tab_layouts)
                 self._tab_layouts = parsed[:8]
                 for i in range(8):
                     cols, rows = self._tab_layouts[i]
-                    if (cols, rows) != (4, 2):
+                    old_cols, old_rows = old_tab_layouts[i] if i < len(old_tab_layouts) else (4, 2)
+                    if (cols, rows) != (old_cols, old_rows):
                         old_page = self._pages[i]
                         self._stack.removeWidget(old_page)
                         old_page.deleteLater()
@@ -10560,6 +10602,9 @@ class MainWindow(QMainWindow):
             # ── playlists (no file I/O — reads from DB cache) ──────────────
             log.info('_load: consultando playlists no banco')
             pages_data = DB.load_playlists()
+            _pl_count = sum(len(p) for p in pages_data)
+            _song_count = sum(len(pn.get('songs', [])) for p in pages_data for pn in p)
+            print(f'[LOAD] load_playlists retornou: {_pl_count} painéis, {_song_count} músicas')
             log.info('_load: consultando nomes de faixas')
             track_names = DB.get_track_names()
             log.info(f'_load: {len(track_names)} faixas encontradas — populando painéis')
@@ -10685,7 +10730,11 @@ class FileValidator(QThread):
 
     def __init__(self, db: 'Database', parent=None):
         super().__init__(parent)
-        self._db = db
+        self._db       = db
+        self._cancel   = False
+
+    def cancel(self) -> None:
+        self._cancel = True
 
     def run(self) -> None:
         _backends_ready.wait(timeout=30)  # garante mutagen disponível antes de re-ler nomes
@@ -10694,6 +10743,8 @@ class FileValidator(QThread):
         updates: list[tuple[str, str, float]] = []
 
         for path in paths:
+            if self._cancel:
+                return
             try:
                 mt = os.path.getmtime(path)
                 flags[path] = 0
