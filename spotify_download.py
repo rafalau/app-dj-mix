@@ -100,15 +100,32 @@ class _VersionCheckWorker(QThread):
 
 
 class _UpdateWorker(QThread):
-    """Roda `pip install --upgrade spotdl` (que também atualiza o yt-dlp junto)."""
+    """Roda `pip install --upgrade spotdl yt-dlp`."""
     sig_done = pyqtSignal(bool, str)  # ok, mensagem/log
 
     def run(self) -> None:
-        import subprocess
+        import subprocess, shutil
         try:
+            if getattr(sys, 'frozen', False):
+                # No app frozen, sys.executable é o .exe — encontra o Python real para pip
+                python = shutil.which('py') or shutil.which('python') or shutil.which('python3')
+                if not python:
+                    self.sig_done.emit(False,
+                        'Python não encontrado no sistema.\n'
+                        'Instale o Python (python.org) ou atualize o DJ Mix Player '
+                        'para obter uma versão mais nova do spotdl/yt-dlp.')
+                    return
+            else:
+                python = sys.executable
+
+            flags = {}
+            if sys.platform == 'win32':
+                flags['creationflags'] = subprocess.CREATE_NO_WINDOW
+
             proc = subprocess.run(
-                [sys.executable, '-m', 'pip', 'install', '--upgrade', 'spotdl'],
+                [python, '-m', 'pip', 'install', '--upgrade', 'spotdl', 'yt-dlp'],
                 capture_output=True, text=True, timeout=300,
+                **flags,
             )
             ok = proc.returncode == 0
             log = (proc.stdout or '') + (proc.stderr or '')
@@ -767,23 +784,34 @@ class SpotifyDownloadDialog(QDialog):
     def _on_update_done(self, ok: bool, log: str) -> None:
         self._btn_update.setEnabled(True)
         if ok:
-            # Não faz sentido re-consultar as versões agora: o processo já tem
-            # spotdl/yt-dlp importados em memória, então voltaríamos a ler a
-            # versão antiga (o pip atualizou os arquivos em disco, não o módulo
-            # já carregado). Só reflete de verdade após reiniciar o app.
-            self._ver_lbl.setText('Atualizado — reinicie o programa para usar a nova versão.')
+            self._ver_lbl.setText('Atualizado — reiniciando...')
             self._ver_lbl.setStyleSheet(f"color:{self._C['accent_lt']};font-size:11px;font-weight:bold;")
-            QMessageBox.information(
+            resp = QMessageBox.question(
                 self, 'Atualizar componentes',
-                'spotdl e yt-dlp atualizados com sucesso.\n'
-                'Reinicie o programa para usar a nova versão.'
+                'spotdl e yt-dlp atualizados com sucesso.\nDeseja reiniciar o programa agora?',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
             )
+            if resp == QMessageBox.StandardButton.Yes:
+                self._restart_app()
+            else:
+                self._ver_lbl.setText('Atualizado — reinicie o programa para usar a nova versão.')
         else:
             QMessageBox.warning(
                 self, 'Atualizar componentes',
                 f'Não foi possível atualizar automaticamente:\n\n{log}'
             )
             self._check_versions()
+
+    @staticmethod
+    def _restart_app() -> None:
+        import subprocess
+        from PyQt6.QtWidgets import QApplication
+        flags = {}
+        if sys.platform == 'win32':
+            flags['creationflags'] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        subprocess.Popen([sys.executable] + sys.argv, **flags)
+        QApplication.instance().quit()
 
     # ── pasta ──────────────────────────────────────────────────────────────
     def set_default_folder(self, music_folder: str) -> None:
