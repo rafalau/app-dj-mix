@@ -9972,6 +9972,8 @@ class MainWindow(QMainWindow):
         # Limpa o banco de dados e salva estado limpo
         try:
             if DB._conn:
+                import json as _json
+                _empty = _json.dumps({'playlists': [], 'sfx_slots': [], 'play_deck_slots': []})
                 with DB._conn:
                     DB._conn.execute("DELETE FROM playlist_tracks")
                     DB._conn.execute("DELETE FROM playlists")
@@ -9979,15 +9981,15 @@ class MainWindow(QMainWindow):
                     DB._conn.execute("DELETE FROM sfx_slots")
                     DB._conn.execute("DELETE FROM played_history")
                     DB._conn.execute("DELETE FROM settings")
+                    # Apaga todos os perfis exceto PADRÃO, e reseta o PADRÃO para vazio
+                    DB._conn.execute("DELETE FROM profiles WHERE name != ?", (_PROFILE_DEFAULT,))
+                    DB._conn.execute("UPDATE profiles SET data=? WHERE name=?",
+                                     (_empty, _PROFILE_DEFAULT))
         except Exception as e:
             print(f"reset/db: {e}")
         self._save()
-        # Volta ao perfil padrão
         self._active_profile = _PROFILE_DEFAULT
         DB.set_setting('active_profile', _PROFILE_DEFAULT)
-        default_data = DB.load_profile(_PROFILE_DEFAULT)
-        if default_data is not None:
-            self._apply_profile(default_data)
 
     def _clear_played(self):
         msg = QMessageBox(self)
