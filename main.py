@@ -30,6 +30,8 @@ except Exception:
     APP_AUTHOR  = 'Rafael Lauriano'
     HAS_UPDATER = False
 
+_PROFILE_DEFAULT = 'PADRÃO'
+
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QListWidget, QListWidgetItem,
@@ -1032,6 +1034,7 @@ class Database:
                 ALTER TABLE play_deck_slots_new RENAME TO play_deck_slots;
                 COMMIT;
             """)
+        self.ensure_default_profile()
         self._conn.commit()
 
     def close(self) -> None:
@@ -1181,11 +1184,24 @@ class Database:
             # playlist_tracks é deletado em cascade (PRAGMA foreign_keys=ON)
 
     # ── profiles ───────────────────────────────────────────────────────────
+    def ensure_default_profile(self) -> None:
+        """Garante que o perfil PADRÃO existe (dados vazios se não existir)."""
+        import json as _json
+        empty = _json.dumps({'playlists': [], 'sfx_slots': [], 'play_deck_slots': []})
+        with self._conn:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO profiles(name, data) VALUES(?, ?)",
+                (_PROFILE_DEFAULT, empty))
+
     def list_profiles(self) -> list[str]:
         rows = self._conn.execute(
             "SELECT name FROM profiles ORDER BY name COLLATE NOCASE"
         ).fetchall()
-        return [r[0] for r in rows]
+        names = [r[0] for r in rows]
+        if _PROFILE_DEFAULT in names:
+            names.remove(_PROFILE_DEFAULT)
+            names.insert(0, _PROFILE_DEFAULT)
+        return names
 
     def save_profile(self, name: str, data: dict) -> None:
         import json as _json
@@ -1222,6 +1238,8 @@ class Database:
         import json as _json
         with self._conn:
             for name, data in profiles.items():
+                if name == _PROFILE_DEFAULT:
+                    continue
                 blob = _json.dumps(data, ensure_ascii=False)
                 self._conn.execute(
                     "INSERT INTO profiles(name,data) VALUES(?,?) "
@@ -7730,10 +7748,11 @@ class ProfileDialog(QDialog):
 
     def _on_selection(self):
         has = self._list.currentItem() is not None
+        is_default = has and self._list.currentItem().text() == _PROFILE_DEFAULT
         self._btn_load.setEnabled(has)
-        self._btn_save.setEnabled(has)
-        self._btn_rename.setEnabled(has)
-        self._btn_delete.setEnabled(has)
+        self._btn_save.setEnabled(has and not is_default)
+        self._btn_rename.setEnabled(has and not is_default)
+        self._btn_delete.setEnabled(has and not is_default)
 
     def _selected_name(self) -> str | None:
         item = self._list.currentItem()
@@ -7773,6 +7792,9 @@ class ProfileDialog(QDialog):
         name = name.strip()
         if not ok or not name:
             return
+        if name == _PROFILE_DEFAULT:
+            QMessageBox.warning(self, 'Perfis', f'O nome "{_PROFILE_DEFAULT}" é reservado e não pode ser usado.')
+            return
         if DB.load_profile(name) is not None:
             msg = QMessageBox(self)
             msg.setWindowTitle('Perfil existente')
@@ -7794,6 +7816,9 @@ class ProfileDialog(QDialog):
         new = new.strip()
         if not ok or not new or new == old:
             return
+        if old == _PROFILE_DEFAULT or new == _PROFILE_DEFAULT:
+            QMessageBox.warning(self, 'Perfis', f'O perfil "{_PROFILE_DEFAULT}" não pode ser renomeado.')
+            return
         try:
             DB.rename_profile(old, new)
             self._refresh_list(select=new)
@@ -7812,7 +7837,14 @@ class ProfileDialog(QDialog):
         msg.setStyleSheet(f'QMessageBox{{background:{C["bg"]};color:{C["text"]};}} QLabel{{color:{C["text"]};}}')
         if msg.exec() == QMessageBox.StandardButton.Yes:
             DB.delete_profile(name)
-            self._refresh_list()
+            # Seleciona e carrega PADRÃO imediatamente
+            default_data = DB.load_profile(_PROFILE_DEFAULT)
+            if default_data is not None:
+                self._loaded_name    = _PROFILE_DEFAULT
+                self._active_profile = _PROFILE_DEFAULT
+                self._lbl_ativo.setText(f'Perfil ativo:  {_PROFILE_DEFAULT}')
+                self.sig_load.emit(default_data)
+            self._refresh_list(select=_PROFILE_DEFAULT)
 
 
 class SettingsDialog(QDialog):
@@ -9950,6 +9982,12 @@ class MainWindow(QMainWindow):
         except Exception as e:
             print(f"reset/db: {e}")
         self._save()
+        # Volta ao perfil padrão
+        self._active_profile = _PROFILE_DEFAULT
+        DB.set_setting('active_profile', _PROFILE_DEFAULT)
+        default_data = DB.load_profile(_PROFILE_DEFAULT)
+        if default_data is not None:
+            self._apply_profile(default_data)
 
     def _clear_played(self):
         msg = QMessageBox(self)
@@ -10524,7 +10562,7 @@ class MainWindow(QMainWindow):
             except (TypeError, ValueError):
                 pass
 
-            self._active_profile = settings.get('active_profile') or None
+            self._active_profile = settings.get('active_profile') or _PROFILE_DEFAULT
 
             # ── cue points ─────────────────────────────────────────────────
             log.info('_load: carregando cue points')
