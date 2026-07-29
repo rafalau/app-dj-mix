@@ -8345,7 +8345,10 @@ class MainWindow(QMainWindow):
 
     def _splash_msg(self, msg: str, progress: int = 0) -> None:
         if self._splash is not None:
-            self._splash.set_status(msg, progress)
+            try:
+                self._splash.set_status(msg, progress)
+            except RuntimeError:
+                self._splash = None
 
     # ── Auto-update ──────────────────────────────────────────────────────
     def _check_update(self):
