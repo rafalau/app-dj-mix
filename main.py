@@ -6627,7 +6627,7 @@ class MusicSearchDialog(QDialog):
             for local in range(10):
                 abs_i = tab_i * 10 + local
                 label = _trunc(self._sfx_names[abs_i]) if self._sfx_names[abs_i] else '— vazio —'
-                sfx_actions.append((sub.addAction(f'{tab_letter}{local}  [{label}]'), abs_i))
+                sfx_actions.append((sub.addAction(f'{tab_letter}{(local+1)%10}  [{label}]'), abs_i))
         for pg in range(2):
             sub = menu.addMenu(f'Play Deck {pg + 1}')
             sub.setStyleSheet(mnu_style)
@@ -8884,7 +8884,7 @@ class MainWindow(QMainWindow):
         self._sfx_btns = []
         for i in range(10):
             btn = _SFXBtn(i)
-            btn.setText(f'{i}\n— vazio —')
+            btn.setText(f'{(i+1)%10}\n— vazio —')
             btn.setFixedHeight(30)
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.setStyleSheet(self._sfx_btn_style(None))
@@ -8947,7 +8947,7 @@ class MainWindow(QMainWindow):
             b.clicked.connect(lambda _, idx=i: self._on_cue_btn(idx))
 
         for i in range(10):
-            sc = QShortcut(QKeySequence(str(i)), self)
+            sc = QShortcut(QKeySequence(str((i + 1) % 10)), self)
             sc.setContext(Qt.ShortcutContext.WindowShortcut)
             sc.activated.connect(lambda idx=i: self._play_sfx(idx))
 
@@ -10372,13 +10372,13 @@ class MainWindow(QMainWindow):
         name = (custom_label if custom_label else Path(path).stem) if path else '— vazio —'
         if len(name) > 14:
             name = name[:13] + '…'
-        btn.setText(f'{local}\n{name}')
+        btn.setText(f'{(local+1)%10}\n{name}')
         btn.setStyleSheet(self._sfx_btn_style(path, playing, custom_color))
 
     def _sfx_ctx(self, local_idx: int, btn: QPushButton):
         abs_idx  = self._sfx_page * 10 + local_idx
         tab_lbl  = 'ABCDE'[self._sfx_page]
-        slot_lbl = f'{tab_lbl}{local_idx}'
+        slot_lbl = f'{tab_lbl}{(local_idx+1)%10}'
         menu = QMenu(self)
         menu.setStyleSheet(f"""
             QMenu{{background:{C['panel2']};border:1px solid {C['border2']};
