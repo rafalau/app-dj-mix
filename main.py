@@ -6971,7 +6971,8 @@ class LayoutDialog(QDialog):
     # todos os layouts disponíveis, em ordem (3 por linha no grid)
     ALL_LAYOUTS = [
         (1, 1), (2, 1), (3, 1),
-        (4, 1), (2, 2), (3, 2),
+        (4, 1), (5, 1), (6, 1),
+        (7, 1), (2, 2), (3, 2),
         (4, 2), (3, 3), (4, 3),
     ]
 
@@ -6979,7 +6980,7 @@ class LayoutDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle('Layout das Playlists')
         self.setModal(True)
-        self.setFixedSize(520, 390)
+        self.setFixedSize(520, 530)
         self.setStyleSheet(f"background:{C['bg']};color:{C['text']};")
         self._cols = current_cols
         self._rows = current_rows
@@ -9306,7 +9307,7 @@ class MainWindow(QMainWindow):
         if dlg.exec():
             self._set_tab_layout(tab_idx, *dlg.chosen())
 
-    _PANEL_LAYOUTS = [(1,1),(2,1),(3,1),(4,1),(2,2),(3,2),(4,2),(3,3),(4,3)]
+    _PANEL_LAYOUTS = [(1,1),(2,1),(3,1),(4,1),(5,1),(6,1),(7,1),(2,2),(3,2),(4,2),(3,3),(4,3)]
     _MAX_PANELS_PER_TAB = 12  # 4×3
 
     @staticmethod
