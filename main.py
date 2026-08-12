@@ -3292,6 +3292,12 @@ class CueWindow(QDialog):
             if key == Qt.Key.Key_Space:
                 self._toggle()
                 return True
+            # F1–F6 marcam os CUEs 1–6 na posição atual
+            _fkeys = (Qt.Key.Key_F1, Qt.Key.Key_F2, Qt.Key.Key_F3,
+                      Qt.Key.Key_F4, Qt.Key.Key_F5, Qt.Key.Key_F6)
+            if key in _fkeys:
+                self._slot_clicked(_fkeys.index(key))
+                return True
             dur = self._engine.duration
             if dur > 0 and key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
                 # Ctrl = 5s, Shift = 1s, plain = 0.1s
@@ -3734,6 +3740,13 @@ class SFXTrimDialog(QDialog):
             shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
             if key == Qt.Key.Key_Space:
                 self._toggle()
+                return True
+            # I = marca In, O = marca Out na posição atual
+            if key == Qt.Key.Key_I:
+                self._mark(0)
+                return True
+            if key == Qt.Key.Key_O:
+                self._mark(1)
                 return True
             dur = self._engine.duration
             if dur > 0 and key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
