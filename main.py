@@ -1917,12 +1917,18 @@ class _LoadThread(QThread):
     def run(self):
         _backends_ready.wait(timeout=10.0)  # aguarda backends pesados carregarem
         data, sr = None, 44100.0
+        sf_failed = False
         if HAS_SF:
             try:
                 data, sr = sf.read(self._path, dtype='float32', always_2d=True)
             except Exception:
-                pass
-        if data is None and HAS_AV:
+                sf_failed = True
+        # PyAV shares libav internals with soundfile/libmpg123 and fails on the
+        # same corrupted MP3/AAC headers — skip it when soundfile already failed
+        # for those formats so we don't waste 2–4 s on a guaranteed second failure.
+        _lossy_exts = {'.mp3', '.m4a', '.aac', '.wma'}
+        sf_failed_lossy = sf_failed and Path(self._path).suffix.lower() in _lossy_exts
+        if data is None and HAS_AV and not sf_failed_lossy:
             try:
                 import numpy as np
                 container  = _av.open(self._path)
@@ -1940,6 +1946,22 @@ class _LoadThread(QThread):
                         sr   = float(native_sr)
             except Exception as e:
                 print(f"_LoadThread av fallback error: {e}")
+        # For corrupted lossy files: try ffmpeg before pygame — ffmpeg has much
+        # better error recovery and avoids pygame's resampling overhead.
+        if data is None and HAS_FFMPEG and sf_failed_lossy:
+            try:
+                import subprocess, numpy as np
+                proc = subprocess.run(
+                    ['ffmpeg', '-i', self._path,
+                     '-f', 'f32le', '-ar', '44100', '-ac', '2', 'pipe:1'],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    arr  = np.frombuffer(proc.stdout, dtype='float32').reshape(-1, 2)
+                    data = arr
+                    sr   = 44100.0
+            except Exception as e:
+                print(f"_LoadThread ffmpeg fallback error: {e}")
         if data is None and HAS_PYGAME:
             try:
                 import numpy as np
@@ -1953,7 +1975,7 @@ class _LoadThread(QThread):
                 sr   = float(pygame.mixer.get_init()[0] or 44100)
             except Exception:
                 pass
-        if data is None and HAS_FFMPEG:
+        if data is None and HAS_FFMPEG and not sf_failed_lossy:
             try:
                 import subprocess, numpy as np
                 proc = subprocess.run(
@@ -2045,7 +2067,8 @@ class AudioEngine(QObject):
 
     def load(self, path: str):
         """Carrega arquivo em QThread. Emite sig_loaded(bool) ao concluir na thread principal."""
-        self.stop()
+        # NÃO para o áudio aqui — engine continua tocando a faixa atual enquanto a
+        # nova decodifica em background; o swap acontece atomicamente em _on_loaded.
         self._loading_path = path
         # Desconecta loader antigo (seus sinais serão ignorados)
         if self._loader is not None:
@@ -2068,11 +2091,14 @@ class AudioEngine(QObject):
         n = max(1, new_sr // 100)
         ramp = np.linspace(0.0, 1.0, n, dtype='float32').reshape(-1, 1)
         need_restart = (new_sr != self._samplerate or new_ch != self._channels)
+        # calcula cursor ANTES do lock — _find_audio_start itera todo o array
+        # e bloquearia o callback de áudio se rodasse dentro do lock
+        start_cursor = _find_audio_start(data, new_sr)
         self._fade_out_frames = 0  # cancela fade-out pendente antes do swap
         # swap atômico sob lock — callback continua rodando sem interrupção
         with self._lock:
             self._data        = data
-            self._cursor      = _find_audio_start(data, new_sr)
+            self._cursor      = start_cursor
             self._fade_ramp   = ramp
             self._fade_frames = n
         self._samplerate = new_sr
@@ -2095,13 +2121,13 @@ class AudioEngine(QObject):
             self._state = 'playing'
             self.sig_state.emit('playing')
             return
-        if self._state == 'playing':
-            return
-        # reutiliza stream existente se ativo, cria apenas quando necessário
+        # Sempre verifica o stream — pode ter sido fechado por mudança de sample rate
+        # mesmo enquanto state já era 'playing' (troca de faixa com taxa diferente).
         if self._stream is None or not self._stream.active:
             self._start_stream()
-        self._state = 'playing'
-        self.sig_state.emit('playing')
+        if self._state != 'playing':
+            self._state = 'playing'
+            self.sig_state.emit('playing')
 
     def pause(self):
         if self._state == 'playing':
@@ -2169,7 +2195,7 @@ class AudioEngine(QObject):
             samplerate=self._samplerate,
             channels=self._channels,
             dtype='float32',
-            blocksize=512,   # ~11ms — reduz latência e micro-travadas no Windows
+            blocksize=2048,  # ~46ms — mais estável no Windows (scheduler OS tem granularidade maior)
             callback=self._callback,
             finished_callback=self._on_finished,
         )
@@ -2384,8 +2410,9 @@ class CueEngine(QObject):
         self._channels   = data.shape[1] if data.ndim > 1 else 1
         self._path       = getattr(self, '_loading_path', '')
         self._duration   = int(len(data) / self._samplerate)
+        start_cursor = _find_audio_start(data, int(sr))
         with self._lock:
-            self._cursor = _find_audio_start(data, int(sr))
+            self._cursor = start_cursor
         self.sig_dur.emit(self._duration)
         self.sig_state.emit('stopped')
         self.sig_loaded.emit(True)
@@ -2472,6 +2499,7 @@ class CueEngine(QObject):
             samplerate=self._samplerate,
             channels=self._channels,
             dtype='float32',
+            blocksize=2048,
             callback=self._callback,
             finished_callback=self._on_finished,
         )
@@ -9123,8 +9151,8 @@ class MainWindow(QMainWindow):
         if frac is None:
             return
         if path != self._current:
-            # precisa carregar outra música — ação de CUE executada em _on_load_result
-            self._engine.stop()
+            # precisa carregar outra música — ação de CUE executada em _on_load_result;
+            # não para o engine: ele continua tocando até o swap atômico em _on_loaded
             self._current      = path
             self._pending_path = path
             self._pending_cue  = lambda: self._apply_cue(path, idx, frac)
@@ -9422,7 +9450,8 @@ class MainWindow(QMainWindow):
             pg.set_playing(path)
         self._refresh_cue_buttons()
 
-        self._engine.stop()
+        # Não para o engine aqui — ele continua tocando a faixa atual enquanto a
+        # nova decodifica; _on_loaded faz o swap atômico sem gap de silêncio.
         self._engine.load(path)
 
     def _on_load_result(self, success: bool):
@@ -9455,6 +9484,7 @@ class MainWindow(QMainWindow):
     def _stop(self):
         if self._xfade_active:
             self._cancel_xfade()
+        self._load_autoplay = False  # cancela autoplay de carregamento em progresso
         self._engine.stop()
         self._current = None
         for pg in self._pages:
