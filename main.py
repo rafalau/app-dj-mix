@@ -2024,6 +2024,7 @@ class AudioEngine(QObject):
         self._pw_node     = None   # PipeWire/PA sink name para roteamento
         self._pa_port     = None   # PA port name (Flatpak: troca porta ativa)
         self._loader      = None   # _LoadThread em andamento
+        self._pending_load = False  # True desde load() até _on_loaded()/_on_load_failed()
         self._fade_ramp   = None   # ramp pré-computado para fade-in
         self._fade_frames = 0      # frames restantes de fade-in no callback
         self._fo_ramp     = None   # ramp pré-computado para fade-out (~5ms)
@@ -2070,6 +2071,7 @@ class AudioEngine(QObject):
         # NÃO para o áudio aqui — engine continua tocando a faixa atual enquanto a
         # nova decodifica em background; o swap acontece atomicamente em _on_loaded.
         self._loading_path = path
+        self._pending_load = True   # bloqueia sig_ended até _on_loaded()/_on_load_failed()
         # Desconecta loader antigo (seus sinais serão ignorados)
         if self._loader is not None:
             try:
@@ -2107,10 +2109,12 @@ class AudioEngine(QObject):
         self._duration   = int(len(data) / new_sr)
         if need_restart and self._stream is not None:
             self._close_stream()  # só reinicia se taxa/canais mudaram
+        self._pending_load = False  # libera detecção de fim-de-faixa para a nova faixa
         self.sig_dur.emit(self._duration)
         self.sig_loaded.emit(True)
 
     def _on_load_failed(self):
+        self._pending_load = False
         self.sig_state.emit('stopped')
         self.sig_loaded.emit(False)
 
@@ -2283,7 +2287,7 @@ class AudioEngine(QObject):
 
     def _on_finished(self):
         if self._state == 'playing':
-            if self._loader is not None and self._loader.isRunning():
+            if self._pending_load:
                 return  # novo carregamento em curso — swap via _on_loaded
             self._state = 'stopped'
             with self._lock:
@@ -2305,11 +2309,10 @@ class AudioEngine(QObject):
             self._animate_vu()
             # detecta fim da música via timer (stream permanece ativo em silêncio)
             if self._data is not None and frac >= 1.0:
-                # Se um novo carregamento está em curso, ignora o fim da faixa antiga:
-                # _on_loaded fará o swap atômico e o playback continua sem gap.
-                # Sem isso, sig_ended dispararia com _cur_row já apontando para a nova
-                # faixa, avançando erroneamente para a música abaixo da escolhida.
-                if self._loader is not None and self._loader.isRunning():
+                # _pending_load é True desde load() até _on_loaded()/_on_load_failed().
+                # isRunning() voltaria False antes do sinal Qt chegar à thread principal,
+                # causando sig_ended prematuro. O flag é a barreira correta.
+                if self._pending_load:
                     return
                 self._state = 'stopped'
                 with self._lock:
