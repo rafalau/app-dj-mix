@@ -8698,6 +8698,8 @@ class MainWindow(QMainWindow):
 
         # Stacked pages
         self._tab_layouts: list[tuple[int, int]] = [(4, 2)] * 8
+        # Full panel data cache: preserves data for all panels across layout changes
+        self._full_panel_data: list[list[dict]] = [[] for _ in range(8)]
         self._stack = QStackedWidget()
         for i in range(8):
             cols, rows = self._tab_layouts[i]
@@ -9265,41 +9267,129 @@ class MainWindow(QMainWindow):
         if dlg.exec():
             self._set_tab_layout(tab_idx, *dlg.chosen())
 
-    def _set_tab_layout(self, tab_idx: int, cols: int, rows: int):
-        if (cols, rows) == self._tab_layouts[tab_idx]:
-            return
+    _PANEL_LAYOUTS = [(1,1),(2,1),(3,1),(4,1),(2,2),(3,2),(4,2),(3,3),(4,3)]
+    _MAX_PANELS_PER_TAB = 12  # 4×3
 
-        old_page = self._pages[tab_idx]
-        panel_data = old_page.to_dict()
+    @staticmethod
+    def _smallest_layout_for(n: int) -> tuple:
+        for c, r in MainWindow._PANEL_LAYOUTS:
+            if c * r >= n:
+                return (c, r)
+        return (4, 3)
 
-        self._stack.removeWidget(old_page)
-        old_page.deleteLater()
+    def _flush_tab_to_cache(self, tab_idx: int) -> None:
+        """Sync current visible panel state into _full_panel_data[tab_idx]."""
+        visible = self._pages[tab_idx].to_dict()
+        cache = self._full_panel_data[tab_idx]
+        for j, d in enumerate(visible):
+            if j < len(cache):
+                cache[j] = d
+            else:
+                cache.append(d)
 
-        new_page = TabPage(tab_idx, cols, rows)
-        new_page.sig_play.connect(self._play)
-        new_page.sig_play_pre.connect(self._play_pre)
-        new_page.sig_stop.connect(self._stop)
-        new_page.sig_cue.connect(self._on_cue)
-        new_page.sig_focus.connect(self._on_focus)
-        new_page.sig_activated.connect(self._set_active_panel)
+    def _tab_active_panels(self, tab_idx: int) -> list:
+        """Return only panels with songs from _full_panel_data[tab_idx], ordered by position."""
+        return [d for d in self._full_panel_data[tab_idx] if d.get('songs')]
 
-        self._pages[tab_idx] = new_page
-        self._stack.insertWidget(tab_idx, new_page)
+    def _rebuild_tab(self, tab_idx: int, cols: int, rows: int,
+                     track_names: dict) -> None:
+        """Replace tab's page with a new (cols×rows) layout and populate from cache."""
+        old = self._pages[tab_idx]
+        self._stack.removeWidget(old)
+        old.deleteLater()
+        page = TabPage(tab_idx, cols, rows)
+        page.sig_play.connect(self._play)
+        page.sig_play_pre.connect(self._play_pre)
+        page.sig_stop.connect(self._stop)
+        page.sig_cue.connect(self._on_cue)
+        page.sig_focus.connect(self._on_focus)
+        page.sig_activated.connect(self._set_active_panel)
+        self._pages[tab_idx] = page
+        self._stack.insertWidget(tab_idx, page)
         self._tab_layouts[tab_idx] = (cols, rows)
-
-        track_names = DB.get_track_names() if DB._conn else {}
-        new_panels = new_page.get_panels()
-        for j, d in enumerate(panel_data):
-            if j >= len(new_panels):
+        cache = self._full_panel_data[tab_idx]
+        for j, panel_obj in enumerate(page.get_panels()):
+            if j >= len(cache):
                 break
-            panel_obj = new_panels[j]
-            panel_obj._name = d.get('name', panel_obj._default_name)
-            panel_obj._lbl.setText(panel_obj._name)
+            d = cache[j]
+            name = d.get('name') or panel_obj._default_name
+            panel_obj._name = name
+            panel_obj._lbl.setText(name)
             panel_obj._repeat = int(d.get('repeat', 0)) % 3
             panel_obj._apply_repeat_style()
             panel_obj.load_paths(d.get('songs', []), track_names)
             panel_obj._upd_count()
 
+    def _push_panels_forward(self, start_tab: int, panels: list,
+                              track_names: dict) -> None:
+        """Prepend overflow panels to subsequent tabs (before existing panels).
+        Empty/placeholder panels in receiving tabs are discarded."""
+        panels = [d for d in panels if d.get('songs')]
+        if not panels:
+            return
+        remaining = list(panels)
+        for tab_idx in range(start_tab, 8):
+            if not remaining:
+                break
+            # Keep only panels with songs in the receiving tab
+            existing = self._tab_active_panels(tab_idx)
+            space = self._MAX_PANELS_PER_TAB - len(existing)
+            if space <= 0:
+                continue
+            to_add = remaining[:space]
+            remaining = remaining[space:]
+            # Prepend: pushed panels come first, then this tab's own panels
+            new_cache = to_add + existing
+            self._full_panel_data[tab_idx] = new_cache
+            self._rebuild_tab(tab_idx, *self._smallest_layout_for(len(new_cache)),
+                              track_names)
+
+    def _pull_panels_from_next(self, start_tab: int, needed: int,
+                                track_names: dict) -> list:
+        """Pull panels from the front of subsequent tabs (reversing a push).
+        Returns the pulled panel dicts."""
+        pulled = []
+        for tab_idx in range(start_tab, 8):
+            if len(pulled) >= needed:
+                break
+            existing = self._tab_active_panels(tab_idx)
+            if not existing:
+                continue
+            take = min(needed - len(pulled), len(existing))
+            pulled.extend(existing[:take])
+            remaining = existing[take:]
+            self._full_panel_data[tab_idx] = remaining
+            if remaining:
+                self._rebuild_tab(tab_idx, *self._smallest_layout_for(len(remaining)),
+                                  track_names)
+            else:
+                # Tab emptied: keep current layout but clear visible panels
+                self._rebuild_tab(tab_idx, *self._tab_layouts[tab_idx], track_names)
+        return pulled
+
+    def _set_tab_layout(self, tab_idx: int, cols: int, rows: int):
+        if (cols, rows) == self._tab_layouts[tab_idx]:
+            return
+
+        track_names = DB.get_track_names() if DB._conn else {}
+        self._flush_tab_to_cache(tab_idx)
+
+        # Work only with panels that have content (strip empty placeholders)
+        active = self._tab_active_panels(tab_idx)
+        self._full_panel_data[tab_idx] = active
+        n_new = cols * rows
+
+        if n_new < len(active):
+            # Reducing: push overflow to subsequent tabs
+            self._full_panel_data[tab_idx] = active[:n_new]
+            self._push_panels_forward(tab_idx + 1, active[n_new:], track_names)
+        elif n_new > len(active):
+            # Expanding: pull from subsequent tabs to fill new slots
+            needed = n_new - len(active)
+            pulled = self._pull_panels_from_next(tab_idx + 1, needed, track_names)
+            self._full_panel_data[tab_idx] = active + pulled
+
+        self._rebuild_tab(tab_idx, cols, rows, track_names)
         self._stack.setCurrentIndex(tab_idx)
 
     # ── slots ─────────────────────────────────────────────────────────────
@@ -10077,9 +10167,15 @@ class MainWindow(QMainWindow):
             if self._deck_panel:
                 self._deck_panel.refresh_btn(i, path)
 
+        # Update full panel cache with profile data then flush visible state
+        for i in range(8):
+            page_data = playlists[i] if i < len(playlists) else []
+            self._full_panel_data[i] = list(page_data)
+            self._flush_tab_to_cache(i)
+
         # Persiste no banco para sobreviver a reinicializações
-        DB.save_playlists([[p.to_dict() for p in pg.get_panels()]
-                           for pg in self._pages])
+        pages_data = [list(self._full_panel_data[i]) for i in range(8)]
+        DB.save_playlists(pages_data)
         DB.save_sfx_slots([self._sfx_engine.get_slot(i) for i in range(50)])
         DB.save_play_deck_slots(
             [self._play_deck_engine.get_slot(i) for i in range(128)])
@@ -10480,10 +10576,10 @@ class MainWindow(QMainWindow):
                 'tab_layouts':  ','.join(f'{c}x{r}' for c, r in self._tab_layouts),
             })
 
-            # playlists — collect current state from UI
-            pages_data = []
-            for page in self._pages:
-                pages_data.append([p.to_dict() for p in page.get_panels()])
+            # playlists — flush all visible panels into cache, then save
+            for i in range(8):
+                self._flush_tab_to_cache(i)
+            pages_data = [list(self._full_panel_data[i]) for i in range(8)]
             DB.save_playlists(pages_data)
             DB.save_cue_points(CUE_POINTS, CUE_FADEIN)
             DB.save_default_cues(CUE_DEFAULT_START)
@@ -10693,6 +10789,11 @@ class MainWindow(QMainWindow):
                 )
 
             log.info(f'_load: {_done} painéis carregados, {_songs_done} músicas')
+
+            # Populate full panel cache from DB so layout changes never lose data
+            for i in range(8):
+                page_panels = pages_data[i] if i < len(pages_data) else []
+                self._full_panel_data[i] = list(page_panels)
 
         except Exception as e:
             log.error('Erro ao carregar dados (_load):\n' + traceback.format_exc())
