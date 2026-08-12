@@ -2283,6 +2283,8 @@ class AudioEngine(QObject):
 
     def _on_finished(self):
         if self._state == 'playing':
+            if self._loader is not None and self._loader.isRunning():
+                return  # novo carregamento em curso — swap via _on_loaded
             self._state = 'stopped'
             with self._lock:
                 self._cursor = 0
@@ -2303,6 +2305,12 @@ class AudioEngine(QObject):
             self._animate_vu()
             # detecta fim da música via timer (stream permanece ativo em silêncio)
             if self._data is not None and frac >= 1.0:
+                # Se um novo carregamento está em curso, ignora o fim da faixa antiga:
+                # _on_loaded fará o swap atômico e o playback continua sem gap.
+                # Sem isso, sig_ended dispararia com _cur_row já apontando para a nova
+                # faixa, avançando erroneamente para a música abaixo da escolhida.
+                if self._loader is not None and self._loader.isRunning():
+                    return
                 self._state = 'stopped'
                 with self._lock:
                     self._cursor = 0
