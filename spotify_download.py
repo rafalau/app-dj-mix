@@ -1,166 +1,667 @@
 """
 Baixar músicas/playlists de duas fontes:
-- Spotify (via spotdl: busca metadados no Spotify, localiza o áudio no
-  YouTube e baixa com os metadados/capa embutidos);
+- Spotify (via zotify: login com a conta Spotify do usuário e baixa o áudio
+  original direto do Spotify, com metadados/capa embutidos — ao contrário do
+  spotdl, não depende de achar a música equivalente no YouTube);
 - YouTube/YouTube Music direto (via yt-dlp, sem depender do Spotify: os
   metadados vêm do próprio vídeo).
 
-Os imports pesados (spotdl, yt_dlp) só acontecem dentro das threads/handlers
-abaixo (nunca no topo do módulo), para não atrasar a inicialização do app.
+O login no Spotify usa OAuth (abre o navegador do usuário na página oficial
+de login do Spotify) — a senha do usuário nunca passa pelo app. As
+credenciais obtidas ficam salvas (~/AppData/Roaming/Zotify/credentials.json)
+pra não pedir login de novo nas próximas vezes.
+
+Busca e metadados (nome da música, álbum, capa, listagem de playlist etc.)
+usam, opcionalmente, um client_id/client_secret próprios do usuário (fluxo
+"Client Credentials" da Spotify, sem login — só dados públicos) em vez do
+client_id compartilhado embutido no zotify/librespot, que a Spotify vem
+limitando globalmente (rate limit) por ser usado por todo mundo que usa
+zotify no mundo. O download do áudio em si sempre usa a sessão logada (só
+ela tem acesso ao stream de áudio). Ver _install_client_credentials_patch.
+
+Os imports pesados (zotify, librespot, yt_dlp) só acontecem dentro das
+threads/handlers abaixo (nunca no topo do módulo), para não atrasar a
+inicialização do app.
 """
 import json
+import os
+import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
+import types
 import urllib.request
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QSize, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QSize, QThread, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-    QPlainTextEdit, QProgressBar, QFileDialog, QListWidget, QListWidgetItem,
-    QMessageBox, QWidget,
+    QComboBox, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
+    QPushButton, QPlainTextEdit, QProgressBar, QFileDialog, QListWidget,
+    QListWidgetItem, QMessageBox, QTabWidget, QWidget,
 )
 
 
 def _short_exc(exc: BaseException, limit: int = 160) -> str:
-    """Resumo de uma linha pra exceção — mensagens do yt-dlp/spotdl podem vir
+    """Resumo de uma linha pra exceção — mensagens do yt-dlp/librespot podem vir
     com vários parágrafos (dicas de troubleshooting etc.); isso não cabe numa
     label da interface, então guarda só a primeira linha, truncada."""
     text = str(exc).strip().splitlines()[0] if str(exc).strip() else exc.__class__.__name__
     return text if len(text) <= limit else text[:limit - 1] + '…'
 
 
-def _parse_ver(v: str) -> tuple:
-    """'2026.07.04' e '2026.7.4' precisam comparar iguais (PyPI normaliza zeros à
-    esquerda) — por isso comparamos tuplas de inteiros, nunca a string crua."""
+def _short_api_exc(exc: BaseException, limit: int = 200) -> str:
+    """Como _short_exc, mas antes tenta achar um {"error": {...}} embutido no
+    texto da exceção — funções do zotify (ex.: get_song_info) embutem a
+    resposta crua da Spotify inteira dentro da mensagem de erro (depois de um
+    '\\n'), então só a primeira linha (o que _short_exc mostra) vem sempre
+    genérica ('Invalid response from TRACKS_URL:') e esconde o motivo real."""
+    text = str(exc)
     try:
-        return tuple(int(p) for p in v.split('.') if p.isdigit())
+        idx = text.index('{')
+        data = json.loads(text[idx:])
+        err = data.get('error') if isinstance(data, dict) else None
+        if isinstance(err, dict) and err.get('message'):
+            status = err.get('status', '')
+            msg = f'Spotify {status}: {err["message"]}' if status else f'Spotify: {err["message"]}'
+            return msg if len(msg) <= limit else msg[:limit - 1] + '…'
     except Exception:
-        return ()
+        pass
+    return _short_exc(exc, limit)
 
 
-def _is_outdated(installed: str, latest: str) -> bool:
-    if not installed or not latest:
+_SPOTIFY_URL_PREFIX_RE = re.compile(
+    r'(open\.spotify\.com)/(?:intl-[a-z]{2,3}/)?(?:embed/)?', re.IGNORECASE)
+
+
+def _normalize_spotify_url(q: str) -> str:
+    """Normaliza um link do Spotify antes de reconhecer o tipo (faixa/álbum/
+    playlist/artista): o regex do zotify (ancorado ^...$) só reconhece
+    'open.spotify.com/track/...' na cara — links copiados do app/site vêm às
+    vezes com prefixo de localização ('open.spotify.com/intl-pt/track/...')
+    ou de embed ('open.spotify.com/embed/track/...'), que fariam o link
+    parecer "não reconhecido" sem esse ajuste."""
+    return _SPOTIFY_URL_PREFIX_RE.sub(r'\1/', q.strip())
+
+
+# ── credenciais próprias pra busca/metadados (Client Credentials) ──────────
+# O client_id embutido no zotify/librespot é compartilhado por todo mundo que
+# usa o zotify — a Spotify vem limitando (429) esse client_id globalmente.
+# Um client_id/secret próprios (grátis, criados em developer.spotify.com)
+# dão uma cota de uso isolada, só do usuário, evitando esse rate limit.
+def _spotify_api_creds_path() -> Path:
+    return Path.home() / '.djmixplayer' / 'spotify_api_credentials.json'
+
+
+def _load_spotify_api_creds() -> tuple[str, str]:
+    try:
+        with open(_spotify_api_creds_path(), encoding='utf-8') as f:
+            data = json.load(f)
+        return data.get('client_id', '').strip(), data.get('client_secret', '').strip()
+    except Exception:
+        return '', ''
+
+
+def _save_spotify_api_creds(client_id: str, client_secret: str) -> None:
+    path = _spotify_api_creds_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump({'client_id': client_id.strip(), 'client_secret': client_secret.strip()}, f)
+
+
+class _ClientCredentialsToken:
+    """Cache (por processo) do token de app da Spotify — evita pedir um token
+    novo a cada request; um único token serve por até ~1h (expires_in)."""
+    _lock = threading.Lock()
+    _token = ''
+    _expires_at = 0.0
+    _client_id = ''
+
+    @classmethod
+    def get(cls, client_id: str, client_secret: str) -> str:
+        with cls._lock:
+            if cls._token and cls._client_id == client_id and time.time() < cls._expires_at - 30:
+                return cls._token
+            import requests
+            resp = requests.post(
+                'https://accounts.spotify.com/api/token',
+                data={'grant_type': 'client_credentials'},
+                auth=(client_id, client_secret), timeout=15)
+            resp.raise_for_status()
+            data = resp.json()
+            cls._token = data['access_token']
+            cls._expires_at = time.time() + data.get('expires_in', 3600)
+            cls._client_id = client_id
+            return cls._token
+
+
+_TRACKS_BATCH_RE = re.compile(
+    r'^(https://api\.spotify\.com/v1/tracks)\?ids=([^&,]+)(&.*)?$')
+
+
+def _rewrite_single_track_batch(url: str) -> tuple[str, bool]:
+    """'/v1/tracks?ids=<UM_ID>[&outros]' -> '/v1/tracks/<ID>[?outros]'.
+    zotify sempre busca uma faixa pelo endpoint em lote (mesmo pedindo 1 id
+    só) — esse endpoint exige "extended quota mode" da Spotify, que apps
+    pessoais novos (Client Credentials) não têm por padrão e devolvem 403.
+    O endpoint singular devolve o mesmo dado sem exigir isso; só precisa
+    embrulhar a resposta de volta em {"tracks": [...]} depois (ver chamador)."""
+    m = _TRACKS_BATCH_RE.match(url)
+    if not m:
+        return url, False
+    base, track_id, rest = m.group(1), m.group(2), m.group(3) or ''
+    return f'{base}/{track_id}{"?" + rest[1:] if rest else ""}', True
+
+
+def _client_credentials_get(url: str, client_id: str, client_secret: str,
+                             params: dict | None = None):
+    import requests
+    token = _ClientCredentialsToken.get(client_id, client_secret)
+    headers = {'Authorization': f'Bearer {token}', 'Accept': 'application/json'}
+    # market=from_token só existe com um usuário logado (é a lógica de
+    # "mercado do usuário") — sem sessão de usuário (Client Credentials), tem
+    # que vir um mercado explícito, senão a Spotify rejeita o request
+    url = url.replace('market=from_token', 'market=US')
+    url, was_single_track_batch = _rewrite_single_track_batch(url)
+    r = requests.get(url, headers=headers, params=params, timeout=15)
+    try:
+        body = r.json()
+    except ValueError:
+        body = {}
+    if r.status_code != 200 and 'error' not in body:
+        body = {'error': {'status': r.status_code, 'message': r.text[:200] or r.reason}}
+    if was_single_track_batch and 'error' not in body:
+        body = {'tracks': [body]}
+    return r.text, body
+
+
+def _install_client_credentials_patch(client_id: str, client_secret: str):
+    """Troca Zotify.invoke_url/invoke_url_with_params (que usam o token da
+    sessão logada, tirado do client_id compartilhado e sujeito ao rate limit
+    global) por versões que usam o client_id/secret próprios do usuário —
+    só afeta busca/metadados. Retorna os originais, pra restaurar depois com
+    _restore_invoke_url_patch (o download do áudio em si nunca passa por
+    invoke_url, então não é afetado)."""
+    from zotify.zotify import Zotify
+
+    def _patched_invoke_url(cls, url, tryCount=0):
+        return _client_credentials_get(url, client_id, client_secret)
+
+    def _patched_invoke_url_with_params(cls, url, limit, offset, **kwargs):
+        params = {'limit': limit, 'offset': offset}
+        params.update(kwargs)
+        _raw, body = _client_credentials_get(url, client_id, client_secret, params=params)
+        return body
+
+    orig_invoke_url = Zotify.invoke_url.__func__
+    orig_invoke_url_with_params = Zotify.invoke_url_with_params.__func__
+    Zotify.invoke_url = classmethod(_patched_invoke_url)
+    Zotify.invoke_url_with_params = classmethod(_patched_invoke_url_with_params)
+    return orig_invoke_url, orig_invoke_url_with_params
+
+
+def _restore_invoke_url_patch(originals: tuple) -> None:
+    from zotify.zotify import Zotify
+    orig_invoke_url, orig_invoke_url_with_params = originals
+    Zotify.invoke_url = classmethod(orig_invoke_url)
+    Zotify.invoke_url_with_params = classmethod(orig_invoke_url_with_params)
+
+
+# ── yt-dlp (binário standalone — não depende de Python instalado no PC do
+# usuário, ao contrário do pacote Python 'yt_dlp' embutido no .exe, que não
+# tem como se auto-atualizar em runtime) ───────────────────────────────────
+_YTDLP_ASSET_BY_PLATFORM = {
+    'win32': 'yt-dlp.exe',
+    'linux': 'yt-dlp',
+    'darwin': 'yt-dlp_macos',
+}
+_YTDLP_RELEASE_BASE = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download'
+
+
+def _subprocess_flags() -> dict:
+    if sys.platform == 'win32':
+        return {'creationflags': subprocess.CREATE_NO_WINDOW}
+    return {}
+
+
+def _ytdlp_bin_path() -> Path:
+    name = _YTDLP_ASSET_BY_PLATFORM.get(sys.platform, 'yt-dlp')
+    d = Path.home() / '.djmixplayer' / 'bin'
+    d.mkdir(parents=True, exist_ok=True)
+    return d / name
+
+
+def _download_ytdlp_binary(dest: Path) -> bool:
+    """Baixa o binário standalone oficial (release do GitHub) — sozinho, já
+    contém tudo que precisa (não depende de Python)."""
+    asset = _YTDLP_ASSET_BY_PLATFORM.get(sys.platform, 'yt-dlp')
+    url = f'{_YTDLP_RELEASE_BASE}/{asset}'
+    tmp = dest.with_name(dest.name + '.tmp')
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': 'DjMixPlayer'})
+        with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, 'wb') as f:
+            shutil.copyfileobj(resp, f)
+        if sys.platform != 'win32':
+            tmp.chmod(tmp.stat().st_mode | 0o111)
+        tmp.replace(dest)
+        return True
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
         return False
-    return _parse_ver(latest) > _parse_ver(installed)
 
 
-def _installed_versions() -> tuple[str, str]:
-    """Retorna (versão spotdl, versão yt-dlp) instaladas, ou '' se ausentes.
-    Usa importlib.metadata para evitar importar o módulo pesado inteiro."""
-    from importlib.metadata import version as _meta_version, PackageNotFoundError
-    spotdl_ver = ytdlp_ver = ''
+def _ensure_ytdlp_binary() -> Path | None:
+    """Garante um binário do yt-dlp em cache local, baixando na primeira vez
+    que for preciso. Retorna o caminho, ou None se não achou/baixou nenhum."""
+    path = _ytdlp_bin_path()
+    if path.is_file():
+        return path
+    return path if _download_ytdlp_binary(path) else None
+
+
+def _ytdlp_installed_version(path: Path) -> str:
     try:
-        spotdl_ver = _meta_version('spotdl')
-    except PackageNotFoundError:
-        pass
+        proc = subprocess.run([str(path), '--version'], capture_output=True,
+                               text=True, timeout=15, **_subprocess_flags())
+        return proc.stdout.strip()
     except Exception:
-        # fallback: tenta import direto
-        try:
-            import spotdl as _sd
-            spotdl_ver = getattr(_sd, '__version__', '')
-        except Exception:
-            pass
+        return ''
+
+
+def _ytdlp_self_update(path: Path) -> bool:
+    """'yt-dlp -U': o próprio binário verifica e se substitui pela versão
+    mais nova (assinada pelo projeto), sem precisar de Python/pip."""
     try:
-        ytdlp_ver = _meta_version('yt-dlp')
-    except PackageNotFoundError:
-        pass
+        proc = subprocess.run([str(path), '-U'], capture_output=True, text=True,
+                               timeout=60, **_subprocess_flags())
+        return proc.returncode == 0
     except Exception:
-        try:
-            import yt_dlp as _yt
-            ytdlp_ver = getattr(_yt.version, '__version__', '')
-        except Exception:
-            pass
-    return spotdl_ver, ytdlp_ver
+        return False
 
 
-class _VersionCheckWorker(QThread):
-    """Consulta o PyPI para saber se há versões mais novas de spotdl/yt-dlp."""
-    sig_result = pyqtSignal(str, str, str, str)  # spotdl_ver, spotdl_latest, ytdlp_ver, ytdlp_latest
+# ── zotify (só atualizável de verdade rodando a partir do código-fonte — num
+# build compilado ele já está fixo dentro do .exe, atualiza só numa nova
+# versão do DJ Mix Player) ──────────────────────────────────────────────────
+def _update_state_path() -> Path:
+    return Path.home() / '.djmixplayer' / 'update_state.json'
+
+
+def _latest_zotify_commit() -> str:
+    try:
+        req = urllib.request.Request(
+            'https://api.github.com/repos/zotify-dev/zotify/commits/main',
+            headers={'User-Agent': 'DjMixPlayer-update-check'})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode())
+        return data.get('sha', '')
+    except Exception:
+        return ''
+
+
+def _pip_install_upgrade(packages: list[str]) -> bool:
+    try:
+        proc = subprocess.run(
+            [sys.executable, '-m', 'pip', 'install', '--upgrade', *packages],
+            capture_output=True, text=True, timeout=300, **_subprocess_flags())
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def _zotify_update_if_needed() -> bool:
+    """Só roda quando NÃO congelado (fonte/dev) — pip install --upgrade num
+    build compilado não afeta o zotify já embutido no .exe, então nem vale a
+    pena tentar (ver run_startup_update_check)."""
+    latest = _latest_zotify_commit()
+    if not latest:
+        return False
+    state_path = _update_state_path()
+    try:
+        with open(state_path, encoding='utf-8') as f:
+            state = json.load(f)
+    except Exception:
+        state = {}
+    if state.get('zotify_commit') == latest:
+        return False
+    if not _pip_install_upgrade(['git+https://github.com/zotify-dev/zotify.git']):
+        return False
+    state['zotify_commit'] = latest
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(state_path, 'w', encoding='utf-8') as f:
+        json.dump(state, f)
+    return True
+
+
+class _StartupUpdateWorker(QThread):
+    """Roda uma vez, ao abrir o app: verifica e já baixa/aplica atualizações
+    sozinho (sem perguntar nada) — yt-dlp sempre (binário próprio, não
+    depende de Python), zotify só rodando a partir do código-fonte."""
+    sig_done = pyqtSignal(str)  # mensagem pro toast, ou '' se nada mudou
 
     def run(self) -> None:
-        spotdl_ver, ytdlp_ver = _installed_versions()
-        spotdl_latest = self._latest_on_pypi('spotdl')
-        ytdlp_latest = self._latest_on_pypi('yt-dlp')
-        self.sig_result.emit(spotdl_ver, spotdl_latest, ytdlp_ver, ytdlp_latest)
-
-    @staticmethod
-    def _latest_on_pypi(package: str) -> str:
+        updated = []
         try:
-            req = urllib.request.Request(
-                f'https://pypi.org/pypi/{package}/json',
-                headers={'User-Agent': 'DjMixPlayer-update-check'},
-            )
-            with urllib.request.urlopen(req, timeout=6) as resp:
-                data = json.loads(resp.read().decode())
-            return data.get('info', {}).get('version', '')
+            path = _ensure_ytdlp_binary()
+            if path:
+                before = _ytdlp_installed_version(path)
+                if _ytdlp_self_update(path):
+                    after = _ytdlp_installed_version(path)
+                    if after and after != before:
+                        updated.append(f'yt-dlp {after}')
         except Exception:
-            return ''
+            pass
+
+        if not getattr(sys, 'frozen', False):
+            try:
+                if _zotify_update_if_needed():
+                    updated.append('zotify')
+            except Exception:
+                pass
+
+        self.sig_done.emit(f"Atualizado: {', '.join(updated)}." if updated else '')
 
 
-class _UpdateWorker(QThread):
-    """Roda `pip install --upgrade spotdl yt-dlp`."""
-    sig_done = pyqtSignal(bool, str)  # ok, mensagem/log
+class _Toast(QWidget):
+    """Notificação temporária no canto da janela principal — aparece e some
+    sozinha (sem clique nenhum), pro aviso de atualização não interromper o
+    uso do app."""
 
-    def run(self) -> None:
-        import subprocess, shutil
-        try:
-            if getattr(sys, 'frozen', False):
-                # No app frozen, sys.executable é o .exe — encontra o Python real para pip
-                python = shutil.which('py') or shutil.which('python') or shutil.which('python3')
-                if not python:
-                    self.sig_done.emit(False,
-                        'Python não encontrado no sistema.\n'
-                        'Instale o Python (python.org) ou atualize o DJ Mix Player '
-                        'para obter uma versão mais nova do spotdl/yt-dlp.')
-                    return
-            else:
-                python = sys.executable
+    def __init__(self, text: str, anchor: QWidget, colors: dict, duration_ms: int = 5000):
+        super().__init__(anchor.window() if anchor else None,
+                          Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
 
-            flags = {}
-            if sys.platform == 'win32':
-                flags['creationflags'] = subprocess.CREATE_NO_WINDOW
+        lbl = QLabel(f'✔  {text}')
+        lbl.setWordWrap(True)
+        lbl.setStyleSheet(f"""
+            background:{colors['panel2']}; color:{colors['text']};
+            border:1px solid {colors['accent_lt']}; border-radius:8px;
+            padding:10px 14px; font-size:12px; font-weight:bold;
+        """)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(lbl)
+        self.setFixedWidth(300)
+        self.adjustSize()
+        self._reposition(anchor)
+        self.show()
+        QTimer.singleShot(duration_ms, self.close)
 
-            proc = subprocess.run(
-                [python, '-m', 'pip', 'install', '--upgrade', 'spotdl', 'yt-dlp'],
-                capture_output=True, text=True, timeout=300,
-                **flags,
-            )
-            ok = proc.returncode == 0
-            log = (proc.stdout or '') + (proc.stderr or '')
-            self.sig_done.emit(ok, log.strip()[-4000:])
-        except Exception as exc:
-            self.sig_done.emit(False, str(exc))
-
-
-_spotify_client_lock = threading.Lock()
-
-
-def _ensure_spotify_client(client_id: str, client_secret: str) -> None:
-    """SpotifyClient é um singleton de processo — chamar .init() de novo levanta
-    SpotifyError. Cada sessão de download cria um novo Downloader, mas o cliente
-    Spotify em si só pode (e só precisa) ser inicializado uma vez por execução."""
-    from spotdl.utils.spotify import SpotifyClient, SpotifyError
-    with _spotify_client_lock:
-        if SpotifyClient._instance is not None:
+    def _reposition(self, anchor: QWidget) -> None:
+        win = anchor.window() if anchor else None
+        if win is None:
             return
+        geo = win.geometry()
+        x = geo.x() + geo.width() - self.width() - 24
+        y = geo.y() + geo.height() - self.height() - 24
+        self.move(max(x, 0), max(y, 0))
+
+
+def run_startup_update_check(parent_widget: QWidget, colors: dict) -> None:
+    """Chamar uma vez, ao abrir o app (depois da janela principal aparecer).
+    Não bloqueia nada nem pergunta nada — só mostra um toast se atualizou
+    algo de verdade."""
+    worker = _StartupUpdateWorker(parent_widget)
+
+    def _on_done(msg: str) -> None:
+        if msg:
+            _Toast(msg, parent_widget, colors)
+
+    worker.sig_done.connect(_on_done)
+    # mantém uma referência Python viva até o QThread realmente terminar —
+    # sem isso o GC pode destruir o objeto com a thread OS ainda rodando
+    parent_widget._djmix_startup_update_worker = worker
+    worker.start()
+
+
+# ── ffmpeg ─────────────────────────────────────────────────────────────────
+_ffmpeg_dir_cache: str | None = None
+_ffmpeg_dir_checked = False
+
+
+def _ffmpeg_dir() -> str | None:
+    """Diretório com um binário 'ffmpeg(.exe)' de nome padrão, pronto pra entrar
+    no PATH. Prioridade: 1) bundled no _MEIPASS (build), 2) binário do pacote
+    imageio-ffmpeg (source/dev), copiado uma vez pra um nome padrão — o zotify
+    (via ffmpy) só sabe invocar o binário pelo nome literal 'ffmpeg', e o
+    arquivo que o imageio-ffmpeg traz vem com um nome versionado (ex.:
+    ffmpeg-win-x86_64-v7.1.exe), então não dá pra só apontar pro caminho dele."""
+    global _ffmpeg_dir_cache, _ffmpeg_dir_checked
+    if _ffmpeg_dir_checked:
+        return _ffmpeg_dir_cache
+    _ffmpeg_dir_checked = True
+    exe_name = 'ffmpeg.exe' if sys.platform == 'win32' else 'ffmpeg'
+
+    if getattr(sys, 'frozen', False):
+        meipass = getattr(sys, '_MEIPASS', '')
+        if meipass and os.path.isfile(os.path.join(meipass, exe_name)):
+            _ffmpeg_dir_cache = meipass
+            return _ffmpeg_dir_cache
+
+    try:
+        import imageio_ffmpeg
+        src = Path(imageio_ffmpeg.get_ffmpeg_exe())
+        cache_dir = Path.home() / '.cache' / 'djmixplayer' / 'ffmpeg'
+        dst = cache_dir / exe_name
+        if not dst.is_file() or dst.stat().st_size != src.stat().st_size:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            if sys.platform != 'win32':
+                dst.chmod(dst.stat().st_mode | 0o111)
+        _ffmpeg_dir_cache = str(cache_dir)
+    except Exception:
+        _ffmpeg_dir_cache = None
+    return _ffmpeg_dir_cache
+
+
+def _ensure_ffmpeg_on_path() -> None:
+    """zotify (ffmpy) só sabe chamar 'ffmpeg' resolvido via PATH — sem isso a
+    conversão pro formato final (mp3) falha silenciosamente."""
+    d = _ffmpeg_dir()
+    if d and d not in os.environ.get('PATH', '').split(os.pathsep):
+        os.environ['PATH'] = d + os.pathsep + os.environ.get('PATH', '')
+
+
+# ── login no Spotify (OAuth — a senha nunca passa pelo app) ────────────────
+def _build_zotify_args(output_dir: str | None = None, audio_format: str = 'mp3',
+                        quality: str = 'auto') -> types.SimpleNamespace:
+    ns = types.SimpleNamespace(
+        no_splash=True,
+        config_location=None,
+        save_credentials=True,
+        print_splash=False,
+        print_progress_info=False,
+    )
+    if output_dir is not None:
+        ns.output = '{artist} - {song_name}.{ext}'
+        ns.root_path = str(output_dir)
+        ns.download_format = audio_format
+        ns.download_quality = quality
+        ns.skip_existing = True
+        ns.download_lyrics = False    # busca lyrics deixaria o download mais lento
+        ns.bulk_wait_time = 0         # zotify por padrão espera 1s entre músicas
+        ns.retry_attempts = 3
+    return ns
+
+
+def _zotify_load_config(output_dir: str | None = None, audio_format: str = 'mp3',
+                         quality: str = 'auto') -> None:
+    from zotify.config import Config
+    Config.load(_build_zotify_args(output_dir, audio_format, quality))
+
+
+def _zotify_try_stored_login() -> bool:
+    """Tenta logar com credenciais já salvas de uma sessão anterior, sem abrir
+    o navegador. True se conseguiu."""
+    try:
+        from librespot.core import Session
+        from zotify.zotify import Zotify
+        from zotify.config import Config
+        cred = Config.get_credentials_location()
+        if not Path(cred).is_file():
+            return False
+        conf = Session.Configuration.Builder().set_store_credentials(False).build()
+        Zotify.SESSION = Session.Builder(conf).stored_file(str(cred)).create()
+        return True
+    except Exception:
+        return False
+
+
+def _zotify_logout() -> None:
+    try:
+        from zotify.zotify import Zotify
+        from zotify.config import Config
+        _zotify_load_config()
+        cred = Config.get_credentials_location()
+        Zotify.SESSION = None
+        if Path(cred).is_file():
+            Path(cred).unlink()
+    except Exception:
+        pass
+
+
+def _zotify_whoami() -> str:
+    """Nome de exibição da conta logada — decorativo (aparece só no rótulo de
+    status), por isso qualquer falha (inclusive rate limit do client_id
+    compartilhado, que não passa pelas chaves próprias do usuário porque
+    /v1/me exige sessão de usuário) é silenciada em vez de aparecer no
+    console."""
+    try:
+        from zotify.termoutput import Printer
+        from zotify.zotify import Zotify
+        orig_print = Printer.print
+        Printer.print = staticmethod(lambda *a, **k: None)
         try:
-            SpotifyClient.init(
-                client_id=client_id,
-                client_secret=client_secret,
-                user_auth=False,
-                cache_path=None,
-                no_cache=False,
-                headless=False,
-                use_official_api=False,
-            )
-        except SpotifyError:
-            pass  # já inicializado por outra sessão desta mesma execução
+            _, me = Zotify.invoke_url('https://api.spotify.com/v1/me')
+        finally:
+            Printer.print = orig_print
+        return (me or {}).get('display_name') or (me or {}).get('id') or ''
+    except Exception:
+        return ''
 
 
-class _DownloadWorker(QThread):
-    """Busca as músicas no Spotify e baixa cada uma (áudio + metadados) via spotdl."""
+class _ZotifySilentLoginWorker(QThread):
+    """Verifica, sem abrir navegador, se já existe uma sessão logada (usada ao
+    abrir o diálogo)."""
+    sig_done = pyqtSignal(bool, str)  # ok, nome de exibição
+
+    def run(self) -> None:
+        try:
+            from zotify.zotify import Zotify
+            _zotify_load_config()
+            ok = Zotify.SESSION is not None or _zotify_try_stored_login()
+            name = _zotify_whoami() if ok else ''
+            self.sig_done.emit(ok, name)
+        except Exception:
+            self.sig_done.emit(False, '')
+
+
+class _ZotifyLoginWorker(QThread):
+    """Login via OAuth: abre o navegador do usuário na página oficial do
+    Spotify e espera a autorização (callback local em 127.0.0.1:5588)."""
+    sig_auth_url = pyqtSignal(str)
+    sig_done = pyqtSignal(bool, str, str)  # ok, erro, nome de exibição
+
+    def run(self) -> None:
+        try:
+            from librespot.core import Session
+            from zotify.zotify import Zotify
+            from zotify.config import Config
+            _zotify_load_config()
+            cred = str(Config.get_credentials_location())
+            conf = Session.Configuration.Builder().set_stored_credential_file(cred).build()
+            builder = Session.Builder(conf)
+            builder.oauth(lambda url: self.sig_auth_url.emit(url))
+            Zotify.SESSION = builder.create()
+        except Exception as exc:
+            self.sig_done.emit(False, _short_exc(exc), '')
+            return
+        self.sig_done.emit(True, '', _zotify_whoami())
+
+
+class _SpotifySearchWorker(QThread):
+    """Busca ao vivo de faixas no Spotify (exige sessão já logada)."""
+    sig_result = pyqtSignal(int, list)
+    sig_error = pyqtSignal(int, str)
+
+    def __init__(self, query: str, req_id: int, parent=None):
+        super().__init__(parent)
+        self._query = query
+        self._req_id = req_id
+
+    def run(self) -> None:
+        try:
+            client_id, client_secret = _load_spotify_api_creds()
+            if client_id and client_secret:
+                _raw, resp = _client_credentials_get(
+                    'https://api.spotify.com/v1/search', client_id, client_secret,
+                    params={'limit': 8, 'offset': 0, 'q': self._query, 'type': 'track'})
+            else:
+                from zotify.zotify import Zotify
+                resp = Zotify.invoke_url_with_params(
+                    'https://api.spotify.com/v1/search', limit=8, offset=0,
+                    q=self._query, type='track')
+            # nenhum dos dois caminhos checa status HTTP/corpo de erro sozinho
+            # — sem isso, um 401/403/429 vira silenciosamente "nenhum
+            # resultado" em vez de um erro visível
+            if isinstance(resp, dict) and 'error' in resp:
+                err = resp['error']
+                msg = err.get('message') if isinstance(err, dict) else str(err)
+                raise RuntimeError(f'Spotify: {msg}')
+            items = ((resp or {}).get('tracks') or {}).get('items') or []
+            results = []
+            for t in items:
+                if not t or not t.get('id'):
+                    continue
+                artists = ', '.join(a.get('name', '') for a in (t.get('artists') or []) if a)
+                results.append({'id': t['id'], 'name': t.get('name', ''), 'artists': artists})
+            self.sig_result.emit(self._req_id, results)
+        except Exception as exc:
+            self.sig_error.emit(self._req_id, _short_exc(exc))
+
+
+class _ProgressProxy:
+    """Substitui o tqdm real do zotify por um objeto mínimo que só repassa
+    .update(n) pro callback de progresso da UI — não faz sentido desenhar uma
+    barra em texto numa QThread sem console."""
+
+    def __init__(self, total, on_update):
+        self.total = total or 0
+        self.n = 0
+        self._on_update = on_update
+
+    def update(self, n=1):
+        self.n += n
+        try:
+            self._on_update(self.n, self.total)
+        except Exception:
+            pass
+        return n
+
+    def set_description(self, *_a, **_k):
+        pass
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+class _ZotifyDownloadWorker(QThread):
+    """Resolve os links do Spotify (faixa/álbum/playlist/artista) e baixa cada
+    música via zotify — áudio original do Spotify, não busca no YouTube."""
     MAX_ATTEMPTS = 3     # tentativa original + 2 retentativas antes de marcar como falha
     RETRY_DELAY_S = 3    # espera entre tentativas (falha pode ser instabilidade passageira)
 
@@ -171,128 +672,224 @@ class _DownloadWorker(QThread):
     sig_error = pyqtSignal(str)
     sig_finished = pyqtSignal(int, list)          # nº de sucessos, lista de falhas
 
-    def __init__(self, queries: list[str], output_dir: str, audio_format: str = 'mp3', parent=None):
+    def __init__(self, queries: list[str], output_dir: str, quality: str = 'auto',
+                 audio_format: str = 'mp3', parent=None):
         super().__init__(parent)
         self._queries = queries
         self._output_dir = output_dir
+        self._quality = quality
         self._format = audio_format
         self._cancelled = False
-        self._song_index: dict[str, int] = {}
 
     def cancel(self) -> None:
         self._cancelled = True
 
+    def _resolve_queries(self, queries: list[str]) -> list[dict]:
+        from zotify.utils import regex_input_for_urls
+        from zotify.track import get_song_info
+        from zotify.album import get_album_tracks, get_album_name, get_artist_albums
+        from zotify.playlist import get_playlist_songs, get_playlist_info
+        from zotify.const import TRACK, ID, NAME
+
+        def _album_entries(album_id: str) -> list[dict]:
+            artist, album_name = get_album_name(album_id)
+            entries = []
+            for n, t in enumerate(get_album_tracks(album_id), start=1):
+                if not t or not t.get(ID):
+                    continue
+                entries.append({
+                    'id': t[ID], 'mode': 'album',
+                    'extra': {'album_num': str(n).zfill(2), 'artist': artist,
+                              'album': album_name, 'album_id': album_id},
+                    'display': f"{artist} - {t.get(NAME, t[ID])}",
+                })
+            return entries
+
+        resolved: list[dict] = []
+        for q in queries:
+            if self._cancelled:
+                break
+            track_id, album_id, playlist_id, episode_id, show_id, artist_id = \
+                regex_input_for_urls(_normalize_spotify_url(q))
+            try:
+                if track_id:
+                    artists, _raw, _album, name = get_song_info(track_id)[:4]
+                    resolved.append({'id': track_id, 'mode': 'single', 'extra': {},
+                                      'display': f'{artists[0]} - {name}'})
+                elif album_id:
+                    resolved.extend(_album_entries(album_id))
+                elif playlist_id:
+                    pname, _owner = get_playlist_info(playlist_id)
+                    enum = 1
+                    for song in get_playlist_songs(playlist_id):
+                        tr = song.get(TRACK)
+                        if not tr or not tr.get(ID):
+                            continue
+                        resolved.append({
+                            'id': tr[ID], 'mode': 'playlist',
+                            'extra': {'playlist_song_name': tr.get(NAME, ''),
+                                      'playlist': pname, 'playlist_num': str(enum).zfill(2),
+                                      'playlist_id': playlist_id, 'playlist_track_id': tr[ID]},
+                            'display': tr.get(NAME, tr[ID]),
+                        })
+                        enum += 1
+                elif artist_id:
+                    for alb_id in get_artist_albums(artist_id):
+                        resolved.extend(_album_entries(alb_id))
+                elif episode_id or show_id:
+                    self.sig_status.emit(f'Link de podcast/episódio não suportado: "{q}"')
+                else:
+                    self.sig_status.emit(f'Link não reconhecido como Spotify: "{q}"')
+            except Exception as exc:
+                self.sig_status.emit(f'Falha ao resolver "{q}": {_short_api_exc(exc)}')
+        return resolved
+
     def run(self) -> None:
+        _ensure_ffmpeg_on_path()
         try:
-            from spotdl.download.downloader import Downloader
-            from spotdl.utils.config import DEFAULT_CONFIG
-            from spotdl.utils.search import parse_query
-        except Exception as _e:
+            from zotify.zotify import Zotify
+            from zotify.termoutput import Printer, PrintChannel
+            from zotify.track import download_track
+            from librespot.audio.decoders import AudioQuality
+        except Exception as exc:
             import traceback as _tb
             self.sig_error.emit(
-                f"Erro ao carregar spotdl:\n{_e}\n\n{_tb.format_exc()[-800:]}"
+                f"Erro ao carregar zotify:\n{exc}\n\n{_tb.format_exc()[-800:]}"
             )
             return
 
-        self.sig_status.emit('Conectando ao Spotify...')
-        try:
-            _ensure_spotify_client(DEFAULT_CONFIG['client_id'], DEFAULT_CONFIG['client_secret'])
-        except Exception as exc:
-            self.sig_error.emit(f'Falha ao conectar ao Spotify:\n{exc}')
-            return
-
+        self.sig_status.emit('Configurando zotify...')
         try:
             Path(self._output_dir).mkdir(parents=True, exist_ok=True)
-            output_tmpl = str(Path(self._output_dir) / '{artists} - {title}.{output-ext}')
-            downloader = Downloader(settings={
-                'output': output_tmpl,
-                'format': self._format,
-                'overwrite': 'skip',
-                'simple_tui': True,
-            })
+            _zotify_load_config(self._output_dir, self._format, self._quality)
         except Exception as exc:
-            self.sig_error.emit(f'Falha ao iniciar o spotdl:\n{exc}')
+            self.sig_error.emit(f'Falha ao configurar o zotify:\n{exc}')
+            return
+
+        if Zotify.SESSION is None and not _zotify_try_stored_login():
+            self.sig_error.emit(
+                'Não há login no Spotify. Clique em "Entrar com Spotify" e '
+                'tente novamente.')
+            return
+
+        # busca/metadados usam o client_id próprio do usuário quando
+        # configurado (ver módulo _install_client_credentials_patch) — evita
+        # o rate limit do client_id compartilhado do zotify/librespot. O
+        # download do áudio em si não passa por invoke_url, então não é
+        # afetado por essa troca.
+        client_id, client_secret = _load_spotify_api_creds()
+        cc_patch = None
+        if client_id and client_secret:
+            try:
+                cc_patch = _install_client_credentials_patch(client_id, client_secret)
+            except Exception as exc:
+                self.sig_status.emit(
+                    f'Falha ao usar client_id próprio ({_short_exc(exc)}) — usando o padrão.')
+
+        try:
+            self._run_with_session(Zotify, download_track, Printer, PrintChannel, AudioQuality)
+        finally:
+            if cc_patch:
+                _restore_invoke_url_patch(cc_patch)
+
+    def _run_with_session(self, Zotify, download_track, Printer, PrintChannel, AudioQuality) -> None:
+        try:
+            quality_options = {
+                'auto': AudioQuality.VERY_HIGH if Zotify.check_premium() else AudioQuality.HIGH,
+                'normal': AudioQuality.NORMAL,
+                'high': AudioQuality.HIGH,
+                'very_high': AudioQuality.VERY_HIGH,
+            }
+            Zotify.DOWNLOAD_QUALITY = quality_options[self._quality]
+        except Exception as exc:
+            self.sig_error.emit(f'Falha ao verificar a conta do Spotify:\n{exc}')
             return
 
         self.sig_status.emit('Buscando informações no Spotify...')
-        try:
-            songs = parse_query(
-                query=self._queries,
-                threads=downloader.settings['threads'],
-                use_ytm_data=downloader.settings['ytm_data'],
-                playlist_numbering=downloader.settings['playlist_numbering'],
-                album_type=downloader.settings['album_type'],
-                playlist_retain_track_cover=downloader.settings['playlist_retain_track_cover'],
-            )
-        except Exception as exc:
-            self.sig_error.emit(f'Falha ao buscar no Spotify:\n{exc}')
-            return
-
+        songs = self._resolve_queries(self._queries)
         if self._cancelled:
             return
-
         if not songs:
-            self.sig_error.emit('Nenhuma música encontrada para essa URL/busca.')
+            self.sig_error.emit('Nenhuma música encontrada para essa URL.')
             return
 
-        self._song_index = {song.song_id: i for i, song in enumerate(songs)}
-        self.sig_search_done.emit([song.display_name for song in songs])
+        self.sig_search_done.emit([s['display'] for s in songs])
 
-        def _on_update(tracker, message):
-            idx = self._song_index.get(tracker.song.song_id, -1)
-            self.sig_song_progress.emit(idx, tracker.progress, message)
+        # zotify imprime status/progresso via Printer (tqdm + prints em texto),
+        # pensado pra CLI — substitui os dois métodos por versões que repassam
+        # pra UI (sinais Qt) em vez de tentar escrever num console que não
+        # existe (build windowed) e pra dar pra saber sucesso/falha por
+        # música, já que download_track() nunca levanta/retorna erro.
+        state = {'idx': -1, 'error': False, 'success': False, 'skip': False, 'last_error': ''}
 
-        downloader.progress_handler.update_callback = _on_update
+        def _patched_print(channel, msg):
+            if channel in (PrintChannel.ERRORS, PrintChannel.API_ERRORS):
+                state['error'] = True
+                lines = [ln.strip() for ln in str(msg).splitlines() if ln.strip()]
+                if lines:
+                    state['last_error'] = lines[-1]
+            elif channel == PrintChannel.DOWNLOADS:
+                state['success'] = True
+            elif channel == PrintChannel.SKIPS:
+                state['skip'] = True
+
+        def _patched_progress(iterable=None, desc=None, total=None, unit='it',
+                               disable=False, unit_scale=False, unit_divisor=1000):
+            if iterable is not None:
+                return iterable
+            idx = state['idx']
+
+            def _on_update(n, tot):
+                pct = int(n * 100 / tot) if tot else 0
+                self.sig_song_progress.emit(idx, min(pct, 99), 'Baixando')
+
+            return _ProgressProxy(total, _on_update)
+
+        orig_print, orig_progress = Printer.print, Printer.progress
+        Printer.print = staticmethod(_patched_print)
+        Printer.progress = staticmethod(_patched_progress)
 
         total = len(songs)
         ok = 0
         failed: list[str] = []
-        for i, song in enumerate(songs):
-            if self._cancelled:
-                break
-            path = None
-            last_exc: Exception | None = None
-            for attempt in range(1, self.MAX_ATTEMPTS + 1):
+        try:
+            for i, song in enumerate(songs):
                 if self._cancelled:
                     break
-                if attempt > 1:
-                    self.sig_song_progress.emit(
-                        i, 0, f'Tentativa {attempt}/{self.MAX_ATTEMPTS}')
-                    time.sleep(self.RETRY_DELAY_S)
-                try:
-                    _, path = downloader.download_song(song)
-                except Exception as exc:
-                    last_exc = exc
-                    path = None
-                if path:
+                state.update(idx=i)
+                success = False
+                last_error = ''
+                for attempt in range(1, self.MAX_ATTEMPTS + 1):
+                    if self._cancelled:
+                        break
+                    if attempt > 1:
+                        self.sig_song_progress.emit(
+                            i, 0, f'Tentativa {attempt}/{self.MAX_ATTEMPTS}')
+                        time.sleep(self.RETRY_DELAY_S)
+                    state.update(error=False, success=False, skip=False, last_error='')
+                    try:
+                        download_track(song['mode'], song['id'],
+                                        extra_keys=song['extra'], disable_progressbar=True)
+                    except Exception as exc:
+                        state['error'] = True
+                        state['last_error'] = _short_exc(exc)
+                    if state['success'] or state['skip']:
+                        success = True
+                        break
+                    last_error = state['last_error']
+                if self._cancelled:
                     break
-            if self._cancelled:
-                break
-            if path:
-                ok += 1
-            else:
-                failed.append(f'{song.display_name} ({_short_exc(last_exc)})' if last_exc else song.display_name)
-            self.sig_overall.emit(i + 1, total)
+                if success:
+                    ok += 1
+                    self.sig_song_progress.emit(i, 100, 'Done')
+                else:
+                    failed.append(f"{song['display']} ({last_error})" if last_error else song['display'])
+                    self.sig_song_progress.emit(i, 100, 'Error')
+                self.sig_overall.emit(i + 1, total)
+        finally:
+            Printer.print, Printer.progress = orig_print, orig_progress
 
         self.sig_finished.emit(ok, failed)
-
-
-def _ffmpeg_location() -> str | None:
-    """Retorna o diretório que contém ffmpeg.exe para passar ao yt-dlp.
-    Prioridade: 1) bundled no _MEIPASS (build), 2) ~/.spotdl/ffmpeg.exe (source)."""
-    import os
-    if getattr(sys, 'frozen', False):
-        meipass = getattr(sys, '_MEIPASS', '')
-        if meipass and os.path.isfile(os.path.join(meipass, 'ffmpeg.exe')):
-            return meipass
-    try:
-        from spotdl.utils.ffmpeg import get_local_ffmpeg
-        lf = get_local_ffmpeg()
-        if lf and lf.is_file():
-            return str(lf.parent)
-    except Exception:
-        pass
-    return None
 
 
 def _embed_thumbnail_mp3(filepath: str, thumbnail_url: str) -> bool:
@@ -330,11 +927,178 @@ def _embed_thumbnail_mp3(filepath: str, thumbnail_url: str) -> bool:
         return False
 
 
+def _ytdlp_resolve_entries(ytdlp_path: Path, queries: list[str],
+                            is_cancelled) -> list[dict]:
+    """Resolve cada query numa lista plana de {'url','title'} — expande
+    playlists, usa o vídeo direto quando a URL não é playlist, e trata texto
+    livre (sem esquema de URL) como busca no YouTube (top 1 resultado) —
+    o yt-dlp recusa texto puro sem o prefixo 'ytsearchN:'."""
+    entries: list[dict] = []
+    for q in queries:
+        if is_cancelled():
+            break
+        target = q if re.match(r'^[a-zA-Z][a-zA-Z0-9+.\-]*://', q) else f'ytsearch1:{q}'
+        try:
+            proc = subprocess.run(
+                [str(ytdlp_path), '--flat-playlist', '--skip-download',
+                 '--dump-json', '--quiet', '--no-warnings', target],
+                capture_output=True, text=True, timeout=120, **_subprocess_flags())
+        except Exception:
+            continue
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            vid = e.get('id')
+            url = e.get('url') or e.get('webpage_url') or (
+                f'https://www.youtube.com/watch?v={vid}' if vid else None)
+            if url:
+                entries.append({'url': url, 'title': e.get('title') or url})
+    return entries
+
+
+class _YtSearchWorker(QThread):
+    """Busca no YouTube Music (manual — só ao clicar/Enter), no mesmo estilo
+    da busca do Spotify: mostra resultados, clicar/dar Enter adiciona a URL
+    escolhida na caixa de colar."""
+    sig_result = pyqtSignal(int, list)
+    sig_error = pyqtSignal(int, str)
+
+    def __init__(self, query: str, req_id: int, parent=None):
+        super().__init__(parent)
+        self._query = query
+        self._req_id = req_id
+
+    def run(self) -> None:
+        try:
+            ytdlp_path = _ensure_ytdlp_binary()
+            if not ytdlp_path:
+                self.sig_error.emit(self._req_id, 'yt-dlp indisponível (sem internet?)')
+                return
+            proc = subprocess.run(
+                [str(ytdlp_path), '--flat-playlist', '--skip-download', '--dump-json',
+                 '--quiet', '--no-warnings', f'ytsearch8:{self._query}'],
+                capture_output=True, text=True, timeout=30, **_subprocess_flags())
+            results = []
+            for line in proc.stdout.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                vid = e.get('id')
+                url = e.get('url') or e.get('webpage_url') or (
+                    f'https://www.youtube.com/watch?v={vid}' if vid else None)
+                if not url:
+                    continue
+                results.append({
+                    'url': url, 'title': e.get('title') or url,
+                    'channel': e.get('channel') or e.get('uploader') or '',
+                })
+            self.sig_result.emit(self._req_id, results)
+        except Exception as exc:
+            self.sig_error.emit(self._req_id, _short_exc(exc))
+
+
+def _ytdlp_download_one(ytdlp_path: Path, url: str, output_dir: str, audio_format: str,
+                         ffmpeg_dir: str | None, on_progress, is_cancelled) -> tuple[bool, str, dict]:
+    """Baixa um vídeo via subprocess, repassando progresso ao vivo pra
+    on_progress(percentual). Retorna (sucesso, erro, {'filepath','thumbnail'})."""
+    out_tmpl = str(Path(output_dir) / '%(title)s.%(ext)s')
+    cmd = [
+        str(ytdlp_path),
+        '-f', 'bestaudio/best',
+        '-x', '--audio-format', audio_format, '--audio-quality', '0',
+        '--add-metadata', '--no-playlist',
+        '-o', out_tmpl,
+        # sem --quiet: essa flag também suprime a saída de --progress-template
+        # nesta versão do yt-dlp, não só a barra padrão — sem progress-template
+        # nenhuma linha de progresso chega, e o download parece "travado" até
+        # terminar. As linhas [youtube]/[download] que sobram (sem --quiet)
+        # são ignoradas pelo parser abaixo (só reage às linhas DJMIX_*).
+        '--newline', '--no-warnings',
+        '--progress-template',
+        'download:DJMIX_PROGRESS|%(progress.downloaded_bytes)s|'
+        '%(progress.total_bytes,progress.total_bytes_estimate)s',
+        # metadados finais via progress-template (tipo "postprocess"), não
+        # --print: --print sozinho suprime TODA a saída normal do yt-dlp
+        # nesta versão, inclusive as linhas de --progress-template "download"
+        # acima — dá a impressão de "sem progresso" até o download acabar.
+        # "postprocess" dispara uma vez por etapa de pós-processamento
+        # (extração de áudio, metadados, etc.); a última linha tem o caminho
+        # final correto (as anteriores ainda apontam pro arquivo intermediário).
+        '--progress-template',
+        'postprocess:DJMIX_POST|%(info.filepath)j|%(info.thumbnail)j',
+    ]
+    if ffmpeg_dir:
+        cmd += ['--ffmpeg-location', ffmpeg_dir]
+    cmd.append(url)
+
+    result = {'filepath': None, 'thumbnail': None}
+    try:
+        # stderr mesclado no mesmo stream que stdout: ler só um dos dois
+        # pipes enquanto o processo escreve bastante no outro (sem alguém
+        # drenando) pode enchê-lo e travar o processo filho esperando espaço
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 text=True, bufsize=1, **_subprocess_flags())
+    except Exception as exc:
+        return False, _short_exc(exc), result
+
+    recent_lines: list[str] = []  # últimas linhas (não-DJMIX) pra diagnóstico em caso de erro
+    try:
+        for line in proc.stdout:
+            if is_cancelled():
+                proc.terminate()
+                break
+            line = line.rstrip('\n')
+            if line.startswith('DJMIX_PROGRESS|'):
+                parts = line.split('|')
+                if len(parts) == 3:
+                    try:
+                        downloaded, total = int(parts[1]), int(parts[2])
+                        pct = int(downloaded * 100 / total) if total else 0
+                        on_progress(min(pct, 99))
+                    except ValueError:
+                        pass
+            elif line.startswith('DJMIX_POST|'):
+                # sobrescreve a cada etapa — a última ocorrência (fim do
+                # processo) é a que reflete o arquivo final de verdade.
+                # '|' não é um caractere válido em caminho no Windows, então
+                # dá pra usar como separador sem risco de colidir com o JSON.
+                try:
+                    _, fp_json, thumb_json = line.split('|', 2)
+                    result['filepath'] = json.loads(fp_json)
+                    result['thumbnail'] = json.loads(thumb_json)
+                except Exception:
+                    pass
+            elif line.strip():
+                recent_lines.append(line.strip())
+                del recent_lines[:-20]
+        proc.wait(timeout=30)
+    finally:
+        proc.stdout.close()
+
+    if is_cancelled():
+        return False, 'cancelado', result
+    if proc.returncode != 0:
+        err = recent_lines[-1] if recent_lines else f'yt-dlp saiu com código {proc.returncode}'
+        return False, err[:200], result
+    return True, '', result
+
+
 class _YtDlpWorker(QThread):
     """Baixa direto do YouTube/YouTube Music via yt-dlp, sem depender do Spotify.
-    Os metadados (título/artista/álbum/capa) vêm do próprio YouTube — o
-    postprocessor do yt-dlp usa 'uploader' como artista quando o vídeo não tem
-    um campo 'artist' próprio (comum em uploads de música)."""
+    Usa o binário standalone do yt-dlp (baixado/cacheado em ~/.djmixplayer/bin
+    — ver _ensure_ytdlp_binary) via subprocess, em vez do pacote Python: o
+    binário não depende de Python instalado no PC do usuário e sabe se
+    auto-atualizar sozinho (yt-dlp -U). Os metadados (título/artista/álbum/
+    capa) vêm do próprio YouTube."""
     MAX_ATTEMPTS = 3
     RETRY_DELAY_S = 3
 
@@ -355,47 +1119,23 @@ class _YtDlpWorker(QThread):
     def cancel(self) -> None:
         self._cancelled = True
 
+    def _is_cancelled(self) -> bool:
+        return self._cancelled
+
     def run(self) -> None:
-        try:
-            import yt_dlp
-        except ImportError:
+        _ensure_ffmpeg_on_path()
+        ytdlp_path = _ensure_ytdlp_binary()
+        if not ytdlp_path:
             self.sig_error.emit(
-                "O pacote 'yt-dlp' não está instalado.\n"
-                "Clique em “Atualizar componentes” para instalá-lo."
+                'Não foi possível obter o yt-dlp (sem conexão com a internet '
+                'na primeira vez que ele é necessário?). Tente novamente.'
             )
             return
 
         Path(self._output_dir).mkdir(parents=True, exist_ok=True)
 
         self.sig_status.emit('Obtendo lista de vídeos do YouTube...')
-        entries: list[dict] = []
-        try:
-            flat_opts = {'quiet': True, 'no_warnings': True,
-                         'extract_flat': 'in_playlist', 'skip_download': True}
-            with yt_dlp.YoutubeDL(flat_opts) as ydl:
-                for q in self._queries:
-                    if self._cancelled:
-                        return
-                    info = ydl.extract_info(q, download=False)
-                    if not info:
-                        continue
-                    if info.get('entries'):
-                        for e in info['entries']:
-                            if not e:
-                                continue
-                            vid = e.get('id')
-                            url = e.get('url') or e.get('webpage_url') or (
-                                f'https://www.youtube.com/watch?v={vid}' if vid else None)
-                            if url:
-                                entries.append({'url': url, 'title': e.get('title') or url})
-                    else:
-                        entries.append({
-                            'url': info.get('webpage_url') or q,
-                            'title': info.get('title') or q,
-                        })
-        except Exception as exc:
-            self.sig_error.emit(f'Falha ao obter informações do YouTube:\n{exc}')
-            return
+        entries = _ytdlp_resolve_entries(ytdlp_path, self._queries, self._is_cancelled)
 
         if self._cancelled:
             return
@@ -404,6 +1144,7 @@ class _YtDlpWorker(QThread):
             return
 
         self.sig_search_done.emit([e['title'] for e in entries])
+        ffmpeg_dir = _ffmpeg_dir()
 
         total = len(entries)
         ok = 0
@@ -412,64 +1153,35 @@ class _YtDlpWorker(QThread):
             if self._cancelled:
                 break
 
-            def hook(d, idx=i):
-                if d.get('status') == 'downloading':
-                    total_bytes = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
-                    downloaded = d.get('downloaded_bytes') or 0
-                    pct = int(downloaded * 100 / total_bytes) if total_bytes else 0
-                    self.sig_song_progress.emit(idx, min(pct, 99), 'Baixando')
-                elif d.get('status') == 'finished':
-                    self.sig_song_progress.emit(idx, 99, 'Convertendo')
-
-            _ff = _ffmpeg_location()
-            ydl_opts = {
-                'format': 'bestaudio/best',
-                'outtmpl': str(Path(self._output_dir) / '%(title)s.%(ext)s'),
-                'postprocessors': [
-                    {'key': 'FFmpegExtractAudio', 'preferredcodec': self._format, 'preferredquality': '0'},
-                    {'key': 'FFmpegMetadata'},
-                ],
-                'quiet': True,
-                'no_warnings': True,
-                'noprogress': True,
-                'noplaylist': True,
-                'progress_hooks': [hook],
-                **({'ffmpeg_location': _ff} if _ff else {}),
-            }
-
             success = False
-            last_exc: Exception | None = None
+            last_err = ''
+            result: dict = {}
             for attempt in range(1, self.MAX_ATTEMPTS + 1):
                 if self._cancelled:
                     break
                 if attempt > 1:
                     self.sig_song_progress.emit(i, 0, f'Tentativa {attempt}/{self.MAX_ATTEMPTS}')
                     time.sleep(self.RETRY_DELAY_S)
-                try:
-                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        info = ydl.extract_info(entry['url'], download=True)
-                    filepath = None
-                    reqs = (info or {}).get('requested_downloads') or []
-                    if reqs:
-                        filepath = reqs[0].get('filepath')
-                    thumb_url = (info or {}).get('thumbnail')
-                    if filepath and thumb_url and self._format == 'mp3':
-                        if not _embed_thumbnail_mp3(filepath, thumb_url):
-                            self.sig_song_progress.emit(i, 99, 'Sem capa (thumbnail indisponível)')
-                    elif filepath and self._format == 'mp3':
-                        self.sig_song_progress.emit(i, 99, 'Sem capa (vídeo sem thumbnail)')
-                    success = True
+                success, last_err, result = _ytdlp_download_one(
+                    ytdlp_path, entry['url'], self._output_dir, self._format,
+                    ffmpeg_dir, lambda pct, idx=i: self.sig_song_progress.emit(idx, pct, 'Baixando'),
+                    self._is_cancelled)
+                if success:
                     break
-                except Exception as exc:
-                    last_exc = exc
 
             if self._cancelled:
                 break
             if success:
+                filepath, thumb_url = result.get('filepath'), result.get('thumbnail')
+                if filepath and thumb_url and self._format == 'mp3':
+                    if not _embed_thumbnail_mp3(filepath, thumb_url):
+                        self.sig_song_progress.emit(i, 99, 'Sem capa (thumbnail indisponível)')
+                elif filepath and self._format == 'mp3':
+                    self.sig_song_progress.emit(i, 99, 'Sem capa (vídeo sem thumbnail)')
                 ok += 1
                 self.sig_song_progress.emit(i, 100, 'Done')
             else:
-                failed.append(f"{entry['title']} ({_short_exc(last_exc)})" if last_exc else entry['title'])
+                failed.append(f"{entry['title']} ({last_err})" if last_err else entry['title'])
                 self.sig_song_progress.emit(i, 100, 'Error')
             self.sig_overall.emit(i + 1, total)
 
@@ -496,8 +1208,107 @@ def default_download_folder(music_folder: str) -> str:
     return str(target)
 
 
+class _SpotifyApiKeysDialog(QDialog):
+    """Diálogo pra colar o Client ID/Secret de um app criado em
+    developer.spotify.com — usados só pra busca/metadados (fluxo Client
+    Credentials, sem login), evitando o rate limit do client_id
+    compartilhado do zotify/librespot."""
+
+    def __init__(self, colors: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('API do Spotify (busca/metadados)')
+        self.setModal(True)
+        C = colors
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(8)
+
+        hint = QLabel(
+            'Opcional, mas recomendado: dá uma cota de busca/metadados só sua, '
+            'em vez de compartilhada com todo mundo que usa o zotify (o que '
+            'costuma dar erro de rate limit).'
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color:{C['text_dim']};font-size:11px;")
+        root.addWidget(hint)
+
+        root.addWidget(QLabel('CLIENT ID'))
+        self._id_edit = QLineEdit()
+        self._id_edit.setFixedHeight(32)
+        root.addWidget(self._id_edit)
+
+        root.addWidget(QLabel('CLIENT SECRET'))
+        self._secret_edit = QLineEdit()
+        self._secret_edit.setFixedHeight(32)
+        self._secret_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        root.addWidget(self._secret_edit)
+
+        client_id, client_secret = _load_spotify_api_creds()
+        self._id_edit.setText(client_id)
+        self._secret_edit.setText(client_secret)
+
+        root.addWidget(QLabel('COMO CONSEGUIR O CLIENT ID E O CLIENT SECRET'))
+        howto = QPlainTextEdit(
+            '1. Acesse developer.spotify.com/dashboard e faça login com sua conta Spotify.\n'
+            '2. Clique em "Create app".\n'
+            '3. Preencha Nome e Descrição com qualquer texto.\n'
+            '4. Em "Redirect URI" (endereço de fallback), cole '
+            'http://127.0.0.1:8888/callback e clique em "Add".\n'
+            '5. Marque a caixinha "Web API" (as outras podem ficar desmarcadas).\n'
+            '6. Aceite os termos e clique em "Save".\n'
+            '7. Abra o app criado, clique em "Settings" — lá está o Client ID; em '
+            '"View client secret" aparece o Client Secret. Cole os dois acima.'
+        )
+        howto.setReadOnly(True)
+        # texto seleciona/copia normalmente mesmo somente-leitura — só não dá
+        # pra editar; deixa selecionar as URLs (ex. Redirect URI) e colar
+        howto.setFixedHeight(140)
+        howto.setStyleSheet(f"color:{C['text_dim']};font-size:11px;")
+        root.addWidget(howto)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        btn_clear = QPushButton('Remover')
+        btn_clear.clicked.connect(self._on_clear)
+        btn_cancel = QPushButton('Cancelar')
+        btn_cancel.clicked.connect(self.reject)
+        btn_save = QPushButton('Salvar')
+        btn_save.clicked.connect(self._on_save)
+        btn_row.addWidget(btn_clear)
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_save)
+        root.addLayout(btn_row)
+
+        self.setStyleSheet(f"""
+            QDialog{{background:{C['bg']};color:{C['text']};}}
+            QLabel{{color:{C['text']};font-size:12px;}}
+            QLineEdit, QPlainTextEdit{{
+                background:{C['panel']};color:{C['text']};
+                border:1px solid {C['border2']};border-radius:5px;padding:5px 8px;
+            }}
+            QPushButton{{
+                background:{C['panel2']};color:{C['text']};
+                border:1px solid {C['border2']};border-radius:5px;
+                font-size:12px;padding:5px 16px;
+            }}
+            QPushButton:hover{{background:{C['hover']};border-color:{C['accent_lt']};}}
+        """)
+        self.setMinimumWidth(420)
+
+    def _on_save(self) -> None:
+        _save_spotify_api_creds(self._id_edit.text(), self._secret_edit.text())
+        self.accept()
+
+    def _on_clear(self) -> None:
+        _save_spotify_api_creds('', '')
+        self._id_edit.clear()
+        self._secret_edit.clear()
+        self.accept()
+
+
 class SpotifyDownloadDialog(QDialog):
-    """Diálogo para baixar músicas/playlists do Spotify (áudio + metadados via spotdl)."""
+    """Diálogo para baixar músicas/playlists do Spotify (via zotify) ou do YouTube (via yt-dlp)."""
 
     def __init__(self, default_folder: str = '', colors: dict | None = None, parent=None):
         super().__init__(parent)
@@ -513,14 +1324,21 @@ class SpotifyDownloadDialog(QDialog):
             | Qt.WindowType.WindowMaximizeButtonHint
             | Qt.WindowType.WindowCloseButtonHint
         )
-        self._worker: _DownloadWorker | _YtDlpWorker | None = None
+        self._worker: _ZotifyDownloadWorker | _YtDlpWorker | None = None
+        self._active_url_edit: QPlainTextEdit | None = None  # aba que disparou o download em curso
         self._song_names: list[str] = []
         self._song_last_msg: dict[int, str] = {}
-        self._version_worker: _VersionCheckWorker | None = None
-        self._update_worker: _UpdateWorker | None = None
+        self._silent_login_worker: _ZotifySilentLoginWorker | None = None
+        self._login_worker: _ZotifyLoginWorker | None = None
+        self._sp_search_worker: _SpotifySearchWorker | None = None
+        self._sp_search_workers_alive: set = set()  # mantém threads em voo vivas até terminarem
+        self._sp_search_req_id = 0
+        self._yt_search_worker: _YtSearchWorker | None = None
+        self._yt_search_workers_alive: set = set()
+        self._yt_search_req_id = 0
+        self._logged_in = False
         self._folder = default_download_folder(default_folder)
         self._C = dict(colors) if colors else dict(_FALLBACK_COLORS)
-        self._pending_spotify: list[str] = []
         self._ok_total = 0
         self._failed_total: list[str] = []
 
@@ -532,27 +1350,10 @@ class SpotifyDownloadDialog(QDialog):
         title.setObjectName('title')
         root.addWidget(title)
 
-        hint = QLabel(
-            'Cole URLs do YouTube, YouTube Music ou Spotify — uma por linha. '
-            'A fonte é detectada automaticamente.'
-        )
-        hint.setWordWrap(True)
-        hint.setObjectName('hint')
-        root.addWidget(hint)
-
-        self._url_edit = QPlainTextEdit()
-        self._url_edit.setPlaceholderText(
-            'https://music.youtube.com/watch?v=...\n'
-            'https://www.youtube.com/watch?v=...\n'
-            'https://open.spotify.com/track/...'
-        )
-        self._url_edit.setFixedHeight(90)
-        root.addWidget(self._url_edit)
-
-        self._invalid_lbl = QLabel('')
-        self._invalid_lbl.setWordWrap(True)
-        self._invalid_lbl.setObjectName('hint')
-        root.addWidget(self._invalid_lbl)
+        self._tabs = QTabWidget()
+        self._tabs.addTab(self._build_spotify_tab(), 'SPOTIFY')
+        self._tabs.addTab(self._build_youtube_tab(), 'YOUTUBE MUSIC')
+        root.addWidget(self._tabs)
 
         lbl_folder = QLabel('PASTA DE DESTINO')
         lbl_folder.setObjectName('section')
@@ -568,29 +1369,6 @@ class SpotifyDownloadDialog(QDialog):
         folder_row.addWidget(self._folder_edit, 1)
         folder_row.addWidget(btn_browse)
         root.addLayout(folder_row)
-
-        # ── versões instaladas / atualização ─────────────────────────────
-        ver_row = QHBoxLayout()
-        self._ver_lbl = QLabel('Verificando versões instaladas...')
-        self._ver_lbl.setObjectName('hint')
-        self._btn_update = QPushButton('Atualizar componentes')
-        self._btn_update.setObjectName('updateBtn')
-        self._btn_update.setFixedHeight(30)
-        self._btn_update.setToolTip(
-            'Atualiza o spotdl e o yt-dlp (necessário reiniciar o app após atualizar,\n'
-            'já que o YouTube muda com frequência e quebra versões antigas).'
-        )
-        self._btn_update.clicked.connect(self._do_update)
-        ver_row.addWidget(self._ver_lbl, 1)
-        ver_row.addWidget(self._btn_update)
-        root.addLayout(ver_row)
-
-        root.addSpacing(2)
-
-        self._btn_download = QPushButton('BAIXAR')
-        self._btn_download.setFixedHeight(38)
-        self._btn_download.clicked.connect(self._start_download)
-        root.addWidget(self._btn_download)
 
         self._status_lbl = QLabel('')
         self._status_lbl.setWordWrap(True)
@@ -637,13 +1415,136 @@ class SpotifyDownloadDialog(QDialog):
         root.addLayout(btn_row)
 
         self.apply_colors(self._C)
-        self._check_versions()
+        self._check_zotify_login()
 
         # O layout tem uma altura mínima real (soma de todos os campos de
         # altura fixa + espaçamentos). Declarar um mínimo menor do que isso
         # deixava a janela ser encolhida além do que o conteúdo suporta,
         # forçando os campos a se sobreporem uns aos outros.
         self.setMinimumSize(520, max(560, self.minimumSizeHint().height()))
+
+    # ── aba Spotify ──────────────────────────────────────────────────────────
+    def _build_spotify_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(0, 10, 0, 0)
+        lay.setSpacing(10)
+
+        # ── login no Spotify ──────────────────────────────────────────────
+        login_row = QHBoxLayout()
+        login_row.setSpacing(8)
+        self._login_status_lbl = QLabel('Verificando login no Spotify...')
+        self._login_status_lbl.setWordWrap(True)
+        self._login_status_lbl.setObjectName('hint')
+        self._btn_login = QPushButton('Entrar com Spotify')
+        self._btn_login.setFixedHeight(30)
+        self._btn_login.clicked.connect(self._on_login_clicked)
+        self._btn_api_keys = QPushButton('🔑 API')
+        self._btn_api_keys.setFixedHeight(30)
+        self._btn_api_keys.setToolTip(
+            'Configurar Client ID/Secret próprios (developer.spotify.com) pra\n'
+            'busca/metadados — evita o rate limit do client_id compartilhado.')
+        self._btn_api_keys.clicked.connect(self._on_api_keys_clicked)
+        login_row.addWidget(self._login_status_lbl, 1)
+        login_row.addWidget(self._btn_api_keys)
+        login_row.addWidget(self._btn_login)
+        lay.addLayout(login_row)
+
+        # ── busca no Spotify (manual — só busca ao clicar/Enter, não a cada
+        # tecla, pra não gastar cota da API à toa) ─────────────────────────
+        self._sp_search_edit = QLineEdit()
+        self._sp_search_edit.setPlaceholderText('Buscar música no Spotify (mín. 2 letras)...')
+        self._sp_search_edit.setFixedHeight(34)
+        self._sp_search_edit.returnPressed.connect(self._do_sp_search)
+        self._sp_search_edit.installEventFilter(self)
+        self._btn_sp_search = QPushButton('Buscar')
+        self._btn_sp_search.setFixedHeight(34)
+        self._btn_sp_search.clicked.connect(self._do_sp_search)
+        sp_search_row = QHBoxLayout()
+        sp_search_row.setSpacing(6)
+        sp_search_row.addWidget(self._sp_search_edit, 1)
+        sp_search_row.addWidget(self._btn_sp_search)
+        lay.addLayout(sp_search_row)
+
+        self._sp_results_list = QListWidget()
+        self._sp_results_list.setFixedHeight(96)
+        self._sp_results_list.setVisible(False)
+        self._sp_results_list.itemActivated.connect(self._on_sp_result_activated)
+        self._sp_results_list.itemDoubleClicked.connect(self._on_sp_result_activated)
+        lay.addWidget(self._sp_results_list)
+
+        self._sp_url_edit = QPlainTextEdit()
+        self._sp_url_edit.setPlaceholderText(
+            'https://open.spotify.com/track/...\n'
+            'https://open.spotify.com/album/...\n'
+            'https://open.spotify.com/playlist/...'
+        )
+        self._sp_url_edit.setFixedHeight(90)
+        lay.addWidget(self._sp_url_edit)
+
+        lbl_quality = QLabel('QUALIDADE')
+        lbl_quality.setObjectName('section')
+        lay.addWidget(lbl_quality)
+        self._quality_combo = QComboBox()
+        self._quality_combo.setFixedHeight(32)
+        self._quality_combo.addItem('Automática (recomendada)', 'auto')
+        self._quality_combo.addItem('Alta — 320kbps (requer conta Premium)', 'very_high')
+        self._quality_combo.addItem('Normal — 160kbps (Free ou Premium)', 'high')
+        self._quality_combo.addItem('Baixa — 96kbps', 'normal')
+        lay.addWidget(self._quality_combo)
+
+        lay.addSpacing(2)
+        self._btn_sp_download = QPushButton('BAIXAR')
+        self._btn_sp_download.setFixedHeight(38)
+        self._btn_sp_download.clicked.connect(self._start_spotify_download)
+        lay.addWidget(self._btn_sp_download)
+        lay.addStretch()
+        return tab
+
+    # ── aba YouTube Music ────────────────────────────────────────────────────
+    def _build_youtube_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(0, 10, 0, 0)
+        lay.setSpacing(10)
+
+        self._yt_search_edit = QLineEdit()
+        self._yt_search_edit.setPlaceholderText('Buscar música no YouTube (mín. 2 letras)...')
+        self._yt_search_edit.setFixedHeight(34)
+        self._yt_search_edit.returnPressed.connect(self._do_yt_search)
+        self._yt_search_edit.installEventFilter(self)
+        self._btn_yt_search = QPushButton('Buscar')
+        self._btn_yt_search.setFixedHeight(34)
+        self._btn_yt_search.clicked.connect(self._do_yt_search)
+        yt_search_row = QHBoxLayout()
+        yt_search_row.setSpacing(6)
+        yt_search_row.addWidget(self._yt_search_edit, 1)
+        yt_search_row.addWidget(self._btn_yt_search)
+        lay.addLayout(yt_search_row)
+
+        self._yt_results_list = QListWidget()
+        self._yt_results_list.setFixedHeight(96)
+        self._yt_results_list.setVisible(False)
+        self._yt_results_list.itemActivated.connect(self._on_yt_result_activated)
+        self._yt_results_list.itemDoubleClicked.connect(self._on_yt_result_activated)
+        lay.addWidget(self._yt_results_list)
+
+        self._yt_url_edit = QPlainTextEdit()
+        self._yt_url_edit.setPlaceholderText(
+            'https://music.youtube.com/watch?v=...\n'
+            'https://www.youtube.com/watch?v=...\n'
+            'ou o nome da música — uma por linha'
+        )
+        self._yt_url_edit.setFixedHeight(90)
+        lay.addWidget(self._yt_url_edit)
+
+        lay.addSpacing(2)
+        self._btn_yt_download = QPushButton('BAIXAR')
+        self._btn_yt_download.setFixedHeight(38)
+        self._btn_yt_download.clicked.connect(self._start_youtube_download)
+        lay.addWidget(self._btn_yt_download)
+        lay.addStretch()
+        return tab
 
     # ── tema ───────────────────────────────────────────────────────────────
     @staticmethod
@@ -663,10 +1564,6 @@ class SpotifyDownloadDialog(QDialog):
             ('#fdf0dc', '#fae6c2', '#cc9933', '#8a5a00') if light else
             ('#2a1e08', '#352510', '#664d00', '#ffaa22')
         )
-        upd_bg, upd_hover, upd_border, upd_fg = (
-            ('#efe3fb', '#e6d2f8', '#4d1a66', '#7a3fc4') if light else
-            ('#1e0d2a', '#281035', '#4d1a66', '#aa66ff')
-        )
         self.setStyleSheet(f"""
             QDialog{{background:{C['bg']};color:{C['text']};}}
             QLabel{{color:{C['text']};font-size:13px;}}
@@ -678,6 +1575,15 @@ class SpotifyDownloadDialog(QDialog):
                 border:1px solid {C['border2']};border-radius:5px;padding:5px 8px;
             }}
             QLineEdit:read-only{{color:{C['text_dim']};}}
+            QComboBox{{
+                background:{C['panel']};color:{C['text']};
+                border:1px solid {C['border2']};border-radius:5px;padding:4px 8px;
+            }}
+            QComboBox::drop-down{{border:none;}}
+            QComboBox QAbstractItemView{{
+                background:{C['panel2']};color:{C['text']};
+                selection-background-color:{C['sel']};
+            }}
             QListWidget{{
                 background:{C['panel']};color:{C['text']};
                 border:1px solid {C['border2']};border-radius:5px;
@@ -709,20 +1615,33 @@ class SpotifyDownloadDialog(QDialog):
             QPushButton#cancelBtn{{background:{cancel_bg};color:{cancel_fg};border-color:{cancel_border};}}
             QPushButton#cancelBtn:hover{{background:{cancel_hover};border-color:{cancel_fg};}}
             QPushButton#cancelBtn:disabled{{background:{C['panel2']};color:{C['text_dim']};border-color:{C['border2']};}}
-            QPushButton#updateBtn{{background:{upd_bg};color:{upd_fg};border-color:{upd_border};font-weight:bold;}}
-            QPushButton#updateBtn:hover{{background:{upd_hover};border-color:{upd_fg};}}
-            QPushButton#updateBtn:disabled{{background:{C['panel2']};color:{C['text_dim']};border-color:{C['border2']};}}
             QMenu{{background:{C['panel2']};color:{C['text']};border:1px solid {C['border2']};}}
             QMenu::item{{padding:5px 18px;border-radius:3px;}}
             QMenu::item:selected{{background:{C['sel']};color:#ffffff;}}
             QMenu::item:disabled{{color:{C['text_dim']};}}
+            QTabWidget::pane{{border:1px solid {C['border2']};border-radius:5px;top:-1px;}}
+            QTabBar::tab{{
+                background:{C['panel2']};color:{C['text_dim']};
+                border:1px solid {C['border2']};border-bottom:none;
+                border-top-left-radius:5px;border-top-right-radius:5px;
+                padding:7px 16px;font-size:12px;font-weight:bold;letter-spacing:1px;
+            }}
+            QTabBar::tab:hover{{color:{C['text']};}}
+            /* :first = aba Spotify (verde), :last = aba YouTube (vermelho) —
+               só funciona porque são exatamente 2 abas, nessa ordem */
+            QTabBar::tab:first{{color:#1DB954;}}
+            QTabBar::tab:first:selected{{background:#1DB954;color:#ffffff;}}
+            QTabBar::tab:last{{color:#e6231a;}}
+            QTabBar::tab:last:selected{{background:#e6231a;color:#ffffff;}}
         """)
-        self._btn_download.setStyleSheet(f"""
+        self._btn_sp_download.setStyleSheet(f"""
             QPushButton{{background:{C['accent']};color:#ffffff;
                 border:none;border-radius:5px;font-size:13px;font-weight:bold;}}
             QPushButton:hover{{background:{C['accent_lt']};}}
             QPushButton:disabled{{background:{C['panel2']};color:{C['text_dim']};}}
         """)
+        self._btn_yt_download.setStyleSheet(self._btn_sp_download.styleSheet())
+        self._refresh_login_status()
 
         # Reaplicar QSS num diálogo já visível (ao reabrir depois de trocar de
         # tema) não força sozinho um recálculo de layout em todos os filhos —
@@ -739,79 +1658,204 @@ class SpotifyDownloadDialog(QDialog):
         self.updateGeometry()
         self.update()
 
-    # ── versões ────────────────────────────────────────────────────────────
-    def _check_versions(self) -> None:
-        self._version_worker = _VersionCheckWorker(self)
-        self._version_worker.sig_result.connect(self._on_versions_checked)
-        self._version_worker.start()
+    # ── client_id/secret próprios (busca/metadados) ──────────────────────
+    def _on_api_keys_clicked(self) -> None:
+        dlg = _SpotifyApiKeysDialog(self._C, parent=self)
+        dlg.exec()
 
-    def _on_versions_checked(self, spotdl_ver, spotdl_latest, ytdlp_ver, ytdlp_latest):
-        if not spotdl_ver:
-            self._ver_lbl.setText('spotdl não instalado — clique em "Atualizar componentes".')
-            self._ver_lbl.setStyleSheet('color:#cc6633;font-size:11px;font-weight:bold;')
-            return
+    # ── login no Spotify ──────────────────────────────────────────────────
+    def _check_zotify_login(self) -> None:
+        self._silent_login_worker = _ZotifySilentLoginWorker(self)
+        self._silent_login_worker.sig_done.connect(self._on_silent_login_done)
+        self._silent_login_worker.start()
 
-        versions_txt = f'spotdl {spotdl_ver} · yt-dlp {ytdlp_ver or "?"}'
-        spotdl_outdated = _is_outdated(spotdl_ver, spotdl_latest)
-        ytdlp_outdated = _is_outdated(ytdlp_ver, ytdlp_latest)
-        # só sabemos dizer "atualizado" se de fato conseguimos consultar o PyPI de
-        # cada um — sem isso, não dá pra afirmar nem que está em dia nem que não está
-        checked_spotdl = bool(spotdl_latest)
-        checked_ytdlp = bool(ytdlp_latest) or not ytdlp_ver
+    def _on_silent_login_done(self, ok: bool, name: str) -> None:
+        self._logged_in = ok
+        self._refresh_login_status(name)
 
-        if spotdl_outdated or ytdlp_outdated:
-            bits = []
-            if spotdl_outdated:
-                bits.append(f'spotdl {spotdl_ver} → {spotdl_latest}')
-            if ytdlp_outdated:
-                bits.append(f'yt-dlp {ytdlp_ver} → {ytdlp_latest}')
-            self._ver_lbl.setText('Atualização disponível: ' + ', '.join(bits))
-            self._ver_lbl.setStyleSheet('color:#cc9933;font-size:11px;font-weight:bold;')
-        elif checked_spotdl and checked_ytdlp:
-            self._ver_lbl.setText(f'✔ Tudo atualizado  ({versions_txt})')
-            self._ver_lbl.setStyleSheet(f"color:{self._C['text_dim']};font-size:11px;")
+    def _refresh_login_status(self, name: str = '') -> None:
+        if self._logged_in:
+            who = f' como {name}' if name else ''
+            self._login_status_lbl.setText(f'✔ Conectado ao Spotify{who}.')
+            self._login_status_lbl.setStyleSheet(
+                f"color:{self._C['accent_lt']};font-size:11px;font-weight:bold;")
+            self._btn_login.setText('Trocar de conta')
         else:
-            self._ver_lbl.setText(f'Não foi possível verificar atualizações  ({versions_txt})')
-            self._ver_lbl.setStyleSheet(f"color:{self._C['text_dim']};font-size:11px;")
+            self._login_status_lbl.setText(
+                'Não conectado ao Spotify — clique em "Entrar com Spotify" '
+                'para baixar músicas do Spotify.')
+            self._login_status_lbl.setStyleSheet(f"color:{self._C['text_dim']};font-size:11px;")
+            self._btn_login.setText('Entrar com Spotify')
 
-    def _do_update(self) -> None:
-        self._btn_update.setEnabled(False)
-        self._ver_lbl.setText('Atualizando spotdl e yt-dlp...')
-        self._update_worker = _UpdateWorker(self)
-        self._update_worker.sig_done.connect(self._on_update_done)
-        self._update_worker.start()
+    def _on_login_clicked(self) -> None:
+        if self._logged_in:
+            _zotify_logout()
+            self._logged_in = False
+        self._btn_login.setEnabled(False)
+        self._login_status_lbl.setText('Abrindo o navegador para login no Spotify...')
+        self._login_status_lbl.setStyleSheet(f"color:{self._C['text_dim']};font-size:11px;")
+        self._login_worker = _ZotifyLoginWorker(self)
+        self._login_worker.sig_auth_url.connect(self._on_login_auth_url)
+        self._login_worker.sig_done.connect(self._on_login_done)
+        self._login_worker.start()
 
-    def _on_update_done(self, ok: bool, log: str) -> None:
-        self._btn_update.setEnabled(True)
+    def _on_login_auth_url(self, url: str) -> None:
+        self._login_status_lbl.setText(
+            'Autorize o DJ Mix Player no navegador que abriu. Se não abriu '
+            f'sozinho, copie o link: {url}')
+        try:
+            QDesktopServices.openUrl(QUrl(url))
+        except Exception:
+            pass
+
+    def _on_login_done(self, ok: bool, err: str, name: str) -> None:
+        self._btn_login.setEnabled(True)
+        self._logged_in = ok
         if ok:
-            self._ver_lbl.setText('Atualizado — reiniciando...')
-            self._ver_lbl.setStyleSheet(f"color:{self._C['accent_lt']};font-size:11px;font-weight:bold;")
-            resp = QMessageBox.question(
-                self, 'Atualizar componentes',
-                'spotdl e yt-dlp atualizados com sucesso.\nDeseja reiniciar o programa agora?',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
-            )
-            if resp == QMessageBox.StandardButton.Yes:
-                self._restart_app()
-            else:
-                self._ver_lbl.setText('Atualizado — reinicie o programa para usar a nova versão.')
+            self._refresh_login_status(name)
         else:
-            QMessageBox.warning(
-                self, 'Atualizar componentes',
-                f'Não foi possível atualizar automaticamente:\n\n{log}'
-            )
-            self._check_versions()
+            self._login_status_lbl.setText(
+                f'Falha no login: {err}' if err else 'Login cancelado ou não concluído.')
+            self._login_status_lbl.setStyleSheet('color:#cc6633;font-size:11px;')
+
+    # ── busca no Spotify ───────────────────────────────────────────────────
+    def eventFilter(self, obj, event):
+        if event.type() == event.Type.KeyPress and event.key() == Qt.Key.Key_Down:
+            if (obj is self._sp_search_edit and self._sp_results_list.isVisible()
+                    and self._sp_results_list.count()):
+                self._sp_results_list.setFocus()
+                self._sp_results_list.setCurrentRow(0)
+                return True
+            if (obj is self._yt_search_edit and self._yt_results_list.isVisible()
+                    and self._yt_results_list.count()):
+                self._yt_results_list.setFocus()
+                self._yt_results_list.setCurrentRow(0)
+                return True
+        return super().eventFilter(obj, event)
+
+    def _do_sp_search(self) -> None:
+        term = self._sp_search_edit.text().strip()
+        self._sp_results_list.clear()
+        self._sp_results_list.setVisible(True)
+        if len(term) < 2:
+            item = QListWidgetItem('Digite ao menos 2 letras.')
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self._sp_results_list.addItem(item)
+            return
+        if not self._logged_in:
+            item = QListWidgetItem('Faça login no Spotify (botão acima) para buscar.')
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self._sp_results_list.addItem(item)
+            return
+        self._sp_search_req_id += 1
+        worker = _SpotifySearchWorker(term, self._sp_search_req_id, self)
+        worker.sig_result.connect(self._on_sp_search_result)
+        worker.sig_error.connect(self._on_sp_search_error)
+        # digitar rápido dispara várias buscas em sequência — a antiga pode
+        # ainda estar em voo (rede) quando a próxima começa; sem manter uma
+        # referência Python viva pra cada uma até terminar, o GC destrói o
+        # QThread com a thread OS ainda rodando ("QThread: Destroyed while
+        # thread is still running")
+        self._sp_search_workers_alive.add(worker)
+        worker.finished.connect(lambda w=worker: self._sp_search_workers_alive.discard(w))
+        self._sp_search_worker = worker
+        worker.start()
+
+    def _on_sp_search_result(self, req_id: int, results: list) -> None:
+        if req_id != self._sp_search_req_id:
+            return   # resposta de uma busca já superada por uma mais recente
+        self._sp_results_list.clear()
+        if not results:
+            item = QListWidgetItem('Nenhum resultado.')
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self._sp_results_list.addItem(item)
+            return
+        for r in results:
+            item = QListWidgetItem(f"{r['name']} — {r['artists']}")
+            item.setData(Qt.ItemDataRole.UserRole, r['id'])
+            self._sp_results_list.addItem(item)
+
+    def _on_sp_search_error(self, req_id: int, msg: str) -> None:
+        if req_id != self._sp_search_req_id:
+            return
+        self._sp_results_list.clear()
+        item = QListWidgetItem(f'Erro na busca: {msg}')
+        item.setFlags(Qt.ItemFlag.NoItemFlags)
+        self._sp_results_list.addItem(item)
+
+    def _on_sp_result_activated(self, item: QListWidgetItem | None) -> None:
+        # itemActivated/itemDoubleClicked passam item=None quando o duplo
+        # clique cai numa área vazia da lista (abaixo do último resultado)
+        if item is None:
+            return
+        track_id = item.data(Qt.ItemDataRole.UserRole)
+        if not track_id:
+            return
+        self._append_url(self._sp_url_edit, f'https://open.spotify.com/track/{track_id}')
+        self._sp_search_edit.clear()
+        self._sp_results_list.clear()
+        self._sp_results_list.setVisible(False)
+        self._sp_search_edit.setFocus()
+
+    # ── busca no YouTube Music (mesmo padrão da busca do Spotify) ──────────
+    def _do_yt_search(self) -> None:
+        term = self._yt_search_edit.text().strip()
+        self._yt_results_list.clear()
+        self._yt_results_list.setVisible(True)
+        if len(term) < 2:
+            item = QListWidgetItem('Digite ao menos 2 letras.')
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self._yt_results_list.addItem(item)
+            return
+        self._yt_search_req_id += 1
+        worker = _YtSearchWorker(term, self._yt_search_req_id, self)
+        worker.sig_result.connect(self._on_yt_search_result)
+        worker.sig_error.connect(self._on_yt_search_error)
+        self._yt_search_workers_alive.add(worker)
+        worker.finished.connect(lambda w=worker: self._yt_search_workers_alive.discard(w))
+        self._yt_search_worker = worker
+        worker.start()
+
+    def _on_yt_search_result(self, req_id: int, results: list) -> None:
+        if req_id != self._yt_search_req_id:
+            return
+        self._yt_results_list.clear()
+        if not results:
+            item = QListWidgetItem('Nenhum resultado.')
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self._yt_results_list.addItem(item)
+            return
+        for r in results:
+            label = f"{r['title']} — {r['channel']}" if r['channel'] else r['title']
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, r['url'])
+            self._yt_results_list.addItem(item)
+
+    def _on_yt_search_error(self, req_id: int, msg: str) -> None:
+        if req_id != self._yt_search_req_id:
+            return
+        self._yt_results_list.clear()
+        item = QListWidgetItem(f'Erro na busca: {msg}')
+        item.setFlags(Qt.ItemFlag.NoItemFlags)
+        self._yt_results_list.addItem(item)
+
+    def _on_yt_result_activated(self, item: QListWidgetItem | None) -> None:
+        if item is None:
+            return
+        url = item.data(Qt.ItemDataRole.UserRole)
+        if not url:
+            return
+        self._append_url(self._yt_url_edit, url)
+        self._yt_search_edit.clear()
+        self._yt_results_list.clear()
+        self._yt_results_list.setVisible(False)
+        self._yt_search_edit.setFocus()
 
     @staticmethod
-    def _restart_app() -> None:
-        import subprocess
-        from PyQt6.QtWidgets import QApplication
-        flags = {}
-        if sys.platform == 'win32':
-            flags['creationflags'] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-        subprocess.Popen([sys.executable] + sys.argv, **flags)
-        QApplication.instance().quit()
+    def _append_url(url_edit: QPlainTextEdit, url: str) -> None:
+        current = url_edit.toPlainText()
+        sep = '\n' if current.strip() else ''
+        url_edit.setPlainText(current + sep + url)
 
     # ── pasta ──────────────────────────────────────────────────────────────
     def set_default_folder(self, music_folder: str) -> None:
@@ -826,94 +1870,65 @@ class SpotifyDownloadDialog(QDialog):
             self._folder = folder
             self._folder_edit.setText(folder)
 
-    # ── classificação de URLs ───────────────────────────────────────────────
-    @staticmethod
-    def _classify(queries: list[str]) -> tuple[list[str], list[str], list[str]]:
-        """Separa queries em (spotify, youtube, inválidas).
-        Spotify: contém open.spotify.com
-        YouTube: contém youtube.com, youtu.be ou music.youtube.com
-        Inválidas: URLs de outros domínios (não spotify/youtube)"""
-        spotify, youtube, invalid = [], [], []
-        for q in queries:
-            low = q.lower()
-            if 'open.spotify.com' in low:
-                spotify.append(q)
-            elif any(d in low for d in ('youtube.com', 'youtu.be', 'music.youtube.com')):
-                youtube.append(q)
-            elif low.startswith('http://') or low.startswith('https://'):
-                invalid.append(q)
-            else:
-                youtube.append(q)  # texto livre → busca no YouTube Music
-        return spotify, youtube, invalid
-
-    def _set_source_controls_enabled(self, enabled: bool) -> None:
-        self._url_edit.setEnabled(enabled)
-
     # ── log ────────────────────────────────────────────────────────────────
     def _log(self, msg: str) -> None:
         from datetime import datetime
         self._log_edit.appendPlainText(f'[{datetime.now():%H:%M:%S}] {msg}')
 
     # ── download ───────────────────────────────────────────────────────────
-    def _start_download(self) -> None:
-        raw = self._url_edit.toPlainText().strip()
-        if not raw:
-            QMessageBox.warning(self, 'Baixar Música', 'Cole ao menos uma URL ou busca.')
-            return
-        all_queries = [line.strip() for line in raw.splitlines() if line.strip()]
-        spotify_q, yt_q, invalid_q = self._classify(all_queries)
-
-        if invalid_q:
-            self._invalid_lbl.setText(
-                '⚠ URL(s) não reconhecida(s) (não é YouTube nem Spotify) — ignorada(s):\n'
-                + '\n'.join(f'  • {u}' for u in invalid_q)
-            )
-            self._invalid_lbl.setStyleSheet('color:#cc6633;font-size:11px;')
-        else:
-            self._invalid_lbl.setText('')
-
-        valid_total = len(spotify_q) + len(yt_q)
-        if not valid_total:
-            QMessageBox.warning(self, 'Baixar Música',
-                                'Nenhuma URL válida do YouTube ou Spotify encontrada.')
-            return
-
+    def _reset_progress_ui(self) -> None:
         self._song_list.clear()
         self._log_edit.clear()
         self._song_last_msg = {}
         self._ok_total = 0
         self._failed_total = []
-        self._pending_spotify = spotify_q
         self._status_lbl.setText('')
         self._overall_bar.setRange(0, 1)
         self._overall_bar.setValue(0)
         self._overall_lbl.setText('')
-        self._btn_download.setEnabled(False)
+        self._btn_sp_download.setEnabled(False)
+        self._btn_yt_download.setEnabled(False)
         self._btn_cancel.setEnabled(True)
-        self._set_source_controls_enabled(False)
+        self._tabs.setEnabled(False)
 
-        if yt_q:
-            self._log(f'Iniciando YouTube Music: {len(yt_q)} link(s)/busca(s).')
-            self._launch_worker(_YtDlpWorker, yt_q)
-        else:
-            self._launch_spotify()
+    def _start_spotify_download(self) -> None:
+        raw = self._sp_url_edit.toPlainText().strip()
+        if not raw:
+            QMessageBox.warning(self, 'Baixar Música', 'Cole ao menos um link do Spotify ou use a busca.')
+            return
+        if not self._logged_in:
+            QMessageBox.warning(
+                self, 'Baixar Música',
+                'Faça login no Spotify (botão "Entrar com Spotify" acima) antes de baixar.')
+            return
+        queries = [line.strip() for line in raw.splitlines() if line.strip()]
+        self._reset_progress_ui()
+        self._active_url_edit = self._sp_url_edit
+        self._log(f'Iniciando Spotify: {len(queries)} link(s).')
+        quality = self._quality_combo.currentData() or 'auto'
+        self._launch_worker(_ZotifyDownloadWorker(queries, self._folder, quality=quality, parent=self))
 
-    def _launch_worker(self, cls, queries: list[str]) -> None:
-        self._worker = cls(queries, self._folder, parent=self)
-        self._worker.sig_status.connect(self._status_lbl.setText)
-        self._worker.sig_status.connect(self._log)
-        self._worker.sig_search_done.connect(self._on_search_done)
-        self._worker.sig_song_progress.connect(self._on_song_progress)
-        self._worker.sig_overall.connect(self._on_overall_progress)
-        self._worker.sig_error.connect(self._on_error)
-        self._worker.sig_finished.connect(self._on_finished)
-        self._worker.start()
+    def _start_youtube_download(self) -> None:
+        raw = self._yt_url_edit.toPlainText().strip()
+        if not raw:
+            QMessageBox.warning(self, 'Baixar Música', 'Cole ao menos um link do YouTube ou use a busca.')
+            return
+        queries = [line.strip() for line in raw.splitlines() if line.strip()]
+        self._reset_progress_ui()
+        self._active_url_edit = self._yt_url_edit
+        self._log(f'Iniciando YouTube Music: {len(queries)} link(s)/busca(s).')
+        self._launch_worker(_YtDlpWorker(queries, self._folder, parent=self))
 
-    def _launch_spotify(self) -> None:
-        q = self._pending_spotify
-        self._pending_spotify = []
-        self._log(f'Iniciando Spotify: {len(q)} link(s).')
-        self._launch_worker(_DownloadWorker, q)
+    def _launch_worker(self, worker: '_ZotifyDownloadWorker | _YtDlpWorker') -> None:
+        self._worker = worker
+        worker.sig_status.connect(self._status_lbl.setText)
+        worker.sig_status.connect(self._log)
+        worker.sig_search_done.connect(self._on_search_done)
+        worker.sig_song_progress.connect(self._on_song_progress)
+        worker.sig_overall.connect(self._on_overall_progress)
+        worker.sig_error.connect(self._on_error)
+        worker.sig_finished.connect(self._on_finished)
+        worker.start()
 
     def _cancel_download(self) -> None:
         if self._worker:
@@ -949,10 +1964,14 @@ class SpotifyDownloadDialog(QDialog):
         self._overall_bar.setValue(done)
         self._overall_lbl.setText(f'{done} de {total}')
 
-    def _on_error(self, message: str) -> None:
-        self._btn_download.setEnabled(True)
+    def _reenable_controls(self) -> None:
+        self._btn_sp_download.setEnabled(True)
+        self._btn_yt_download.setEnabled(True)
         self._btn_cancel.setEnabled(False)
-        self._set_source_controls_enabled(True)
+        self._tabs.setEnabled(True)
+
+    def _on_error(self, message: str) -> None:
+        self._reenable_controls()
         self._status_lbl.setText('Erro — veja o LOG para detalhes.')
         self._log(f'ERRO: {message}')
         QMessageBox.warning(self, 'Baixar Música', message.splitlines()[0][:200])
@@ -960,16 +1979,7 @@ class SpotifyDownloadDialog(QDialog):
     def _on_finished(self, ok_count: int, failed: list[str]) -> None:
         self._ok_total += ok_count
         self._failed_total += failed
-
-        # Se ainda há Spotify pendente, encadeia agora
-        if self._pending_spotify:
-            self._launch_spotify()
-            return
-
-        # Tudo concluído
-        self._btn_download.setEnabled(True)
-        self._btn_cancel.setEnabled(False)
-        self._set_source_controls_enabled(True)
+        self._reenable_controls()
         ok = self._ok_total
         fail = self._failed_total
         if fail:
@@ -982,8 +1992,10 @@ class SpotifyDownloadDialog(QDialog):
         else:
             self._status_lbl.setText(f'Concluído: {ok} música(s) baixada(s) com sucesso.')
             self._log(f'Concluído: {ok} música(s) baixada(s) com sucesso.')
-            self._url_edit.clear()
+            if self._active_url_edit:
+                self._active_url_edit.clear()
             self._song_list.clear()
+        self._active_url_edit = None
 
     def closeEvent(self, event) -> None:
         if self._worker and self._worker.isRunning():

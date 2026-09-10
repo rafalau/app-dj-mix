@@ -1,6 +1,7 @@
 """
-Runtime hook: suprime janelas CMD que apareceriam ao spawnar subprocessos
-(ffmpeg, yt-dlp, spotdl) num build windowed no Windows.
+Runtime hook: corrige comportamentos de um build windowed (sem console) no
+Windows que quebrariam bibliotecas de terceiros (ffmpeg, yt-dlp, zotify/
+librespot) feitas pra rodar num terminal.
 """
 import sys
 
@@ -15,3 +16,12 @@ if sys.platform == 'win32' and getattr(sys, 'frozen', False):
         _orig_init(self, *args, **kwargs)
 
     subprocess.Popen.__init__ = _no_window_init
+
+    # Build windowed não tem stdout/stderr real — ficam None, e qualquer
+    # print() ou log (ex.: logging.lastResort, usado pelo librespot) que
+    # tente escrever neles derruba a thread com AttributeError.
+    import os
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, 'w')
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, 'w')

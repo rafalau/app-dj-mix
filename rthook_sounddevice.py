@@ -1,5 +1,13 @@
 import sys, os, glob, ctypes.util as _ctutil
 
+# Build sem console não tem stdout/stderr real — ficam None, e qualquer
+# print()/log de terceiros (ex.: zotify/librespot) que tente escrever neles
+# derruba a thread com AttributeError.
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, 'w')
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, 'w')
+
 # ── GTK modules fix (before pygame/Qt load GTK) ──────────────────────────────
 os.environ['GTK_MODULES'] = ''
 os.environ['GTK3_MODULES'] = ''

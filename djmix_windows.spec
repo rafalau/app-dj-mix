@@ -13,36 +13,37 @@ def _ca(pkg):
         return [], [], []
 
 av_datas,        av_binaries,        av_hiddenimports        = _ca('av')
-spotdl_datas,    spotdl_binaries,    spotdl_hiddenimports    = _ca('spotdl')
-ytdlp_datas,     ytdlp_binaries,     ytdlp_hiddenimports     = _ca('yt_dlp')
-spotipy_datas,   spotipy_binaries,   spotipy_hiddenimports   = _ca('spotipy')
-ytmusic_datas,   ytmusic_binaries,   ytmusic_hiddenimports   = _ca('ytmusicapi')
-rich_datas,      rich_binaries,      rich_hiddenimports      = _ca('rich')
-pydantic_datas,  pydantic_binaries,  pydantic_hiddenimports  = _ca('pydantic')
-fastapi_datas,   fastapi_binaries,   fastapi_hiddenimports   = _ca('fastapi')
-uvicorn_datas,   uvicorn_binaries,   uvicorn_hiddenimports   = _ca('uvicorn')
+zotify_datas,    zotify_binaries,    zotify_hiddenimports    = _ca('zotify')
+librespot_datas, librespot_binaries, librespot_hiddenimports = _ca('librespot')
+music_tag_datas, music_tag_binaries, music_tag_hiddenimports = _ca('music_tag')
 pykakasi_datas,  pykakasi_binaries,  pykakasi_hiddenimports  = _ca('pykakasi')
 
-# ffmpeg do spotdl (~/.spotdl/ffmpeg.exe) — necessário para conversão de áudio
+# ffmpeg (via imageio-ffmpeg, copiado pra um nome padrão 'ffmpeg.exe' — o
+# zotify (ffmpy) só sabe chamar o binário pelo nome literal 'ffmpeg', e o
+# arquivo que o imageio-ffmpeg traz vem com nome versionado)
 from pathlib import Path as _Path
-_spotdl_ffmpeg = _Path.home() / '.spotdl' / 'ffmpeg.exe'
-_spotdl_ffprobe = _Path.home() / '.spotdl' / 'ffprobe.exe'
+import shutil as _shutil, tempfile as _tempfile
 _ffmpeg_datas = []
-if _spotdl_ffmpeg.is_file():
-    _ffmpeg_datas.append((str(_spotdl_ffmpeg), '.'))
-if _spotdl_ffprobe.is_file():
-    _ffmpeg_datas.append((str(_spotdl_ffprobe), '.'))
+try:
+    import imageio_ffmpeg as _imageio_ffmpeg
+    _ffmpeg_src = _Path(_imageio_ffmpeg.get_ffmpeg_exe())
+    _ffmpeg_stage = _Path(_tempfile.gettempdir()) / 'djmix_build_ffmpeg' / 'ffmpeg.exe'
+    _ffmpeg_stage.parent.mkdir(parents=True, exist_ok=True)
+    if not _ffmpeg_stage.is_file() or _ffmpeg_stage.stat().st_size != _ffmpeg_src.stat().st_size:
+        _shutil.copy2(_ffmpeg_src, _ffmpeg_stage)
+    _ffmpeg_datas.append((str(_ffmpeg_stage), '.'))
+except Exception:
+    pass
 
 _qt_translations = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
 
 # copy_metadata garante que importlib.metadata consiga encontrar os pacotes no bundle
 _meta = []
 for _pkg in [
-    'spotdl', 'yt-dlp', 'spotipy', 'ytmusicapi', 'mutagen',
-    'beautifulsoup4', 'pydantic', 'rapidfuzz', 'rich', 'requests',
-    'certifi', 'urllib3', 'websockets', 'syncedlyrics', 'soundcloud-v2',
-    'python-slugify', 'platformdirs', 'fastapi', 'uvicorn',
-    'pykakasi', 'python-multipart', 'spotipyfree', 'datastar-py',
+    'zotify', 'librespot', 'mutagen', 'music-tag',
+    'requests', 'certifi', 'urllib3', 'tqdm', 'tabulate', 'ffmpy',
+    'pwinput', 'protobuf', 'pycryptodomex', 'zeroconf', 'websocket-client',
+    'pillow', 'pykakasi', 'imageio-ffmpeg',
 ]:
     try:
         _meta += copy_metadata(_pkg)
@@ -53,10 +54,8 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=(
-        av_binaries + spotdl_binaries + ytdlp_binaries +
-        spotipy_binaries + ytmusic_binaries + rich_binaries +
-        pydantic_binaries + fastapi_binaries + uvicorn_binaries +
-        pykakasi_binaries
+        av_binaries + zotify_binaries + librespot_binaries +
+        music_tag_binaries + pykakasi_binaries
     ),
     datas=[
         ('fonts',               'fonts'),
@@ -67,10 +66,8 @@ a = Analysis(
         ('spotify_download.py', '.'),
         (f'{_qt_translations}/qtbase_pt_BR.qm', 'translations'),
     ] + (
-        av_datas + spotdl_datas + ytdlp_datas +
-        spotipy_datas + ytmusic_datas + rich_datas +
-        pydantic_datas + fastapi_datas + uvicorn_datas +
-        pykakasi_datas + _ffmpeg_datas +
+        av_datas + zotify_datas + librespot_datas +
+        music_tag_datas + pykakasi_datas + _ffmpeg_datas +
         _meta
     ),
     hiddenimports=[
@@ -85,39 +82,28 @@ a = Analysis(
         'cryptography', 'cryptography.hazmat.primitives.asymmetric.ed25519',
         'cryptography.hazmat.primitives.serialization',
         'cryptography.exceptions',
-        # spotdl core
-        'spotdl', 'spotdl.utils.spotify', 'spotdl.utils.config',
-        'spotdl.utils.search', 'spotdl.download.downloader',
-        'spotdl.types.song', 'spotdl.types.album', 'spotdl.types.playlist',
-        'spotdl.utils.formatter', 'spotdl.utils.ffmpeg',
-        'spotdl.utils.metadata', 'spotdl.utils.provider',
-        # yt-dlp
-        'yt_dlp', 'yt_dlp.utils', 'yt_dlp.extractor', 'yt_dlp.postprocessor',
-        'yt_dlp.compat', 'yt_dlp.networking',
-        # dependências spotdl
-        'spotipy', 'spotipy.oauth2', 'spotipy.client',
-        'ytmusicapi',
-        'bs4', 'beautifulsoup4',
-        'rapidfuzz', 'rapidfuzz.fuzz', 'rapidfuzz.process',
-        'syncedlyrics',
-        'platformdirs',
-        'python_slugify', 'slugify',
-        'soundcloud',
-        'pydantic', 'pydantic.v1',
-        'rich', 'rich.console', 'rich.progress',
-        'fastapi', 'uvicorn', 'uvicorn.main',
-        'starlette', 'anyio', 'sniffio',
+        # zotify (Spotify, via login OAuth + librespot) core
+        'zotify', 'zotify.app', 'zotify.zotify', 'zotify.config',
+        'zotify.const', 'zotify.track', 'zotify.album', 'zotify.playlist',
+        'zotify.podcast', 'zotify.utils', 'zotify.loader', 'zotify.termoutput',
+        # librespot (protocolo Spotify usado pelo zotify)
+        'librespot', 'librespot.core', 'librespot.audio',
+        'librespot.audio.decoders', 'librespot.metadata',
+        'librespot.proto', 'librespot.crypto',
+        # dependências zotify — yt-dlp NÃO entra aqui: roda como binário
+        # standalone baixado/atualizado sozinho (ver spotify_download.py),
+        # não como pacote Python bundlado (que não teria como se
+        # auto-atualizar dentro do .exe já compilado)
+        'ffmpy', 'music_tag', 'pwinput', 'tabulate', 'tqdm',
+        'google.protobuf', 'Cryptodome', 'Cryptodome.Cipher',
+        'zeroconf', 'websocket',
+        'imageio_ffmpeg',
         'pykakasi',
-        'multipart',
         # rede
         'brotli', 'certifi', 'requests', 'urllib3',
-        'websockets', 'websockets.legacy',
-        'httpx', 'httpcore',
     ] + (
-        av_hiddenimports + spotdl_hiddenimports + ytdlp_hiddenimports +
-        spotipy_hiddenimports + ytmusic_hiddenimports + rich_hiddenimports +
-        pydantic_hiddenimports + fastapi_hiddenimports + uvicorn_hiddenimports +
-        pykakasi_hiddenimports
+        av_hiddenimports + zotify_hiddenimports + librespot_hiddenimports +
+        music_tag_hiddenimports + pykakasi_hiddenimports
     ),
     hookspath=[],
     hooksconfig={},

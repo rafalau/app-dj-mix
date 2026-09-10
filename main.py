@@ -11826,6 +11826,16 @@ def main():
     win = MainWindow(splash=splash)
     win.show()
     splash.finish()
+
+    # Verifica e já baixa/aplica atualizações de yt-dlp/zotify sozinho, em
+    # segundo plano — sem perguntar nada, só avisa com um toast se atualizou
+    # algo (ver spotify_download.run_startup_update_check).
+    try:
+        from spotify_download import run_startup_update_check
+        run_startup_update_check(win, C)
+    except Exception:
+        log.warning('Falha ao iniciar verificação de atualizações:\n' + traceback.format_exc())
+
     sys.exit(app.exec())
 
 

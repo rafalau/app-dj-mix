@@ -9,4 +9,8 @@ av>=12.0.0
 pillow>=10.0.0
 pyinstaller>=6.0.0
 pulsectl>=22.0.0
-spotdl>=4.5.0
+imageio-ffmpeg>=0.5.0
+git+https://github.com/zotify-dev/zotify.git
+# yt-dlp NÃO é dependência Python: o app baixa/atualiza sozinho o binário
+# standalone oficial em ~/.djmixplayer/bin (ver spotify_download.py), sem
+# depender de Python instalado no PC do usuário final.
