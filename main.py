@@ -19,6 +19,7 @@ import sqlite3
 import logging
 import traceback
 from pathlib import Path
+from collections import OrderedDict
 
 try:
     from version import APP_VERSION, APP_NAME, APP_AUTHOR
@@ -868,7 +869,7 @@ def _rebuild_panel_ss() -> None:
     _SS_PANEL['hdr_active']  = f"background:{h_act};border-radius:3px 3px 0 0;"
     _SS_PANEL['hdr_focused'] = f"background:{h_foc};border-radius:3px 3px 0 0;"
 
-_apply_theme('dark')
+_apply_theme('bpm')
 
 PANEL_HEADERS = [
     '#002d6b', '#002d6b', '#002d6b',
@@ -1569,9 +1570,12 @@ def _fmt_mmssms(secs: float) -> str:
     return f"{m:02d}:{s:02d}.{ms:03d}"
 
 
-def get_cover_pixmap(path: str, size: int = 78) -> 'QPixmap | None':
+def _extract_cover_image(path: str, size: int = 78) -> 'QImage | None':
     """Extrai a capa embutida nos metadados do arquivo (ID3 APIC, FLAC picture,
-    MP4 covr, Vorbis metadata_block_picture), já redimensionada. None se não achar."""
+    MP4 covr, Vorbis metadata_block_picture), já redimensionada. None se não achar.
+    Devolve QImage (não QPixmap) porque QImage é seguro de decodificar fora da
+    thread principal — usado tanto pelo caminho síncrono (get_cover_pixmap)
+    quanto pelo _CoverLoadThread em background."""
     if not HAS_MUTAGEN:
         return None
     data = None
@@ -1606,22 +1610,51 @@ def get_cover_pixmap(path: str, size: int = 78) -> 'QPixmap | None':
     if not data:
         return None
     try:
-        pix = QPixmap()
-        if not pix.loadFromData(data):
+        img = QImage()
+        if not img.loadFromData(data):
             return None
-        pix = pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+        img = img.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                           Qt.TransformationMode.SmoothTransformation)
         # KeepAspectRatioByExpanding cobre o quadrado mas não corta o excesso —
         # uma thumbnail 16:9 do YouTube vira algo tipo 138x78, não 78x78. Sem
         # cortar pro quadrado exato, o QLabel (setScaledContents) estica a
         # imagem pra caber, distorcendo.
-        if pix.width() != size or pix.height() != size:
-            x = max(0, (pix.width() - size) // 2)
-            y = max(0, (pix.height() - size) // 2)
-            pix = pix.copy(x, y, size, size)
-        return pix
+        if img.width() != size or img.height() != size:
+            x = max(0, (img.width() - size) // 2)
+            y = max(0, (img.height() - size) // 2)
+            img = img.copy(x, y, size, size)
+        return img
     except Exception:
         return None
+
+
+def get_cover_pixmap(path: str, size: int = 78) -> 'QPixmap | None':
+    """Versão síncrona (thread principal) de _extract_cover_image. Abre o
+    arquivo, faz parsing de tags e decodifica/escala a imagem — pode levar
+    dezenas de ms, então trocas de faixa devem preferir _CoverLoadThread via
+    MainWindow._request_cover() em vez de chamar isso direto."""
+    img = _extract_cover_image(path, size)
+    return QPixmap.fromImage(img) if img is not None else None
+
+
+class _CoverLoadThread(QThread):
+    """Decodifica a capa embutida em background pra não travar a UI a cada
+    troca de faixa (abrir arquivo + parsing de tags + decode de imagem
+    embutida, às vezes grande, era feito síncrono na UI thread antes)."""
+    sig_done = pyqtSignal(str, int, object)   # path, size, QImage | None
+
+    def __init__(self, path: str, size: int = 78):
+        super().__init__()
+        self._path = path
+        self._size = size
+
+    def run(self):
+        img = _extract_cover_image(self._path, self._size)
+        self.sig_done.emit(self._path, self._size, img)
+
+
+_COVER_CACHE: 'OrderedDict[tuple, QPixmap | None]' = OrderedDict()
+_COVER_CACHE_MAX = 300
 
 
 _COVER_PLACEHOLDER_CACHE: dict[int, QPixmap] = {}
@@ -1907,22 +1940,75 @@ def _find_audio_start(data, sr: int) -> int:
 class _LoadThread(QThread):
     """Carrega áudio em QThread. Só faz I/O — sem operações numpy após sf.read()
     para evitar segfault em caso de memória corrompida por libmpg123."""
-    sig_done   = pyqtSignal(object, float)  # data, sr
-    sig_failed = pyqtSignal()
+    sig_partial = pyqtSignal(object, float, int)  # head_data, sr, total_frames
+    sig_done    = pyqtSignal(object, float)  # data completo, sr
+    sig_failed  = pyqtSignal()
+
+    _HEAD_SECONDS = 8.0   # decodifica só isso primeiro pra poder tocar quase na hora
 
     def __init__(self, path: str):
         super().__init__()
         self._path = path
 
+    def _run_progressive_sf(self) -> bool:
+        """Decodifica via soundfile em 2 etapas: um trecho inicial curto (emite
+        sig_partial — o suficiente pra AudioEngine já começar a tocar) e depois
+        o resto do arquivo (emite sig_done, que só ESTENDE o buffer já tocando).
+        Antes disso, sf.read() decodificava o arquivo INTEIRO de uma vez —
+        centenas de ms numa faixa longa, com a faixa antiga tocando esse tempo
+        todo (ou nada tocando, se cortada na hora). Retorna False se soundfile
+        nem conseguiu abrir/ler o arquivo, pra cair nos fallbacks de sempre
+        (AV/ffmpeg/pygame) — esses continuam decodificando tudo de uma vez."""
+        try:
+            f = sf.SoundFile(self._path)
+        except Exception:
+            return False
+        import numpy as np
+        try:
+            sr           = float(f.samplerate)
+            total_frames = int(f.frames)
+            head_frames  = min(total_frames, max(1, int(sr * self._HEAD_SECONDS)))
+            head = f.read(frames=head_frames, dtype='float32', always_2d=True)
+        except Exception:
+            try: f.close()
+            except Exception: pass
+            return False
+        if head is None or len(head) == 0:
+            try: f.close()
+            except Exception: pass
+            return False
+
+        self.sig_partial.emit(head, sr, total_frames)
+
+        if len(head) >= total_frames:
+            try: f.close()
+            except Exception: pass
+            self.sig_done.emit(head, sr)
+            return True
+        # já entregamos um trecho tocável — a partir daqui, qualquer falha ao
+        # ler o RESTO do arquivo só significa que a faixa toca até onde deu
+        # (silêncio depois), em vez de derrubar o carregamento inteiro
+        try:
+            rest = f.read(frames=total_frames - len(head), dtype='float32', always_2d=True)
+            f.close()
+            full = np.concatenate([head, rest], axis=0) if rest is not None and len(rest) else head
+            self.sig_done.emit(full, sr)
+        except Exception as e:
+            print(f"_LoadThread: falha ao estender decode ({e}) — toca só o trecho inicial")
+            try: f.close()
+            except Exception: pass
+        return True
+
     def run(self):
         _backends_ready.wait(timeout=10.0)  # aguarda backends pesados carregarem
-        data, sr = None, 44100.0
-        sf_failed = False
         if HAS_SF:
             try:
-                data, sr = sf.read(self._path, dtype='float32', always_2d=True)
-            except Exception:
-                sf_failed = True
+                if self._run_progressive_sf():
+                    return
+            except Exception as e:
+                print(f"_LoadThread progressive sf error: {e}")
+        data, sr = None, 44100.0
+        sf_failed = HAS_SF   # chegou aqui com HAS_SF ⇒ soundfile não conseguiu
         # PyAV shares libav internals with soundfile/libmpg123 and fails on the
         # same corrupted MP3/AAC headers — skip it when soundfile already failed
         # for those formats so we don't waste 2–4 s on a guaranteed second failure.
@@ -1995,6 +2081,73 @@ class _LoadThread(QThread):
         self.sig_done.emit(data, float(sr))
 
 
+def _close_stream_obj(stream) -> None:
+    """Fecha um sd.OutputStream já desanexado do engine (fire-and-forget, fora
+    da UI thread — .stop()/.close() do WASAPI podem levar centenas de ms)."""
+    try:
+        stream.stop()
+        stream.close()
+    except Exception:
+        pass
+
+
+# ── Stream Open Thread ───────────────────────────────────────────────────────
+class _StreamOpenThread(QThread):
+    """Fecha o stream antigo (se houver) e abre+inicia o novo sd.OutputStream em
+    background. No Windows, sd.OutputStream() + .close() são chamadas WASAPI que
+    medem, juntas, várias dezenas a poucas centenas de ms — feitas direto na UI
+    thread a cada troca de faixa com sample rate/canais diferentes, isso travava
+    a interface visivelmente. `gen` é um número de geração: se uma troca mais
+    nova chegar antes desta terminar, o resultado desta é descartado."""
+    sig_ready  = pyqtSignal(object, int)   # stream, gen
+    sig_failed = pyqtSignal(int)           # gen
+
+    def __init__(self, kwargs: dict, old_stream, gen: int,
+                 pw_node: str | None = None, pa_port: str | None = None):
+        super().__init__()
+        self._kwargs     = kwargs
+        self._old_stream = old_stream
+        self._gen        = gen
+        self._pw_node    = pw_node
+        self._pa_port    = pa_port
+
+    def run(self):
+        if self._old_stream is not None:
+            try:
+                self._old_stream.stop()
+                self._old_stream.close()
+            except Exception:
+                pass
+        _backends_ready.wait(timeout=5.0)
+        if self._pw_node:
+            os.environ['PIPEWIRE_NODE'] = self._pw_node
+            os.environ['PULSE_SINK']    = self._pw_node
+            if self._pa_port:
+                try:
+                    import pulsectl as _pctl
+                    with _pctl.Pulse('djmix-port') as _p:
+                        _p.sink_port_set(self._pw_node, self._pa_port)
+                except Exception:
+                    pass
+        try:
+            try:
+                stream = sd.OutputStream(**self._kwargs)
+                stream.start()
+            except Exception as e:
+                print(f"AudioEngine: dispositivo falhou ({e}), usando padrão")
+                self._kwargs.pop('device', None)
+                stream = sd.OutputStream(**self._kwargs)
+                stream.start()
+        except Exception as e2:
+            print(f"AudioEngine stream error: {e2}")
+            self.sig_failed.emit(self._gen)
+            return
+        finally:
+            os.environ.pop('PIPEWIRE_NODE', None)
+            os.environ.pop('PULSE_SINK', None)
+        self.sig_ready.emit(stream, self._gen)
+
+
 # ── Audio Engine ──────────────────────────────────────────────────────────────
 class AudioEngine(QObject):
     sig_pos      = pyqtSignal(float)
@@ -2025,10 +2178,16 @@ class AudioEngine(QObject):
         self._pa_port     = None   # PA port name (Flatpak: troca porta ativa)
         self._loader      = None   # _LoadThread em andamento
         self._pending_load = False  # True desde load() até _on_loaded()/_on_load_failed()
+        self._total_frames = 0     # tamanho REAL da faixa — pode ser > len(self._data)
+                                    # enquanto o decode progressivo ainda está estendendo
+        self._awaiting_extension = False  # True entre _on_partial_loaded() e o sig_done de extensão
         self._fade_ramp   = None   # ramp pré-computado para fade-in
         self._fade_frames = 0      # frames restantes de fade-in no callback
         self._fo_ramp     = None   # ramp pré-computado para fade-out (~5ms)
         self._fade_out_frames = 0  # frames restantes de fade-out no callback
+
+        self._stream_gen      = 0    # invalida aberturas de stream obsoletas (ver _StreamOpenThread)
+        self._opening_streams: list = []   # _StreamOpenThread em andamento (mantém referência viva)
 
         self._tick_timer = QTimer()
         self._tick_timer.setInterval(40)
@@ -2053,39 +2212,85 @@ class AudioEngine(QObject):
             self._pa_port = _PA_PORT_MAP.get(name)
         if self._device == old_idx and self._pw_node == old_pw_node:
             return
-        if self._state in ('playing', 'paused'):
-            was_playing = self._state == 'playing'
-            self._state = 'paused'
-            self._close_stream()
-            self._start_stream()
-            if was_playing:
-                self._state = 'playing'
-            else:
-                self.sig_state.emit('paused')
-        elif self._stream is not None:
-            self._close_stream()
+        if self._state in ('playing', 'paused') or self._stream is not None:
+            # _start_stream() já fecha o stream antigo (se houver) e abre o
+            # novo em background — ver _StreamOpenThread
             self._start_stream()
 
     def load(self, path: str):
         """Carrega arquivo em QThread. Emite sig_loaded(bool) ao concluir na thread principal."""
         # NÃO para o áudio aqui — engine continua tocando a faixa atual enquanto a
-        # nova decodifica em background; o swap acontece atomicamente em _on_loaded.
+        # nova decodifica em background; o swap acontece atomicamente em _on_loaded/
+        # _on_partial_loaded.
         self._loading_path = path
-        self._pending_load = True   # bloqueia sig_ended até _on_loaded()/_on_load_failed()
+        self._pending_load = True   # bloqueia sig_ended até _on_partial_loaded()/_on_load_failed()
+        self._awaiting_extension = False
         # Desconecta loader antigo (seus sinais serão ignorados)
         if self._loader is not None:
             try:
+                self._loader.sig_partial.disconnect()
                 self._loader.sig_done.disconnect()
                 self._loader.sig_failed.disconnect()
             except Exception:
                 pass
         loader = _LoadThread(path)
+        loader.sig_partial.connect(self._on_partial_loaded)
         loader.sig_done.connect(self._on_loaded)
         loader.sig_failed.connect(self._on_load_failed)
         self._loader = loader
         loader.start()
 
+    def _invalidate_stream(self):
+        """Fecha o stream atual (se houver) em background e invalida a geração —
+        usado quando a taxa/canais mudam no meio da troca de faixa. O play()
+        (autoplay ou CUE pendente) que vem em seguida vê self._stream is None
+        e abre o novo, também em background, via _start_stream()."""
+        if self._stream is not None:
+            old_stream = self._stream
+            self._stream = None
+            self._stream_gen += 1
+            threading.Thread(target=_close_stream_obj, args=(old_stream,), daemon=True).start()
+
+    def _on_partial_loaded(self, data, sr, total_frames: int):
+        """Primeiro pedaço decodificado (ver _LoadThread._run_progressive_sf) —
+        já dá pra tocar; o resto do arquivo chega depois via _on_loaded() e só
+        estende o buffer, sem reiniciar nada."""
+        import numpy as np
+        new_sr = int(sr)
+        new_ch = data.shape[1] if data.ndim > 1 else 1
+        n = max(1, new_sr // 100)
+        ramp = np.linspace(0.0, 1.0, n, dtype='float32').reshape(-1, 1)
+        need_restart = (new_sr != self._samplerate or new_ch != self._channels)
+        start_cursor = _find_audio_start(data, new_sr)
+        self._fade_out_frames = 0
+        with self._lock:
+            self._data        = data
+            self._cursor      = start_cursor
+            self._fade_ramp   = ramp
+            self._fade_frames = n
+        self._samplerate    = new_sr
+        self._channels      = new_ch
+        self._path          = getattr(self, '_loading_path', '')
+        self._total_frames  = total_frames   # duração REAL — pode ser maior que len(data)
+        self._duration       = int(total_frames / new_sr)
+        if need_restart:
+            self._invalidate_stream()
+        self._awaiting_extension = True
+        self._pending_load = False
+        self.sig_dur.emit(self._duration)
+        self.sig_loaded.emit(True)
+
     def _on_loaded(self, data, sr):
+        if self._awaiting_extension:
+            # resto do arquivo (decode progressivo) — só estende o buffer que
+            # já está tocando desde _on_partial_loaded; cursor/estado intactos
+            self._awaiting_extension = False
+            with self._lock:
+                self._data = data
+            self._total_frames = len(data)
+            return
+        # sem decode progressivo (fallback AV/ffmpeg/pygame) — comportamento
+        # de sempre: arquivo já vem completo numa única entrega
         import numpy as np
         new_sr = int(sr)
         new_ch = data.shape[1] if data.ndim > 1 else 1
@@ -2106,9 +2311,10 @@ class AudioEngine(QObject):
         self._samplerate = new_sr
         self._channels   = new_ch
         self._path       = getattr(self, '_loading_path', '')
+        self._total_frames = len(data)
         self._duration   = int(len(data) / new_sr)
-        if need_restart and self._stream is not None:
-            self._close_stream()  # só reinicia se taxa/canais mudaram
+        if need_restart:
+            self._invalidate_stream()
         self._pending_load = False  # libera detecção de fim-de-faixa para a nova faixa
         self.sig_dur.emit(self._duration)
         self.sig_loaded.emit(True)
@@ -2153,7 +2359,10 @@ class AudioEngine(QObject):
         if self._data is None:
             return
         import numpy as np
-        new_cursor = int(max(0.0, min(1.0, pos)) * len(self._data))
+        # usa _total_frames (duração REAL) e não len(self._data) — durante o
+        # decode progressivo, self._data pode ainda ser só o trecho inicial
+        total = self._total_frames or len(self._data)
+        new_cursor = int(max(0.0, min(1.0, pos)) * total)
         # ~20ms de fade-in anti-estalo, sempre aplicado (independe do fade-in do CUE)
         n = max(1, self._samplerate // 50)
         ramp = np.linspace(0.0, 1.0, n, dtype='float32').reshape(-1, 1)
@@ -2182,8 +2391,10 @@ class AudioEngine(QObject):
 
     # ── internal ───────────────────────────────────────────────────────────
     def _start_stream(self):
-        self._close_stream()
-        _backends_ready.wait(timeout=5.0)   # garante que sounddevice está disponível
+        """Fecha o stream antigo (se houver) e abre o novo em background — ver
+        _StreamOpenThread. sd.OutputStream() + .close() são chamadas WASAPI que
+        travavam a UI por até ~300ms a cada troca de faixa com sample rate ou
+        canais diferentes; aqui só o trabalho rápido (ramps) fica na UI thread."""
         if not HAS_SD or self._data is None:
             return
         import numpy as np
@@ -2195,50 +2406,70 @@ class AudioEngine(QObject):
         # pré-computa ramp de fade-out de ~5 ms para eliminar estalo na saída
         n_fo = max(1, self._samplerate // 200)
         self._fo_ramp = np.linspace(1.0, 0.0, n_fo, dtype='float32').reshape(-1, 1)
+
+        old_stream   = self._stream
+        self._stream = None
+        self._stream_gen += 1
+        gen = self._stream_gen
+
+        def _on_stream_finished(_gen=gen):
+            # streams antigos são fechados em background (ver _StreamOpenThread)
+            # DEPOIS que a faixa nova já pode estar tocando — sem este filtro,
+            # o finished_callback do stream antigo dispararia aqui e o motor
+            # acharia (errado) que a faixa ATUAL acabou de terminar.
+            if _gen != self._stream_gen:
+                return
+            self._on_finished()
+
+        def _on_stream_callback(outdata, frames, time_info, status, _gen=gen):
+            # o stream antigo continua ATIVO por até ~250ms enquanto é fechado
+            # em background (ver _StreamOpenThread) — sem esta checagem, ele
+            # continuaria emitindo áudio (a própria faixa nova, já trocada em
+            # self._data, mas na taxa/dispositivo do stream ANTIGO) durante
+            # essa janela inteira, dando a impressão de uma troca "arrastada"
+            # em vez de instantânea. Silencia no próximo buffer (~46ms) assim
+            # que uma geração mais nova é disparada.
+            if _gen != self._stream_gen:
+                outdata[:] = 0
+                return
+            self._callback(outdata, frames, time_info, status)
+
         kwargs = dict(
             samplerate=self._samplerate,
             channels=self._channels,
             dtype='float32',
             blocksize=2048,  # ~46ms — mais estável no Windows (scheduler OS tem granularidade maior)
-            callback=self._callback,
-            finished_callback=self._on_finished,
+            callback=_on_stream_callback,
+            finished_callback=_on_stream_finished,
         )
         if self._device is not None:
             kwargs['device'] = self._device
-        if self._pw_node:
-            os.environ['PIPEWIRE_NODE'] = self._pw_node
-            os.environ['PULSE_SINK'] = self._pw_node
-            if self._pa_port:
-                try:
-                    import pulsectl as _pctl
-                    with _pctl.Pulse('djmix-port') as _p:
-                        _p.sink_port_set(self._pw_node, self._pa_port)
-                except Exception:
-                    pass
-        try:
-            self._stream = sd.OutputStream(**kwargs)
-            self._stream.start()
-        except Exception as e:
-            print(f"AudioEngine: dispositivo {self._device} falhou ({e}), usando padrão")
-            try:
-                kwargs.pop('device', None)
-                self._stream = sd.OutputStream(**kwargs)
-                self._stream.start()
-            except Exception as e2:
-                print(f"AudioEngine stream error: {e2}")
-                self._stream = None
-        finally:
-            os.environ.pop('PIPEWIRE_NODE', None)
-            os.environ.pop('PULSE_SINK', None)
 
-    def _close_stream(self):
-        if self._stream is not None:
+        th = _StreamOpenThread(kwargs, old_stream, gen, self._pw_node, self._pa_port)
+        self._opening_streams.append(th)
+
+        def _ready(stream, g, _th=th):
             try:
-                self._stream.stop()
-                self._stream.close()
-            except Exception:
+                self._opening_streams.remove(_th)
+            except ValueError:
                 pass
-            self._stream = None
+            if g != self._stream_gen:
+                # uma troca mais nova já disparou outra abertura — descarta esta
+                _close_stream_obj(stream)
+                return
+            self._stream = stream
+
+        def _failed(g, _th=th):
+            try:
+                self._opening_streams.remove(_th)
+            except ValueError:
+                pass
+            if g == self._stream_gen:
+                self._stream = None
+
+        th.sig_ready.connect(_ready)
+        th.sig_failed.connect(_failed)
+        th.start()
 
     def _callback(self, outdata, frames, time_info, status):
         # fade-out tem prioridade — roda mesmo com state='stopped'
@@ -2300,7 +2531,11 @@ class AudioEngine(QObject):
             return 0.0
         with self._lock:
             cursor = self._cursor
-        return min(1.0, cursor / len(self._data))
+        # _total_frames é a duração REAL da faixa — durante o decode progressivo
+        # len(self._data) ainda pode ser só o trecho inicial, o que faria o
+        # fim-de-faixa (_tick) disparar cedo demais se usássemos ele aqui
+        total = self._total_frames or len(self._data)
+        return min(1.0, cursor / total)
 
     def _tick(self):
         if self._state == 'playing':
@@ -3766,12 +4001,42 @@ class SFXTrimDialog(QDialog):
         return False
 
     def _on_close(self):
-        self._stop_all()
         self.accept()
 
     def closeEvent(self, ev):
         self._stop_all()
+        self._teardown()
         ev.accept()
+
+    def done(self, r):
+        # cobre accept()/reject() (inclusive Esc) — done() não passa por
+        # closeEvent(), então sem isso o Esc escapava da limpeza abaixo
+        self._stop_all()
+        self._teardown()
+        super().done(r)
+
+    def _teardown(self):
+        """Desconecta do motor compartilhado e remove o filtro de eventos global —
+        sem isso o diálogo (recriado a cada abertura) nunca é coletado pelo GC,
+        porque a conexão de sinal do engine compartilhado mantém uma referência
+        forte a ele, e cada instância acumulada continua recebendo sig_pos/
+        sig_state/sig_dur e filtrando TODO evento do app, degradando a
+        performance progressivamente ao longo da sessão."""
+        if getattr(self, '_torn_down', False):
+            return
+        self._torn_down = True
+        e = self._engine
+        for sig, slot in (
+            (e.sig_pos,   self._on_pos),
+            (e.sig_state, self._on_state),
+            (e.sig_dur,   self._on_dur),
+        ):
+            try: sig.disconnect(slot)
+            except Exception: pass
+        try:
+            QApplication.instance().removeEventFilter(self)
+        except Exception:
+            pass
 
     def __del__(self):
         try:
@@ -4622,29 +4887,13 @@ class PlaylistPanel(QWidget):
         self._apply_repeat_style()
         hl.addWidget(self._btn_repeat)
 
-        self._btn_shuf = QPushButton('⇄')
-        self._btn_shuf.setFixedSize(26, 20)
-        self._btn_shuf.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._btn_shuf.setToolTip('Embaralhar playlist')
-        self._btn_shuf.clicked.connect(self._shuffle_songs)
-        self._apply_hdr_btn_style(self._btn_shuf)
-        hl.addWidget(self._btn_shuf)
-
-        self._hdr_action_btns: list[QPushButton] = []
-        for text, tip, fn in [
-            ('✎', 'Renomear playlist',  self._rename),
-            ('+', 'Adicionar músicas',  self._add_files),
-            ('⊕', 'Adicionar pasta',    self._add_folder),
-            ('✕', 'Limpar playlist',    self._clear),
-        ]:
-            b = QPushButton(text)
-            b.setToolTip(tip)
-            b.setFixedSize(20, 20)
-            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            self._apply_hdr_btn_style(b)
-            b.clicked.connect(fn)
-            hl.addWidget(b)
-            self._hdr_action_btns.append(b)
+        self._btn_menu = QPushButton('⋮')
+        self._btn_menu.setToolTip('Mais opções')
+        self._btn_menu.setFixedSize(20, 20)
+        self._btn_menu.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._apply_hdr_btn_style(self._btn_menu)
+        self._btn_menu.clicked.connect(self._show_hdr_menu)
+        hl.addWidget(self._btn_menu)
 
         layout.addWidget(hdr)
 
@@ -4838,6 +5087,31 @@ class PlaylistPanel(QWidget):
             "border:none;border-radius:3px;font-size:13px;}"
             "QPushButton:hover{background:rgba(255,255,255,.28);}"
         )
+
+    def _show_hdr_menu(self):
+        """Menu '⋮' do cabeçalho: agrupa renomear/adicionar/limpar num só botão
+        pra caber em layouts com mais colunas (senão os botões se encavalavam)."""
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            f"QMenu{{background:{C['panel2']};border:1px solid {C['border2']};"
+            f"color:{C['text']};padding:4px;}}"
+            f"QMenu::item{{padding:6px 18px;border-radius:3px;font-size:12px;}}"
+            f"QMenu::item:selected{{background:{C['sel']};color:#fff;}}"
+        )
+        a_rename = menu.addAction('✎  Renomear playlist')
+        a_add    = menu.addAction('＋  Adicionar músicas')
+        a_folder = menu.addAction('⊕  Adicionar pasta')
+        a_shuf   = menu.addAction('⇄  Embaralhar playlist')
+        menu.addSeparator()
+        a_clear  = menu.addAction('✕  Limpar playlist')
+        pos = self._btn_menu.mapToGlobal(self._btn_menu.rect().bottomRight())
+        pos.setX(pos.x() - menu.sizeHint().width())
+        action = menu.exec(pos)
+        if   action == a_rename: self._rename()
+        elif action == a_add:    self._add_files()
+        elif action == a_folder: self._add_folder()
+        elif action == a_shuf:   self._shuffle_songs()
+        elif action == a_clear:  self._clear()
 
     def _apply_list_style(self, active):
         if active == 'focused':
@@ -5617,8 +5891,7 @@ class TabPage(QWidget):
             panel.sig_cue.connect(self.sig_cue)
             panel.sig_focus.connect(self.sig_focus)
             panel.sig_activated.connect(self.sig_activated)
-            if self._cols == 1 and self._rows == 1:
-                panel.set_automix_visible(True)
+            panel.set_automix_visible(True)
             self._panels.append(panel)
             g.addWidget(panel, r, c)
         for c in range(self._cols):  g.setColumnStretch(c, 1)
@@ -6141,6 +6414,9 @@ class TransportBar(QWidget):
 
 class SFXEngine:
     """Toca efeitos de sonoplastia via sounddevice (ou pygame como fallback)."""
+
+    _DECODE_CACHE_MAX = 64   # arquivos decodificados mantidos em memória (LRU)
+
     def __init__(self, size: int = 50):
         self._slots: list[str | None] = [None] * size
         self._active_idx: int | None  = None
@@ -6153,6 +6429,26 @@ class SFXEngine:
         self._lock       = threading.Lock()
         # pygame fallback
         self._active_sound = None
+        # cache de PCM decodificado (path resolvido -> (data, sr)) para eliminar
+        # a latência de sf.read()/disco a cada toque repetido do mesmo slot —
+        # sem isso, todo clique de sonoplastia decodifica o arquivo de novo na
+        # UI thread antes do som começar, o que é sentido como atraso perceptível
+        self._decode_cache: 'OrderedDict[str, tuple]' = OrderedDict()
+
+    def _decode_cached(self, path: str):
+        # inclui mtime na chave para não servir áudio velho se o arquivo em disco
+        # mudar entre um toque e outro (ex.: mesmo caminho, conteúdo substituído)
+        key = (path, _file_mtime(path))
+        cache = self._decode_cache
+        hit = cache.get(key)
+        if hit is not None:
+            cache.move_to_end(key)
+            return hit
+        data, sr = sf.read(path, dtype='float32', always_2d=True)
+        cache[key] = (data, sr)
+        if len(cache) > self._DECODE_CACHE_MAX:
+            cache.popitem(last=False)
+        return data, sr
 
     def set_device(self, name: str) -> None:
         """Define o dispositivo de saída pelo nome (igual ao configurado em Configurações)."""
@@ -6234,7 +6530,7 @@ class SFXEngine:
         """Reproduz via sounddevice. Retorna duração ou 0 se falhar."""
         try:
             import numpy as np
-            data, sr = sf.read(path, dtype='float32', always_2d=True)
+            data, sr = self._decode_cached(path)
         except Exception as e:
             print(f"SFX sf.read: {e}")
             return 0.0
@@ -6889,7 +7185,7 @@ class _ThemeDialog(QDialog):
             QDialog{{background:{C['bg']};color:{C['text']};}}
             QLabel{{color:{C['text']};}}
         """)
-        self._current = DB.get_settings().get('theme', 'dark')
+        self._current = DB.get_settings().get('theme', 'bpm')
 
         root = QVBoxLayout(self)
         root.setSpacing(10)
@@ -8350,6 +8646,7 @@ class MainWindow(QMainWindow):
         self._engine        = AudioEngine()
         self._pre_engine    = AudioEngine()
         self._xfade_engine  = AudioEngine()
+        self._cover_loaders: list = []   # _CoverLoadThread em andamento (mantém referência viva)
         self._xfade_active      = False
         self._xfade_next_path: str | None = None
         self._xfade_next_row: int = -1
@@ -8385,7 +8682,6 @@ class MainWindow(QMainWindow):
         self._sfx_btns:     list  = []
         self._sfx_tab_btns: list  = []
         self._sfx_page:     int   = 0
-        self._sfx_pending_idx: int | None = None
         self._sfx_fade_dir: str   = 'out'
         self._sfx_fade_target: float = 0.0
         self._sfx_fade_step:   float = 0.0
@@ -8395,7 +8691,6 @@ class MainWindow(QMainWindow):
         self._sfx_restore_timer = QTimer(self)
         self._sfx_restore_timer.setSingleShot(True)
         self._sfx_restore_timer.timeout.connect(self._sfx_on_ended)
-        self._pd_pending_idx: int | None = None
         self._pd_fade_target: float = 0.0
         self._pd_fade_step:   float = 0.0
         self._pd_fade_timer  = QTimer(self)
@@ -9183,7 +9478,8 @@ class MainWindow(QMainWindow):
             self._pending_cue  = lambda: self._apply_cue(path, idx, frac)
             name = display_name(path)
             self._transport.set_song(name)
-            self._transport.set_cover(get_cover_pixmap(path))
+            self._request_cover(path, self._transport.set_cover,
+                                 lambda: self._current == path)
             for pg in self._pages:
                 pg.set_playing(path)
             self._engine.load(path)
@@ -9446,6 +9742,42 @@ class MainWindow(QMainWindow):
         self._stack.setCurrentIndex(tab_idx)
 
     # ── slots ─────────────────────────────────────────────────────────────
+    def _request_cover(self, path: str | None, setter, guard) -> None:
+        """Aplica a capa via `setter` (ex.: self._transport.set_cover) sem
+        travar a UI: abrir o arquivo + parsear tags + decodificar a imagem
+        embutida rodava síncrono na thread principal a cada troca de faixa,
+        e era sentido como uma micro-travada ao tocar músicas em sequência.
+        Agora só usa o cache (instantâneo) ou dispara um _CoverLoadThread e
+        aplica o resultado depois, se `guard()` ainda disser que essa capa
+        continua sendo a da faixa atual (evita aplicar capa de faixa já trocada)."""
+        if not path:
+            setter(get_cover_placeholder(78))
+            return
+        key = (path, _file_mtime(path), 78)
+        if key in _COVER_CACHE:
+            _COVER_CACHE.move_to_end(key)
+            pm = _COVER_CACHE[key]
+            setter(pm if pm is not None else get_cover_placeholder(78))
+            return
+
+        th = _CoverLoadThread(path, 78)
+        self._cover_loaders.append(th)
+
+        def _done(p, size, img, _th=th):
+            try:
+                self._cover_loaders.remove(_th)
+            except ValueError:
+                pass
+            pm = QPixmap.fromImage(img) if img is not None else None
+            _COVER_CACHE[(p, _file_mtime(p), size)] = pm
+            if len(_COVER_CACHE) > _COVER_CACHE_MAX:
+                _COVER_CACHE.popitem(last=False)
+            if guard():
+                setter(pm if pm is not None else get_cover_placeholder(78))
+
+        th.sig_done.connect(_done)
+        th.start()
+
     def _play(self, path: str):
         if self._xfade_active:
             self._cancel_xfade()
@@ -9470,7 +9802,8 @@ class MainWindow(QMainWindow):
 
         name = display_name(path)
         self._transport.set_song(name)
-        self._transport.set_cover(get_cover_pixmap(path))
+        self._request_cover(path, self._transport.set_cover,
+                             lambda: self._current == path)
         for pg in self._pages:
             pg.set_playing(path)
         self._refresh_cue_buttons()
@@ -9668,7 +10001,8 @@ class MainWindow(QMainWindow):
         self._cur_row      = next_row
 
         self._transport.set_song(display_name(next_path))
-        self._transport.set_cover(get_cover_pixmap(next_path))
+        self._request_cover(next_path, self._transport.set_cover,
+                             lambda: self._current == next_path)
         self._transport.set_duration(self._engine.duration)
         self._transport.set_state('playing')
         for pg in self._pages:
@@ -9746,7 +10080,8 @@ class MainWindow(QMainWindow):
         self._pre_load_play = True
         name = display_name(path)
         self._pre_transport.set_song(name)
-        self._pre_transport.set_cover(get_cover_pixmap(path))
+        self._request_cover(path, self._pre_transport.set_cover,
+                             lambda: self._pre_current == path)
         self._pre_engine.stop()
         self._pre_engine.load(path)
         self._switch_player_tab(1)
@@ -9836,8 +10171,15 @@ class MainWindow(QMainWindow):
             self._play_deck_engine.stop()
             self._deck_panel.refresh_btn(prev, self._play_deck_engine.get_slot(prev), False)
         self._duck_acquire('deck')
-        self._pd_pending_idx = abs_idx
+        # toca imediatamente — duck da música principal roda em paralelo (ver
+        # mesmo motivo em _play_sfx logo acima)
+        dur = self._play_deck_engine.play(abs_idx, self._sfx_volume)
+        self._deck_panel.refresh_btn(abs_idx, self._play_deck_engine.get_slot(abs_idx), True)
         self._pd_start_fade_out()
+        if dur <= 0:
+            self._duck_release('deck')
+            return
+        self._pd_restore_timer.start(int(dur * 1000) + 50)
 
     def _pd_start_fade_out(self):
         cur    = self._engine._volume
@@ -9853,13 +10195,6 @@ class MainWindow(QMainWindow):
         if new_vol <= self._pd_fade_target + 0.001:
             self._pd_fade_timer.stop()
             self._engine.set_volume(self._pd_fade_target)
-            idx = self._pd_pending_idx
-            dur = self._play_deck_engine.play(idx, self._sfx_volume)
-            self._deck_panel.refresh_btn(idx, self._play_deck_engine.get_slot(idx), True)
-            if dur <= 0:
-                self._duck_release('deck')
-                return
-            self._pd_restore_timer.start(int(dur * 1000) + 50)
 
     def _pd_on_ended(self):
         """Chamado quando o som do Play Deck terminou naturalmente."""
@@ -10511,8 +10846,16 @@ class MainWindow(QMainWindow):
             self._sfx_engine.stop()
             self._sfx_refresh_btn(prev)
         self._duck_acquire('sfx')
-        self._sfx_pending_idx = idx
+        # toca IMEDIATAMENTE — o duck da música principal roda em paralelo, via
+        # timer, e não deve mais atrasar o início do efeito (antes o play só
+        # disparava depois dos 200ms do fade-out, o que era sentido como atraso)
+        dur = self._sfx_engine.play(idx, self._sfx_volume)
+        self._sfx_refresh_btn(idx)
         self._sfx_start_fade_out()
+        if dur <= 0:
+            self._duck_release('sfx')
+            return
+        self._sfx_restore_timer.start(int(dur * 1000) + 50)
 
     def _sfx_start_fade_out(self):
         cur    = self._engine._volume
@@ -10540,13 +10883,6 @@ class MainWindow(QMainWindow):
             if new_vol <= self._sfx_fade_target + 0.001:
                 self._sfx_fade_timer.stop()
                 self._engine.set_volume(self._sfx_fade_target)
-                idx = self._sfx_pending_idx
-                dur = self._sfx_engine.play(idx, self._sfx_volume)
-                self._sfx_refresh_btn(idx)
-                if dur <= 0:
-                    self._duck_release('sfx')
-                    return
-                self._sfx_restore_timer.start(int(dur * 1000) + 50)
         elif self._sfx_fade_dir == 'in':
             new_vol = min(self._sfx_fade_target,
                           self._engine._volume + self._sfx_fade_step)
@@ -11280,7 +11616,7 @@ def main():
         else:
             log.info('Usuário recusou reset — encerrando')
             sys.exit(1)
-    _apply_theme(DB.get_settings().get('theme', 'dark'))
+    _apply_theme(DB.get_settings().get('theme', 'bpm'))
 
     app.setWindowIcon(QIcon(str(_base / 'assets' / 'icon.ico')))
 
