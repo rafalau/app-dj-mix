@@ -9375,7 +9375,11 @@ class MainWindow(QMainWindow):
             b.clicked.connect(lambda _, idx=i: self._on_cue_btn(idx))
 
         for i in range(10):
-            sc = QShortcut(QKeySequence(str((i + 1) % 10)), self)
+            digit = (i + 1) % 10
+            # só no teclado numérico (KeypadModifier) — sem isso, o mesmo atalho
+            # também disparava com os números acima das letras
+            key = getattr(Qt.Key, f'Key_{digit}')
+            sc = QShortcut(QKeySequence(key | Qt.KeyboardModifier.KeypadModifier), self)
             sc.setContext(Qt.ShortcutContext.WindowShortcut)
             sc.activated.connect(lambda idx=i: self._play_sfx(idx))
 
@@ -9385,11 +9389,12 @@ class MainWindow(QMainWindow):
         from PyQt6.QtCore import QEvent
         if (event.type() == QEvent.Type.KeyPress
                 and QApplication.activeWindow() is self):
-            key   = event.key()
-            mods  = event.modifiers()
-            ctrl  = bool(mods & Qt.KeyboardModifier.ControlModifier)
-            alt   = bool(mods & Qt.KeyboardModifier.AltModifier)
-            shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            key    = event.key()
+            mods   = event.modifiers()
+            ctrl   = bool(mods & Qt.KeyboardModifier.ControlModifier)
+            alt    = bool(mods & Qt.KeyboardModifier.AltModifier)
+            shift  = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            keypad = bool(mods & Qt.KeyboardModifier.KeypadModifier)
 
             # Ctrl+F abre a busca mesmo com o foco no campo de filtrar da playlist
             if ctrl and not alt and not shift and key == Qt.Key.Key_F and self._btn_search.isEnabled():
@@ -9503,9 +9508,10 @@ class MainWindow(QMainWindow):
                     return True
 
             # Caractere imprimível → redireciona para o filtro do painel ativo
+            # (teclado numérico fica de fora — é reservado pra sonoplastia)
             if self._active_panel is not None:
                 text = event.text()
-                if text and text.isprintable() and not ctrl and not alt:
+                if text and text.isprintable() and not ctrl and not alt and not keypad:
                     fe = self._active_panel._filter_edit
                     fe.setFocus()
                     fe.setText(fe.text() + text)
