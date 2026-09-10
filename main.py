@@ -2500,8 +2500,13 @@ class AudioEngine(QObject):
             with self._lock:
                 data  = self._data
                 start = self._cursor
-                chunk = data[start:start + frames]
-                self._cursor = min(start + frames, len(data))
+                if start < len(data):
+                    chunk = data[start:start + frames]
+                    self._cursor = min(start + frames, len(data))
+                else:
+                    # além do que já foi decodificado (decode progressivo) —
+                    # não mexe no cursor, só silêncio até a extensão chegar lá
+                    chunk = data[0:0]
             apply_n = min(len(chunk), fo, frames)
             if apply_n > 0:
                 r = ramp[ramp_start:ramp_start + apply_n]
@@ -2520,9 +2525,18 @@ class AudioEngine(QObject):
         with self._lock:
             data  = self._data   # dentro do lock para sincronizar com swap de música
             start = self._cursor
-            end   = start + frames
-            chunk = data[start:end]
-            self._cursor = min(end, len(data))
+            if start < len(data):
+                end   = start + frames
+                chunk = data[start:end]
+                self._cursor = min(end, len(data))
+            else:
+                # cursor além do que já foi decodificado (decode progressivo
+                # ainda não chegou lá — ex.: CUE bem à frente numa faixa
+                # recém-carregada). NÃO mexe no cursor: se resetasse pra
+                # len(data), a próxima extensão nunca mais alcançaria o ponto
+                # pedido sem um novo seek manual. Só fica em silêncio até a
+                # extensão em background estender o buffer até aqui.
+                chunk = data[0:0]
         n = len(chunk)
         if n < frames:
             outdata[:n] = chunk * self._volume
@@ -3107,6 +3121,7 @@ class CueWindow(QDialog):
         self._cur_pos     = 0.0
         self._scrub_timer = None   # created lazily, but reused after first scrub
         self._scrub_target = 0.0  # último frac pedido durante o scrub (mouse/setas)
+        self._fade_timer  = None  # created lazily — fade-in ao ir até um CUE marcado
         self.setWindowTitle('Editor CUE — Pré-escuta')
         self.setMinimumSize(860, 540)
         self.resize(960, 600)
@@ -3370,6 +3385,14 @@ class CueWindow(QDialog):
             self._engine.play()
 
     def _on_seeked(self, frac: float):
+        # soltou o mouse: já sabemos que o scrub acabou, sem precisar esperar
+        # o timer (que existe só pro caso do teclado, sem evento de "soltar")
+        # — trava exatamente aqui, na hora, em vez de deixar tocar mais um
+        # tanto antes de corrigir pra trás
+        if self._scrub_timer is not None:
+            self._scrub_timer.stop()
+        self._scrub_target = frac
+        self._engine.pause()
         self._engine.seek(frac)
 
     def _on_scrubbed(self, frac: float):
@@ -3380,13 +3403,16 @@ class CueWindow(QDialog):
             self._scrub_timer = QTimer(self)
             self._scrub_timer.setSingleShot(True)
             self._scrub_timer.timeout.connect(self._scrub_stop)
-        self._scrub_timer.start(350)   # pause 350ms after last movement
+        # curto de propósito — só o suficiente pra não cortar o áudio durante
+        # um arrasto/tecla contínuos; comprido demais (era 350ms) fazia tocar
+        # bem além do ponto soltado antes de corrigir pra trás
+        self._scrub_timer.start(90)
 
     def _scrub_stop(self):
         self._engine.pause()
-        # o áudio continuou avançando durante os 350ms de espera — trava a
-        # agulha exatamente no ponto pedido (último frac), não onde a
-        # reprodução real chegou, pra marcar o CUE com precisão
+        # o áudio continuou avançando durante a espera — trava a agulha
+        # exatamente no ponto pedido (último frac), não onde a reprodução
+        # real chegou, pra marcar o CUE com precisão
         self._engine.seek(self._scrub_target)
         # keep timer object alive for reuse — just don't null it
 
@@ -3420,9 +3446,7 @@ class CueWindow(QDialog):
         action = menu.exec(self._cue_slot_btns[idx].mapToGlobal(
             self._cue_slot_btns[idx].rect().center()))
         if action == a_goto:
-            self._engine.seek(slots[idx])
-            if self._engine.state != 'playing':
-                self._engine.play()
+            self._goto_cue(idx, slots[idx])
         elif action == a_clear:
             slots[idx] = None
             CUE_POINTS[self._path] = slots
@@ -3431,6 +3455,43 @@ class CueWindow(QDialog):
             self._waveform.set_cues(slots)
             self._refresh_slot_buttons()
             self.sig_cue_changed.emit(self._path)
+
+    def _goto_cue(self, idx: int, frac: float):
+        """Pula pro CUE marcado, respeitando o fade-in do slot (o menu de
+        contexto ('Ir até CUE') pulava direto, sem aplicar o fade)."""
+        use_fade = _cue_fadein(self._path)[idx] if self._path else False
+        was_playing = self._engine.state == 'playing'
+        if use_fade:
+            fade_active = self._fade_timer is not None and self._fade_timer.isActive()
+            target_vol  = self._fade_target if fade_active else self._engine._volume
+            if fade_active:
+                self._fade_timer.stop()
+            self._engine.set_volume(0.0)
+        self._engine.seek(frac)
+        if not was_playing:
+            self._engine.play()
+        if use_fade:
+            self._fade_in(target_vol)
+
+    def _fade_in(self, target: float = None, duration_ms: int = 1200):
+        if target is None:
+            target = self._engine._volume
+        self._engine.set_volume(0.0)
+        self._fade_target = target
+        self._fade_steps   = 30
+        self._fade_step    = 0
+        if self._fade_timer is None:
+            self._fade_timer = QTimer(self)
+            self._fade_timer.timeout.connect(self._do_fade_step)
+        self._fade_timer.start(duration_ms // self._fade_steps)
+
+    def _do_fade_step(self):
+        self._fade_step += 1
+        v = self._fade_target * (self._fade_step / self._fade_steps)
+        self._engine.set_volume(min(v, self._fade_target))
+        if self._fade_step >= self._fade_steps:
+            self._fade_timer.stop()
+            self._engine.set_volume(self._fade_target)
 
     def _refresh_slot_buttons(self):
         CUE_SLOT_COLORS = CUE_SLOT_HUES_DIM
@@ -3848,6 +3909,13 @@ class SFXTrimDialog(QDialog):
         self._preview_engine.play(0, self._vol._val)
 
     def _on_seeked(self, frac: float):
+        # soltou o mouse: já sabemos que o scrub acabou — trava exatamente
+        # aqui, na hora, em vez de deixar tocar mais um tanto antes de
+        # corrigir pra trás (ver _scrub_stop)
+        if self._scrub_timer is not None:
+            self._scrub_timer.stop()
+        self._scrub_target = frac
+        self._engine.pause()
         self._engine.seek(frac)
 
     def _on_scrubbed(self, frac: float):
@@ -3857,7 +3925,9 @@ class SFXTrimDialog(QDialog):
             self._scrub_timer = QTimer(self)
             self._scrub_timer.setSingleShot(True)
             self._scrub_timer.timeout.connect(self._scrub_stop)
-        self._scrub_timer.start(350)
+        # curto de propósito — evita tocar bem além do ponto soltado antes de
+        # corrigir pra trás (era 350ms)
+        self._scrub_timer.start(90)
 
     def _scrub_stop(self):
         self._engine.pause()
