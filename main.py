@@ -2091,6 +2091,23 @@ def _close_stream_obj(stream) -> None:
         pass
 
 
+def _retire_loader(engine, loader) -> None:
+    """Mantém um _LoadThread substituído (desconectado, resultado ignorado)
+    vivo até ele realmente terminar. Soltar a última referência Python
+    enquanto o QThread ainda está rodando produz 'QThread: Destroyed while
+    thread is still running' — e em alguns casos derruba o app. `engine`
+    precisa ter uma lista `_old_loaders`."""
+    engine._old_loaders.append(loader)
+
+    def _cleanup():
+        try:
+            engine._old_loaders.remove(loader)
+        except ValueError:
+            pass
+
+    loader.finished.connect(_cleanup)
+
+
 # ── Stream Open Thread ───────────────────────────────────────────────────────
 class _StreamOpenThread(QThread):
     """Fecha o stream antigo (se houver) e abre+inicia o novo sd.OutputStream em
@@ -2177,6 +2194,7 @@ class AudioEngine(QObject):
         self._pw_node     = None   # PipeWire/PA sink name para roteamento
         self._pa_port     = None   # PA port name (Flatpak: troca porta ativa)
         self._loader      = None   # _LoadThread em andamento
+        self._old_loaders: list = []   # loaders substituídos, vivos até terminarem (ver _retire_loader)
         self._pending_load = False  # True desde load() até _on_loaded()/_on_load_failed()
         self._total_frames = 0     # tamanho REAL da faixa — pode ser > len(self._data)
                                     # enquanto o decode progressivo ainda está estendendo
@@ -2225,7 +2243,8 @@ class AudioEngine(QObject):
         self._loading_path = path
         self._pending_load = True   # bloqueia sig_ended até _on_partial_loaded()/_on_load_failed()
         self._awaiting_extension = False
-        # Desconecta loader antigo (seus sinais serão ignorados)
+        # Desconecta loader antigo (seus sinais serão ignorados) mas mantém a
+        # referência viva até ele terminar de verdade — ver _retire_loader
         if self._loader is not None:
             try:
                 self._loader.sig_partial.disconnect()
@@ -2233,6 +2252,7 @@ class AudioEngine(QObject):
                 self._loader.sig_failed.disconnect()
             except Exception:
                 pass
+            _retire_loader(self, self._loader)
         loader = _LoadThread(path)
         loader.sig_partial.connect(self._on_partial_loaded)
         loader.sig_done.connect(self._on_loaded)
@@ -2608,6 +2628,7 @@ class CueEngine(QObject):
         self._pw_node     = None
         self._pa_port     = None
         self._loader      = None
+        self._old_loaders: list = []   # loaders substituídos, vivos até terminarem (ver _retire_loader)
         self._fade_ramp   = None
         self._fade_frames = 0
 
@@ -2644,6 +2665,7 @@ class CueEngine(QObject):
                 self._loader.sig_failed.disconnect()
             except Exception:
                 pass
+            _retire_loader(self, self._loader)
         loader = _LoadThread(path)
         loader.sig_done.connect(self._on_loaded)
         loader.sig_failed.connect(self._on_load_failed)
@@ -6633,6 +6655,7 @@ class MusicSearchDialog(QDialog):
 
     MAX_RESULTS = 300
     MAX_SCAN_FILES = 300000   # limite de segurança (ex: apontar sem querer pra unidade inteira)
+    MIN_SEARCH_CHARS = 2      # abaixo disso não filtra — evita varrer a lista à toa a cada letra
 
     def __init__(self, music_folder: str, parent=None):
         super().__init__(parent)
@@ -6672,28 +6695,42 @@ class MusicSearchDialog(QDialog):
             }}
             QLineEdit:focus{{border-color:{C['accent_lt']};}}
         """)
-        self._search_edit.returnPressed.connect(self._do_search)
+        # busca ao vivo (filtra conforme digita) — Enter só ativa o item já
+        # selecionado na lista, não dispara uma nova busca
+        self._search_edit.textChanged.connect(self._on_search_text_changed)
+        self._search_edit.returnPressed.connect(self._play_selected)
 
-        _btn_search_style = (
-            f"QPushButton{{background:{C['accent']};color:white;border:none;"
-            f"border-radius:5px;font-size:13px;font-weight:bold;padding:0 18px;}}"
-            f"QPushButton:hover{{background:{C['accent_lt']};}}"
-            f"QPushButton:disabled{{background:{C['panel2']};color:{C['text_dim']};}}"
+        # mesma paleta do STOP da sonoplastia — padroniza a cor de "limpar/parar"
+        # em todo o layout, em vez de cada tela inventar seu próprio vermelho
+        _stop_bg, _stop_hover, _stop_border, _stop_fg = (
+            ('#fbe0e0', '#f6c9c9', '#e6432a', '#c62828') if THEME_IS_LIGHT else
+            ('#5a0000', '#7a0000', '#aa0000', '#ff4444')
         )
-        self._btn_go = QPushButton('  BUSCAR')
-        self._btn_go.setIcon(_flat_icon('lupa', 16, '#ffffff'))
-        self._btn_go.setIconSize(QSize(16, 16))
-        self._btn_go.setFixedHeight(36)
-        self._btn_go.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._btn_go.setEnabled(False)
-        self._btn_go.setStyleSheet(_btn_search_style)
-        self._btn_go.clicked.connect(self._do_search)
+        self._btn_clear_search = QPushButton('  LIMPAR')
+        self._btn_clear_search.setIcon(_flat_icon('x', 12, _stop_fg))
+        self._btn_clear_search.setIconSize(QSize(12, 12))
+        self._btn_clear_search.setToolTip('Limpar busca')
+        self._btn_clear_search.setFixedHeight(36)
+        self._btn_clear_search.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_clear_search.setStyleSheet(
+            f"QPushButton{{background:{_stop_bg};color:{_stop_fg};"
+            f"border:1px solid {_stop_border};border-radius:5px;"
+            f"font-size:12px;font-weight:bold;padding:0 16px;}}"
+            f"QPushButton:hover{{background:{_stop_hover};border-color:{_stop_fg};}}")
+        self._btn_clear_search.clicked.connect(self._reset_search_ui)
 
         search_row = QHBoxLayout()
         search_row.setSpacing(8)
         search_row.addWidget(self._search_edit, 1)
-        search_row.addWidget(self._btn_go)
+        search_row.addWidget(self._btn_clear_search)
         root.addLayout(search_row)
+
+        # debounce: evita varrer a lista de arquivos a cada tecla — só filtra
+        # ~150ms depois que o usuário parar de digitar
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(150)
+        self._search_timer.timeout.connect(self._do_search)
 
         self._status_lbl = QLabel('Aguardando...')
         self._status_lbl.setStyleSheet(f"color:{C['text_dim']};font-size:10px;")
@@ -6726,7 +6763,13 @@ class MusicSearchDialog(QDialog):
         self._list.customContextMenuRequested.connect(self._ctx_menu)
         root.addWidget(self._list, 1)
 
-        hint = QLabel('Duplo clique ou Enter para tocar  ·  Botão direito para adicionar à playlist')
+        # ↓/↑ no campo de busca passa o foco pra lista e já navega; digitar ou
+        # apagar com a lista focada volta pro campo de busca (ver eventFilter)
+        self._search_edit.installEventFilter(self)
+        self._list.installEventFilter(self)
+
+        hint = QLabel('Duplo clique ou Enter para tocar  ·  ↓/↑ navega os resultados  ·  '
+                      'Botão direito para adicionar à playlist')
         hint.setStyleSheet(f"color:{C['text_dim']};font-size:10px;")
         root.addWidget(hint)
 
@@ -6813,6 +6856,22 @@ class MusicSearchDialog(QDialog):
             except Exception:
                 pass
 
+            # Unifica entradas com o MESMO nome de exibição (ex.: a mesma
+            # música copiada em duas pastas do HD) — compara só o nome, exato
+            # (case/espaços à parte), pra não arriscar esconder músicas
+            # diferentes que só coincidem em outra coisa. `results` já vem
+            # ordenado por nome de arquivo, então fica sempre a primeira
+            # ocorrência (determinístico).
+            seen_names: set[str] = set()
+            deduped = []
+            for p, disp, key in entries:
+                name_key = disp.strip().casefold()
+                if name_key in seen_names:
+                    continue
+                seen_names.add(name_key)
+                deduped.append((p, disp, key))
+            entries = deduped
+
             self._scan_result = (results, entries, truncated)   # escrita atômica, lida pelo timer
 
         threading.Thread(target=_scan, daemon=True).start()
@@ -6835,19 +6894,43 @@ class MusicSearchDialog(QDialog):
         self._all_files = paths
         self._all_entries = entries
 
-        n = len(paths)
+        n = len(entries)   # já deduplicado — reflete músicas únicas, não arquivos
         if n == 0:
             self._status_lbl.setText('Nenhum arquivo de áudio encontrado nessa pasta.')
-            self._btn_go.setEnabled(False)
         else:
             msg = (f'{n} arquivo{"s" if n != 1 else ""} encontrado{"s" if n != 1 else ""}'
-                   ' — digite e clique BUSCAR')
+                   ' — digite para buscar')
             if truncated:
                 msg = (f'⚠ Limite de {self.MAX_SCAN_FILES} arquivos atingido — pode haver mais '
                        'músicas na pasta que não foram listadas.')
             self._status_lbl.setText(msg)
-            self._btn_go.setEnabled(True)
             self._search_edit.setFocus()
+
+    def _on_search_text_changed(self, text: str):
+        """Debounce da busca ao vivo. Campo vazio (ex.: apagou tudo com
+        Backspace) limpa a lista de resultados, igual ao botão '✕' — em vez
+        de mostrar tudo de novo. Abaixo de MIN_SEARCH_CHARS também não filtra,
+        pra não varrer a lista inteira a troco de nada."""
+        term = text.strip()
+        if not term:
+            self._search_timer.stop()
+            self._clear_results()
+            return
+        if len(term) < self.MIN_SEARCH_CHARS:
+            self._search_timer.stop()
+            self._status_lbl.setText(f'Digite ao menos {self.MIN_SEARCH_CHARS} caracteres...')
+            return
+        self._search_timer.start()
+
+    def _clear_results(self):
+        """Limpa só a lista de resultados e a mensagem de status — não mexe
+        no campo de busca (usado pelo texto vazio e por _reset_search_ui)."""
+        self._list.clear()
+        n = len(self._all_entries)
+        if n > 0:
+            self._status_lbl.setText(
+                f'{n} arquivo{"s" if n != 1 else ""} encontrado{"s" if n != 1 else ""}'
+                ' — digite para buscar')
 
     def _do_search(self):
         term = _normalize(self._search_edit.text().strip())
@@ -6874,19 +6957,55 @@ class MusicSearchDialog(QDialog):
                 f'{shown} resultado{"s" if shown != 1 else ""} de {total} arquivos')
 
         if shown > 0:
+            # seleciona o primeiro resultado (Enter já ativa direto) sem
+            # tirar o foco do campo de texto — o usuário pode continuar digitando
             self._list.setCurrentRow(0)
-            self._list.setFocus()
+
+    def _reset_search_ui(self):
+        """Volta ao estado inicial: campo e lista vazios
+        (usado ao reabrir o diálogo e pelo botão '✕' de limpar busca)."""
+        self._search_timer.stop()
+        self._search_edit.blockSignals(True)
+        self._search_edit.clear()
+        self._search_edit.blockSignals(False)
+        self._clear_results()
+        self._search_edit.setFocus()
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._search_edit.clear()
-        self._list.clear()
-        n = len(self._all_entries)
-        if n > 0:
-            self._status_lbl.setText(
-                f'{n} arquivo{"s" if n != 1 else ""} encontrado{"s" if n != 1 else ""}'
-                ' — digite e clique BUSCAR')
-        self._search_edit.setFocus()
+        self._reset_search_ui()
+
+    def eventFilter(self, obj, event):
+        from PyQt6.QtCore import QEvent
+        if event.type() != QEvent.Type.KeyPress:
+            return super().eventFilter(obj, event)
+        key = event.key()
+        if obj is self._search_edit:
+            if key in (Qt.Key.Key_Down, Qt.Key.Key_Up) and self._list.count() > 0:
+                row = self._list.currentRow()
+                if key == Qt.Key.Key_Down:
+                    new_row = min(row + 1, self._list.count() - 1) if row >= 0 else 0
+                else:
+                    new_row = max(row - 1, 0) if row >= 0 else 0
+                self._list.setCurrentRow(new_row)
+                self._list.setFocus()
+                return True
+        elif obj is self._list:
+            # digitar (ou apagar) com a lista focada volta pro campo de busca,
+            # em vez de disparar a busca incremental padrão do QListWidget
+            if key == Qt.Key.Key_Backspace:
+                self._search_edit.setFocus()
+                self._search_edit.backspace()
+                return True
+            text = event.text()
+            mods = event.modifiers()
+            if (text and text.isprintable()
+                    and not (mods & (Qt.KeyboardModifier.ControlModifier
+                                      | Qt.KeyboardModifier.AltModifier))):
+                self._search_edit.setFocus()
+                self._search_edit.insert(text)
+                return True
+        return super().eventFilter(obj, event)
 
     def set_playlists(self, names: list[str]):
         self._playlist_names = names
