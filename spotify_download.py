@@ -584,9 +584,38 @@ def _build_zotify_args(output_dir: str | None = None, audio_format: str = 'mp3',
     return ns
 
 
+_zotify_config_patched = False
+
+
+def _patch_zotify_config_leniency() -> None:
+    """Config.load() do zotify quebra (ValueError) se o config.json em disco
+    tiver, pra uma chave do tipo int, um valor tipo '1.0' em vez de '1' —
+    acontece com config.json deixado por outra instalação/versão do zotify
+    (o formato mudou historicamente). Em vez de deixar isso derrubar login e
+    download inteiros, arredonda pra int como um float faria, e só propaga o
+    erro se nem isso resolver."""
+    global _zotify_config_patched
+    if _zotify_config_patched:
+        return
+    _zotify_config_patched = True
+    from zotify.config import Config, CONFIG_VALUES
+    orig_parse_arg_value = Config.parse_arg_value.__func__
+
+    def _lenient_parse_arg_value(cls, key, value):
+        try:
+            return orig_parse_arg_value(cls, key, value)
+        except ValueError:
+            if CONFIG_VALUES.get(key, {}).get('type') is int:
+                return int(float(value))
+            raise
+
+    Config.parse_arg_value = classmethod(_lenient_parse_arg_value)
+
+
 def _zotify_load_config(output_dir: str | None = None, audio_format: str = 'mp3',
                          quality: str = 'auto') -> None:
     from zotify.config import Config
+    _patch_zotify_config_leniency()
     Config.load(_build_zotify_args(output_dir, audio_format, quality))
 
 
