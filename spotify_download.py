@@ -1322,10 +1322,10 @@ _FALLBACK_COLORS = {
 
 
 def default_download_folder(music_folder: str) -> str:
-    """Pasta padrão de download: subpasta 'Downloads' dentro da pasta de músicas
+    """Pasta padrão de download: subpasta 'DOWNLOADS' dentro da pasta de músicas
     configurada (criada se não existir). Sem pasta de músicas configurada, usa a home."""
     base = Path(music_folder) if music_folder and Path(music_folder).is_dir() else Path.home()
-    target = base / 'Downloads'
+    target = base / 'DOWNLOADS'
     try:
         target.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -1514,19 +1514,34 @@ class SpotifyDownloadDialog(QDialog):
         overall_row.addWidget(self._overall_lbl)
         root.addLayout(overall_row)
 
+        # músicas (resultado do download) e LOG lado a lado — mais fácil de
+        # acompanhar os dois ao mesmo tempo numa janela mais larga
+        results_col = QVBoxLayout()
+        results_col.setSpacing(6)
+        songs_lbl = QLabel('MÚSICAS')
+        songs_lbl.setObjectName('hint')
+        results_col.addWidget(songs_lbl)
         self._song_list = QListWidget()
-        self._song_list.setFixedHeight(90)
         self._song_list.setSpacing(0)
-        root.addWidget(self._song_list)
+        self._song_list.setMinimumHeight(90)
+        results_col.addWidget(self._song_list, 1)
 
+        log_col = QVBoxLayout()
+        log_col.setSpacing(6)
         log_lbl = QLabel('LOG')
         log_lbl.setObjectName('hint')
-        root.addWidget(log_lbl)
+        log_col.addWidget(log_lbl)
         self._log_edit = QPlainTextEdit()
         self._log_edit.setReadOnly(True)
         self._log_edit.setMaximumBlockCount(500)
-        self._log_edit.setMinimumHeight(70)
-        root.addWidget(self._log_edit, 1)
+        self._log_edit.setMinimumHeight(90)
+        log_col.addWidget(self._log_edit, 1)
+
+        results_log_row = QHBoxLayout()
+        results_log_row.setSpacing(14)
+        results_log_row.addLayout(results_col, 1)
+        results_log_row.addLayout(log_col, 1)
+        root.addLayout(results_log_row, 1)
 
         btn_row = QHBoxLayout()
         btn_row.addStretch()
@@ -1549,7 +1564,7 @@ class SpotifyDownloadDialog(QDialog):
         # altura fixa + espaçamentos). Declarar um mínimo menor do que isso
         # deixava a janela ser encolhida além do que o conteúdo suporta,
         # forçando os campos a se sobreporem uns aos outros.
-        self.setMinimumSize(520, max(560, self.minimumSizeHint().height()))
+        self.setMinimumSize(860, max(560, self.minimumSizeHint().height()))
 
     # ── aba Spotify ──────────────────────────────────────────────────────────
     def _build_spotify_tab(self) -> QWidget:
@@ -1767,7 +1782,7 @@ class SpotifyDownloadDialog(QDialog):
             QMenu::item{{padding:5px 18px;border-radius:3px;}}
             QMenu::item:selected{{background:{C['sel']};color:#ffffff;}}
             QMenu::item:disabled{{color:{C['text_dim']};}}
-            QTabWidget::pane{{border:1px solid {C['border2']};border-radius:5px;top:-1px;}}
+            QTabWidget::pane{{border:none;border-top:1px solid {C['border2']};top:-1px;}}
             QTabBar::tab{{
                 background:{C['panel2']};color:{C['text_dim']};
                 border:1px solid {C['border2']};border-bottom:none;
