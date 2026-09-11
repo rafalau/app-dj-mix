@@ -1985,18 +1985,36 @@ class _LoadThread(QThread):
             except Exception: pass
             self.sig_done.emit(head, sr)
             return True
-        # já entregamos um trecho tocável — a partir daqui, qualquer falha ao
-        # ler o RESTO do arquivo só significa que a faixa toca até onde deu
-        # (silêncio depois), em vez de derrubar o carregamento inteiro
+        # já entregamos um trecho tocável — a partir daqui, lê o resto em
+        # pedaços (em vez de tudo numa chamada só). Alguns MP3s têm lixo
+        # (tag corrompida, bytes sobrando) perto do fim que faz o mpg123
+        # (usado pelo soundfile) desistir com erro de resync — em uma
+        # chamada só isso perdia a faixa inteira a partir do trecho inicial
+        # (silêncio depois de ~8s), mesmo tocando normal em outros players
+        # mais tolerantes. Lendo em pedaços, um erro perto do fim só corta
+        # os últimos segundos, preservando todo o resto já decodificado.
+        _REST_CHUNK_SECONDS = 5.0
+        chunk_frames = max(1, int(sr * _REST_CHUNK_SECONDS))
+        chunks = [head]
+        read_so_far = len(head)
         try:
-            rest = f.read(frames=total_frames - len(head), dtype='float32', always_2d=True)
-            f.close()
-            full = np.concatenate([head, rest], axis=0) if rest is not None and len(rest) else head
-            self.sig_done.emit(full, sr)
-        except Exception as e:
-            print(f"_LoadThread: falha ao estender decode ({e}) — toca só o trecho inicial")
+            while read_so_far < total_frames:
+                want = min(chunk_frames, total_frames - read_so_far)
+                try:
+                    chunk = f.read(frames=want, dtype='float32', always_2d=True)
+                except Exception as e:
+                    print(f"_LoadThread: parou de estender em {read_so_far/sr:.1f}s "
+                          f"({e}) — resto do arquivo pode estar corrompido")
+                    break
+                if chunk is None or len(chunk) == 0:
+                    break
+                chunks.append(chunk)
+                read_so_far += len(chunk)
+        finally:
             try: f.close()
             except Exception: pass
+        full = np.concatenate(chunks, axis=0) if len(chunks) > 1 else head
+        self.sig_done.emit(full, sr)
         return True
 
     def run(self):
