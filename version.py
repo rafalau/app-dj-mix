@@ -1,5 +1,5 @@
 APP_NAME      = "DJ Mix Player"
-APP_VERSION   = "1.4.3"
+APP_VERSION   = "1.4.4"
 APP_AUTHOR    = "Rafael Lauriano"
 
 # JSON com {"version", "changelog", "windows": {"url", "sha256"}, "linux": {"url", "sha256"}}
