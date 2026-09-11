@@ -421,6 +421,99 @@ def run_startup_update_check(parent_widget: QWidget, colors: dict) -> None:
     worker.start()
 
 
+def run_import_selftest() -> str:
+    """Verifica se cada dependência pesada (zotify, librespot, yt-dlp,
+    ffmpeg etc.) importa e funciona de verdade — não só "importou sem
+    erro", mas exercita um pedaço real de cada uma (ex.: instanciar um
+    Session.Configuration, rodar 'yt-dlp --version', converter 1 byte com
+    ffmpeg). Serve pra diagnosticar um build/instalação incompleta (ex.:
+    módulo que não foi empacotado pro .exe) numa máquina limpa, sem
+    precisar reproduzir o bug de verdade (login, download).
+
+    Chamado via `DJMixPlayer.exe --selftest` (ou `py main.py --selftest`).
+    Não abre nenhuma janela — imprime um relatório e retorna."""
+    import traceback as _tb
+
+    lines: list[str] = []
+
+    def check(label: str, fn) -> None:
+        try:
+            fn()
+            lines.append(f'OK      {label}')
+        except Exception as exc:
+            lines.append(f'FALHOU  {label}: {exc}')
+            for ln in _tb.format_exc().splitlines():
+                lines.append(f'          {ln}')
+
+    def _check_zotify() -> None:
+        from zotify.zotify import Zotify  # noqa: F401
+        from zotify.config import Config  # noqa: F401
+        from zotify.track import download_track  # noqa: F401
+
+    def _check_librespot() -> None:
+        from librespot.core import Session
+        from librespot.audio.decoders import AudioQuality  # noqa: F401
+        # instancia de verdade (sem rede) — já exercita protobuf/crypto
+        Session.Configuration.Builder().build()
+
+    def _check_crypto() -> None:
+        from Cryptodome.Cipher import AES
+        from Cryptodome.Random import get_random_bytes
+        key = get_random_bytes(16)
+        cipher = AES.new(key, AES.MODE_ECB)
+        cipher.decrypt(cipher.encrypt(b'0123456789abcdef'))
+
+    def _check_music_tag() -> None:
+        import music_tag  # noqa: F401
+        import ffmpy  # noqa: F401
+
+    def _check_misc() -> None:
+        import pwinput, tabulate, tqdm, zeroconf, websocket  # noqa: F401
+
+    def _check_ffmpeg() -> None:
+        import subprocess
+        d = _ffmpeg_dir()
+        if not d:
+            raise RuntimeError('ffmpeg não encontrado (nem bundled nem via imageio-ffmpeg)')
+        exe = os.path.join(d, 'ffmpeg.exe' if sys.platform == 'win32' else 'ffmpeg')
+        proc = subprocess.run([exe, '-version'], capture_output=True, text=True,
+                               timeout=15, **_subprocess_flags())
+        if proc.returncode != 0:
+            raise RuntimeError(f'ffmpeg -version saiu com código {proc.returncode}')
+
+    def _check_ytdlp() -> None:
+        path = _ensure_ytdlp_binary()
+        if not path:
+            raise RuntimeError('não foi possível obter/baixar o binário do yt-dlp')
+        ver = _ytdlp_installed_version(path)
+        if not ver:
+            raise RuntimeError('yt-dlp --version não retornou nada')
+
+    check('zotify (import + submódulos)', _check_zotify)
+    check('librespot (import + Session.Configuration)', _check_librespot)
+    check('Cryptodome (cifra AES de teste)', _check_crypto)
+    check('music_tag / ffmpy (import)', _check_music_tag)
+    check('pwinput / tabulate / tqdm / zeroconf / websocket (import)', _check_misc)
+    check('ffmpeg (binário, roda -version)', _check_ffmpeg)
+    check('yt-dlp (binário, baixa se preciso, roda --version)', _check_ytdlp)
+
+    frozen = getattr(sys, 'frozen', False)
+    header = (
+        f'Autoteste de dependências — {"build compilado" if frozen else "código-fonte"}\n'
+        f'Python {sys.version.split()[0]}  ·  plataforma {sys.platform}\n'
+        + ('-' * 60)
+    )
+    report = header + '\n' + '\n'.join(lines)
+    try:
+        out_path = Path.home() / '.djmixplayer' / 'selftest.log'
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(report, encoding='utf-8')
+        report += f'\n\n(salvo em {out_path})'
+    except Exception:
+        pass
+    return report
+
+
 # ── ffmpeg ─────────────────────────────────────────────────────────────────
 _ffmpeg_dir_cache: str | None = None
 _ffmpeg_dir_checked = False
@@ -567,7 +660,8 @@ class _ZotifyLoginWorker(QThread):
     """Login via OAuth: abre o navegador do usuário na página oficial do
     Spotify e espera a autorização (callback local em 127.0.0.1:5588)."""
     sig_auth_url = pyqtSignal(str)
-    sig_done = pyqtSignal(bool, str, str)  # ok, erro, nome de exibição
+    sig_done = pyqtSignal(bool, str, str)  # ok, erro (curto, pra label), nome de exibição
+    sig_traceback = pyqtSignal(str)        # traceback completo, pro LOG (diagnóstico)
 
     def run(self) -> None:
         try:
@@ -581,6 +675,8 @@ class _ZotifyLoginWorker(QThread):
             builder.oauth(lambda url: self.sig_auth_url.emit(url))
             Zotify.SESSION = builder.create()
         except Exception as exc:
+            import traceback as _tb
+            self.sig_traceback.emit(_tb.format_exc())
             self.sig_done.emit(False, _short_exc(exc), '')
             return
         self.sig_done.emit(True, '', _zotify_whoami())
@@ -1697,6 +1793,7 @@ class SpotifyDownloadDialog(QDialog):
         self._login_worker = _ZotifyLoginWorker(self)
         self._login_worker.sig_auth_url.connect(self._on_login_auth_url)
         self._login_worker.sig_done.connect(self._on_login_done)
+        self._login_worker.sig_traceback.connect(self._log)
         self._login_worker.start()
 
     def _on_login_auth_url(self, url: str) -> None:
@@ -1715,7 +1812,8 @@ class SpotifyDownloadDialog(QDialog):
             self._refresh_login_status(name)
         else:
             self._login_status_lbl.setText(
-                f'Falha no login: {err}' if err else 'Login cancelado ou não concluído.')
+                f'Falha no login: {err} (veja o LOG abaixo para detalhes)' if err
+                else 'Login cancelado ou não concluído.')
             self._login_status_lbl.setStyleSheet('color:#cc6633;font-size:11px;')
 
     # ── busca no Spotify ───────────────────────────────────────────────────

@@ -10,7 +10,13 @@ pillow>=10.0.0
 pyinstaller>=6.0.0
 pulsectl>=22.0.0
 imageio-ffmpeg>=0.5.0
-git+https://github.com/zotify-dev/zotify.git
+# zotify fixado num commit específico (não em "main") — sem isso, cada
+# instalação em cada máquina/dia pode puxar um código diferente (e
+# potencialmente com bugs novos) do GitHub, mesmo com o mesmo comando.
+# librespot (dependência do zotify) não dá pra fixar aqui junto — o pip
+# rejeita duas URLs diferentes pro mesmo pacote — mas fica indiretamente
+# mais estável porque o setup.cfg desse commit do zotify não muda mais.
+git+https://github.com/zotify-dev/zotify.git@08d844fe3e644ae6cd9bea34a3b4982e61129f33
 # yt-dlp NÃO é dependência Python: o app baixa/atualiza sozinho o binário
 # standalone oficial em ~/.djmixplayer/bin (ver spotify_download.py), sem
 # depender de Python instalado no PC do usuário final.

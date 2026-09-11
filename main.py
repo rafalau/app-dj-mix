@@ -11741,6 +11741,16 @@ def main():
     log.info(f'DB: {DB_FILE}')
     log.info(f'Log: {LOG_FILE}')
 
+    # Autoteste de dependências (zotify/librespot/yt-dlp/ffmpeg) sem abrir
+    # nenhuma janela — útil pra diagnosticar um build/instalação incompleta
+    # numa máquina sem Python. Uso: DJMixPlayer.exe --selftest
+    if '--selftest' in sys.argv:
+        from spotify_download import run_import_selftest
+        report = run_import_selftest()
+        print(report)
+        log.info('Autoteste de dependências:\n' + report)
+        return
+
     if not HAS_PYGAME:
         log.warning('pygame não encontrado')
         print("AVISO: pygame não encontrado. Execute: pip install pygame")
