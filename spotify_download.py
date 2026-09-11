@@ -1490,6 +1490,7 @@ class SpotifyDownloadDialog(QDialog):
         self._folder_edit.setFixedHeight(34)
         btn_browse = QPushButton('···')
         btn_browse.setFixedSize(36, 34)
+        btn_browse.setAutoDefault(False)
         btn_browse.clicked.connect(self._browse_folder)
         folder_row.addWidget(self._folder_edit, 1)
         folder_row.addWidget(btn_browse)
@@ -1531,9 +1532,11 @@ class SpotifyDownloadDialog(QDialog):
         btn_row.addStretch()
         self._btn_cancel = QPushButton('Cancelar')
         self._btn_cancel.setObjectName('cancelBtn')
+        self._btn_cancel.setAutoDefault(False)
         self._btn_cancel.clicked.connect(self._cancel_download)
         self._btn_cancel.setEnabled(False)
         self._btn_close = QPushButton('Fechar')
+        self._btn_close.setAutoDefault(False)
         self._btn_close.clicked.connect(self.close)
         btn_row.addWidget(self._btn_cancel)
         btn_row.addWidget(self._btn_close)
@@ -1563,9 +1566,11 @@ class SpotifyDownloadDialog(QDialog):
         self._login_status_lbl.setObjectName('hint')
         self._btn_login = QPushButton('Entrar com Spotify')
         self._btn_login.setFixedHeight(30)
+        self._btn_login.setAutoDefault(False)
         self._btn_login.clicked.connect(self._on_login_clicked)
         self._btn_api_keys = QPushButton('🔑 API')
         self._btn_api_keys.setFixedHeight(30)
+        self._btn_api_keys.setAutoDefault(False)
         self._btn_api_keys.setToolTip(
             'Configurar Client ID/Secret próprios (developer.spotify.com) pra\n'
             'busca/metadados — evita o rate limit do client_id compartilhado.')
@@ -1577,13 +1582,17 @@ class SpotifyDownloadDialog(QDialog):
 
         # ── busca no Spotify (manual — só busca ao clicar/Enter, não a cada
         # tecla, pra não gastar cota da API à toa) ─────────────────────────
+        lbl_search = QLabel('BUSCAR')
+        lbl_search.setObjectName('section')
+        lay.addWidget(lbl_search)
         self._sp_search_edit = QLineEdit()
-        self._sp_search_edit.setPlaceholderText('Buscar música no Spotify (mín. 2 letras)...')
+        self._sp_search_edit.setPlaceholderText('Nome da música ou artista (mín. 2 letras)...')
         self._sp_search_edit.setFixedHeight(34)
         self._sp_search_edit.returnPressed.connect(self._do_sp_search)
         self._sp_search_edit.installEventFilter(self)
         self._btn_sp_search = QPushButton('Buscar')
         self._btn_sp_search.setFixedHeight(34)
+        self._btn_sp_search.setAutoDefault(False)
         self._btn_sp_search.clicked.connect(self._do_sp_search)
         sp_search_row = QHBoxLayout()
         sp_search_row.setSpacing(6)
@@ -1591,20 +1600,27 @@ class SpotifyDownloadDialog(QDialog):
         sp_search_row.addWidget(self._btn_sp_search)
         lay.addLayout(sp_search_row)
 
+        # a lista de resultados fica sempre visível (mesmo vazia, com uma
+        # dica) — trocar entre visível/oculta empurrava tudo que vem depois
+        # (link colado, qualidade, BAIXAR) de um jeito que parecia sobrepor
+        # e confundia; com o espaço sempre reservado isso não acontece mais
         self._sp_results_list = QListWidget()
-        self._sp_results_list.setFixedHeight(96)
-        self._sp_results_list.setVisible(False)
+        self._sp_results_list.setFixedHeight(110)
         self._sp_results_list.itemActivated.connect(self._on_sp_result_activated)
         self._sp_results_list.itemDoubleClicked.connect(self._on_sp_result_activated)
+        self._reset_sp_results_placeholder()
         lay.addWidget(self._sp_results_list)
 
+        lbl_paste = QLabel('OU COLE O LINK')
+        lbl_paste.setObjectName('section')
+        lay.addWidget(lbl_paste)
         self._sp_url_edit = QPlainTextEdit()
         self._sp_url_edit.setPlaceholderText(
             'https://open.spotify.com/track/...\n'
             'https://open.spotify.com/album/...\n'
             'https://open.spotify.com/playlist/...'
         )
-        self._sp_url_edit.setFixedHeight(90)
+        self._sp_url_edit.setFixedHeight(70)
         lay.addWidget(self._sp_url_edit)
 
         lbl_quality = QLabel('QUALIDADE')
@@ -1621,9 +1637,9 @@ class SpotifyDownloadDialog(QDialog):
         lay.addSpacing(2)
         self._btn_sp_download = QPushButton('BAIXAR')
         self._btn_sp_download.setFixedHeight(38)
+        self._btn_sp_download.setAutoDefault(False)
         self._btn_sp_download.clicked.connect(self._start_spotify_download)
         lay.addWidget(self._btn_sp_download)
-        lay.addStretch()
         return tab
 
     # ── aba YouTube Music ────────────────────────────────────────────────────
@@ -1633,13 +1649,17 @@ class SpotifyDownloadDialog(QDialog):
         lay.setContentsMargins(0, 10, 0, 0)
         lay.setSpacing(10)
 
+        lbl_search = QLabel('BUSCAR')
+        lbl_search.setObjectName('section')
+        lay.addWidget(lbl_search)
         self._yt_search_edit = QLineEdit()
-        self._yt_search_edit.setPlaceholderText('Buscar música no YouTube (mín. 2 letras)...')
+        self._yt_search_edit.setPlaceholderText('Nome da música ou artista (mín. 2 letras)...')
         self._yt_search_edit.setFixedHeight(34)
         self._yt_search_edit.returnPressed.connect(self._do_yt_search)
         self._yt_search_edit.installEventFilter(self)
         self._btn_yt_search = QPushButton('Buscar')
         self._btn_yt_search.setFixedHeight(34)
+        self._btn_yt_search.setAutoDefault(False)
         self._btn_yt_search.clicked.connect(self._do_yt_search)
         yt_search_row = QHBoxLayout()
         yt_search_row.setSpacing(6)
@@ -1648,27 +1668,30 @@ class SpotifyDownloadDialog(QDialog):
         lay.addLayout(yt_search_row)
 
         self._yt_results_list = QListWidget()
-        self._yt_results_list.setFixedHeight(96)
-        self._yt_results_list.setVisible(False)
+        self._yt_results_list.setFixedHeight(110)
         self._yt_results_list.itemActivated.connect(self._on_yt_result_activated)
         self._yt_results_list.itemDoubleClicked.connect(self._on_yt_result_activated)
+        self._reset_yt_results_placeholder()
         lay.addWidget(self._yt_results_list)
 
+        lbl_paste = QLabel('OU COLE O LINK')
+        lbl_paste.setObjectName('section')
+        lay.addWidget(lbl_paste)
         self._yt_url_edit = QPlainTextEdit()
         self._yt_url_edit.setPlaceholderText(
             'https://music.youtube.com/watch?v=...\n'
             'https://www.youtube.com/watch?v=...\n'
             'ou o nome da música — uma por linha'
         )
-        self._yt_url_edit.setFixedHeight(90)
+        self._yt_url_edit.setFixedHeight(70)
         lay.addWidget(self._yt_url_edit)
 
         lay.addSpacing(2)
         self._btn_yt_download = QPushButton('BAIXAR')
         self._btn_yt_download.setFixedHeight(38)
+        self._btn_yt_download.setAutoDefault(False)
         self._btn_yt_download.clicked.connect(self._start_youtube_download)
         lay.addWidget(self._btn_yt_download)
-        lay.addStretch()
         return tab
 
     # ── tema ───────────────────────────────────────────────────────────────
@@ -1848,32 +1871,43 @@ class SpotifyDownloadDialog(QDialog):
     # ── busca no Spotify ───────────────────────────────────────────────────
     def eventFilter(self, obj, event):
         if event.type() == event.Type.KeyPress and event.key() == Qt.Key.Key_Down:
-            if (obj is self._sp_search_edit and self._sp_results_list.isVisible()
-                    and self._sp_results_list.count()):
+            if obj is self._sp_search_edit and self._sp_results_list.count():
                 self._sp_results_list.setFocus()
                 self._sp_results_list.setCurrentRow(0)
                 return True
-            if (obj is self._yt_search_edit and self._yt_results_list.isVisible()
-                    and self._yt_results_list.count()):
+            if obj is self._yt_search_edit and self._yt_results_list.count():
                 self._yt_results_list.setFocus()
                 self._yt_results_list.setCurrentRow(0)
                 return True
         return super().eventFilter(obj, event)
 
+    @staticmethod
+    def _set_placeholder(list_widget: QListWidget, text: str) -> None:
+        """Preenche a lista com um único item informativo, sem seleção nem
+        clique — usado pro estado vazio/aguardando, já que a lista de
+        resultados agora fica sempre visível (nunca escondida) pra não
+        empurrar o resto do formulário de um jeito que parecia sobrepor."""
+        list_widget.clear()
+        item = QListWidgetItem(text)
+        item.setFlags(Qt.ItemFlag.NoItemFlags)
+        list_widget.addItem(item)
+
+    def _reset_sp_results_placeholder(self) -> None:
+        self._set_placeholder(self._sp_results_list, 'Os resultados da busca aparecem aqui.')
+
+    def _reset_yt_results_placeholder(self) -> None:
+        self._set_placeholder(self._yt_results_list, 'Os resultados da busca aparecem aqui.')
+
     def _do_sp_search(self) -> None:
         term = self._sp_search_edit.text().strip()
-        self._sp_results_list.clear()
-        self._sp_results_list.setVisible(True)
         if len(term) < 2:
-            item = QListWidgetItem('Digite ao menos 2 letras.')
-            item.setFlags(Qt.ItemFlag.NoItemFlags)
-            self._sp_results_list.addItem(item)
+            self._set_placeholder(self._sp_results_list, 'Digite ao menos 2 letras.')
             return
         if not self._logged_in:
-            item = QListWidgetItem('Faça login no Spotify (botão acima) para buscar.')
-            item.setFlags(Qt.ItemFlag.NoItemFlags)
-            self._sp_results_list.addItem(item)
+            self._set_placeholder(self._sp_results_list,
+                                   'Faça login no Spotify (botão acima) para buscar.')
             return
+        self._set_placeholder(self._sp_results_list, 'Buscando...')
         self._sp_search_req_id += 1
         worker = _SpotifySearchWorker(term, self._sp_search_req_id, self)
         worker.sig_result.connect(self._on_sp_search_result)
@@ -1891,12 +1925,10 @@ class SpotifyDownloadDialog(QDialog):
     def _on_sp_search_result(self, req_id: int, results: list) -> None:
         if req_id != self._sp_search_req_id:
             return   # resposta de uma busca já superada por uma mais recente
-        self._sp_results_list.clear()
         if not results:
-            item = QListWidgetItem('Nenhum resultado.')
-            item.setFlags(Qt.ItemFlag.NoItemFlags)
-            self._sp_results_list.addItem(item)
+            self._set_placeholder(self._sp_results_list, 'Nenhum resultado.')
             return
+        self._sp_results_list.clear()
         for r in results:
             item = QListWidgetItem(f"{r['name']} — {r['artists']}")
             item.setData(Qt.ItemDataRole.UserRole, r['id'])
@@ -1905,10 +1937,7 @@ class SpotifyDownloadDialog(QDialog):
     def _on_sp_search_error(self, req_id: int, msg: str) -> None:
         if req_id != self._sp_search_req_id:
             return
-        self._sp_results_list.clear()
-        item = QListWidgetItem(f'Erro na busca: {msg}')
-        item.setFlags(Qt.ItemFlag.NoItemFlags)
-        self._sp_results_list.addItem(item)
+        self._set_placeholder(self._sp_results_list, f'Erro na busca: {msg}')
 
     def _on_sp_result_activated(self, item: QListWidgetItem | None) -> None:
         # itemActivated/itemDoubleClicked passam item=None quando o duplo
@@ -1920,20 +1949,16 @@ class SpotifyDownloadDialog(QDialog):
             return
         self._append_url(self._sp_url_edit, f'https://open.spotify.com/track/{track_id}')
         self._sp_search_edit.clear()
-        self._sp_results_list.clear()
-        self._sp_results_list.setVisible(False)
+        self._reset_sp_results_placeholder()
         self._sp_search_edit.setFocus()
 
     # ── busca no YouTube Music (mesmo padrão da busca do Spotify) ──────────
     def _do_yt_search(self) -> None:
         term = self._yt_search_edit.text().strip()
-        self._yt_results_list.clear()
-        self._yt_results_list.setVisible(True)
         if len(term) < 2:
-            item = QListWidgetItem('Digite ao menos 2 letras.')
-            item.setFlags(Qt.ItemFlag.NoItemFlags)
-            self._yt_results_list.addItem(item)
+            self._set_placeholder(self._yt_results_list, 'Digite ao menos 2 letras.')
             return
+        self._set_placeholder(self._yt_results_list, 'Buscando...')
         self._yt_search_req_id += 1
         worker = _YtSearchWorker(term, self._yt_search_req_id, self)
         worker.sig_result.connect(self._on_yt_search_result)
@@ -1946,12 +1971,10 @@ class SpotifyDownloadDialog(QDialog):
     def _on_yt_search_result(self, req_id: int, results: list) -> None:
         if req_id != self._yt_search_req_id:
             return
-        self._yt_results_list.clear()
         if not results:
-            item = QListWidgetItem('Nenhum resultado.')
-            item.setFlags(Qt.ItemFlag.NoItemFlags)
-            self._yt_results_list.addItem(item)
+            self._set_placeholder(self._yt_results_list, 'Nenhum resultado.')
             return
+        self._yt_results_list.clear()
         for r in results:
             label = f"{r['title']} — {r['channel']}" if r['channel'] else r['title']
             item = QListWidgetItem(label)
@@ -1961,10 +1984,7 @@ class SpotifyDownloadDialog(QDialog):
     def _on_yt_search_error(self, req_id: int, msg: str) -> None:
         if req_id != self._yt_search_req_id:
             return
-        self._yt_results_list.clear()
-        item = QListWidgetItem(f'Erro na busca: {msg}')
-        item.setFlags(Qt.ItemFlag.NoItemFlags)
-        self._yt_results_list.addItem(item)
+        self._set_placeholder(self._yt_results_list, f'Erro na busca: {msg}')
 
     def _on_yt_result_activated(self, item: QListWidgetItem | None) -> None:
         if item is None:
@@ -1974,8 +1994,7 @@ class SpotifyDownloadDialog(QDialog):
             return
         self._append_url(self._yt_url_edit, url)
         self._yt_search_edit.clear()
-        self._yt_results_list.clear()
-        self._yt_results_list.setVisible(False)
+        self._reset_yt_results_placeholder()
         self._yt_search_edit.setFocus()
 
     @staticmethod
