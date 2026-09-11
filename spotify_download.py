@@ -793,6 +793,7 @@ class _ZotifyDownloadWorker(QThread):
     sig_status = pyqtSignal(str)                 # mensagem geral de status
     sig_search_done = pyqtSignal(list)            # nomes das músicas encontradas
     sig_song_progress = pyqtSignal(int, int, str)  # índice, percentual (0-100), mensagem
+    sig_song_downloaded = pyqtSignal(int, str)    # índice, caminho final do arquivo
     sig_overall = pyqtSignal(int, int)            # concluídas, total
     sig_error = pyqtSignal(str)
     sig_finished = pyqtSignal(int, list)          # nº de sucessos, lista de falhas
@@ -945,7 +946,19 @@ class _ZotifyDownloadWorker(QThread):
         # pra UI (sinais Qt) em vez de tentar escrever num console que não
         # existe (build windowed) e pra dar pra saber sucesso/falha por
         # música, já que download_track() nunca levanta/retorna erro.
-        state = {'idx': -1, 'error': False, 'success': False, 'skip': False, 'last_error': ''}
+        state = {'idx': -1, 'error': False, 'success': False, 'skip': False,
+                  'last_error': '', 'filepath': None}
+        # zotify não devolve o caminho final do arquivo em lugar nenhum — só
+        # aparece embutido nessa mensagem de log (já sanitizado, com eventual
+        # sufixo de colisão "_2" etc. resolvido); extrai dali pra dar pra
+        # inserir a faixa na playlist depois
+        _downloaded_re = re.compile(r'to "([^"]+)"')
+        # já pulada (música já existia): a mensagem de SKIP não traz o
+        # caminho, só o "song_name" (artista - título já sanitizado) — mas
+        # nosso OUTPUT template é sempre '{artist} - {song_name}.{ext}',
+        # exatamente esse song_name + extensão, então dá pra reconstruir
+        # (só reconstrói se o arquivo realmente existir, por segurança)
+        _skip_re = re.compile(r'SKIPPING: (.+?) \(SONG ALREADY')
 
         def _patched_print(channel, msg):
             if channel in (PrintChannel.ERRORS, PrintChannel.API_ERRORS):
@@ -955,8 +968,16 @@ class _ZotifyDownloadWorker(QThread):
                     state['last_error'] = lines[-1]
             elif channel == PrintChannel.DOWNLOADS:
                 state['success'] = True
+                m = _downloaded_re.search(str(msg))
+                if m:
+                    state['filepath'] = str(Path(self._output_dir) / m.group(1))
             elif channel == PrintChannel.SKIPS:
                 state['skip'] = True
+                m = _skip_re.search(str(msg))
+                if m:
+                    candidate = Path(self._output_dir) / f'{m.group(1)}.{self._format}'
+                    if candidate.is_file():
+                        state['filepath'] = str(candidate)
 
         def _patched_progress(iterable=None, desc=None, total=None, unit='it',
                                disable=False, unit_scale=False, unit_divisor=1000):
@@ -991,7 +1012,8 @@ class _ZotifyDownloadWorker(QThread):
                         self.sig_song_progress.emit(
                             i, 0, f'Tentativa {attempt}/{self.MAX_ATTEMPTS}')
                         time.sleep(self.RETRY_DELAY_S)
-                    state.update(error=False, success=False, skip=False, last_error='')
+                    state.update(error=False, success=False, skip=False,
+                                 last_error='', filepath=None)
                     try:
                         download_track(song['mode'], song['id'],
                                         extra_keys=song['extra'], disable_progressbar=True)
@@ -1007,6 +1029,8 @@ class _ZotifyDownloadWorker(QThread):
                 if success:
                     ok += 1
                     self.sig_song_progress.emit(i, 100, 'Done')
+                    if state['filepath']:
+                        self.sig_song_downloaded.emit(i, state['filepath'])
                 else:
                     failed.append(f"{song['display']} ({last_error})" if last_error else song['display'])
                     self.sig_song_progress.emit(i, 100, 'Error')
@@ -1230,6 +1254,7 @@ class _YtDlpWorker(QThread):
     sig_status = pyqtSignal(str)
     sig_search_done = pyqtSignal(list)
     sig_song_progress = pyqtSignal(int, int, str)
+    sig_song_downloaded = pyqtSignal(int, str)    # índice, caminho final do arquivo
     sig_overall = pyqtSignal(int, int)
     sig_error = pyqtSignal(str)
     sig_finished = pyqtSignal(int, list)
@@ -1305,6 +1330,8 @@ class _YtDlpWorker(QThread):
                     self.sig_song_progress.emit(i, 99, 'Sem capa (vídeo sem thumbnail)')
                 ok += 1
                 self.sig_song_progress.emit(i, 100, 'Done')
+                if filepath:
+                    self.sig_song_downloaded.emit(i, filepath)
             else:
                 failed.append(f"{entry['title']} ({last_err})" if last_err else entry['title'])
                 self.sig_song_progress.emit(i, 100, 'Error')
@@ -1435,6 +1462,11 @@ class _SpotifyApiKeysDialog(QDialog):
 class SpotifyDownloadDialog(QDialog):
     """Diálogo para baixar músicas/playlists do Spotify (via zotify) ou do YouTube (via yt-dlp)."""
 
+    # (caminho do arquivo, índice plano do painel/playlist) — mesmo formato
+    # de MusicSearchDialog.sig_add, pra reaproveitar o slot que já existe em
+    # MainWindow._add_search_result
+    sig_add_to_playlist = pyqtSignal(str, int)
+
     def __init__(self, default_folder: str = '', colors: dict | None = None, parent=None):
         super().__init__(parent)
         self.setWindowTitle('Baixar Música')
@@ -1451,6 +1483,7 @@ class SpotifyDownloadDialog(QDialog):
         )
         self._worker: _ZotifyDownloadWorker | _YtDlpWorker | None = None
         self._active_url_edit: QPlainTextEdit | None = None  # aba que disparou o download em curso
+        self._active_playlist_idx: int | None = None  # painel escolhido pra inserir automaticamente
         self._song_names: list[str] = []
         self._song_last_msg: dict[int, str] = {}
         self._silent_login_worker: _ZotifySilentLoginWorker | None = None
@@ -1615,39 +1648,69 @@ class SpotifyDownloadDialog(QDialog):
         sp_search_row.addWidget(self._btn_sp_search)
         lay.addLayout(sp_search_row)
 
-        # a lista de resultados fica sempre visível (mesmo vazia, com uma
-        # dica) — trocar entre visível/oculta empurrava tudo que vem depois
-        # (link colado, qualidade, BAIXAR) de um jeito que parecia sobrepor
-        # e confundia; com o espaço sempre reservado isso não acontece mais
+        # resultados da busca e "colar link" lado a lado — a lista de
+        # resultados fica sempre visível (mesmo vazia, com uma dica) em vez
+        # de aparecer/sumir, pra não empurrar o resto do formulário
+        sp_results_col = QVBoxLayout()
+        sp_results_col.setSpacing(6)
+        lbl_results = QLabel('RESULTADOS DA BUSCA')
+        lbl_results.setObjectName('section')
+        sp_results_col.addWidget(lbl_results)
         self._sp_results_list = QListWidget()
         self._sp_results_list.setFixedHeight(110)
         self._sp_results_list.itemActivated.connect(self._on_sp_result_activated)
         self._sp_results_list.itemDoubleClicked.connect(self._on_sp_result_activated)
         self._reset_sp_results_placeholder()
-        lay.addWidget(self._sp_results_list)
+        sp_results_col.addWidget(self._sp_results_list)
 
+        sp_paste_col = QVBoxLayout()
+        sp_paste_col.setSpacing(6)
         lbl_paste = QLabel('OU COLE O LINK')
         lbl_paste.setObjectName('section')
-        lay.addWidget(lbl_paste)
+        sp_paste_col.addWidget(lbl_paste)
         self._sp_url_edit = QPlainTextEdit()
         self._sp_url_edit.setPlaceholderText(
             'https://open.spotify.com/track/...\n'
             'https://open.spotify.com/album/...\n'
             'https://open.spotify.com/playlist/...'
         )
-        self._sp_url_edit.setFixedHeight(70)
-        lay.addWidget(self._sp_url_edit)
+        self._sp_url_edit.setFixedHeight(110)
+        sp_paste_col.addWidget(self._sp_url_edit)
 
+        sp_results_paste_row = QHBoxLayout()
+        sp_results_paste_row.setSpacing(14)
+        sp_results_paste_row.addLayout(sp_results_col, 1)
+        sp_results_paste_row.addLayout(sp_paste_col, 1)
+        lay.addLayout(sp_results_paste_row)
+
+        quality_col = QVBoxLayout()
+        quality_col.setSpacing(6)
         lbl_quality = QLabel('QUALIDADE')
         lbl_quality.setObjectName('section')
-        lay.addWidget(lbl_quality)
+        quality_col.addWidget(lbl_quality)
         self._quality_combo = QComboBox()
         self._quality_combo.setFixedHeight(32)
         self._quality_combo.addItem('Automática (recomendada)', 'auto')
         self._quality_combo.addItem('Alta — 320kbps (requer conta Premium)', 'very_high')
         self._quality_combo.addItem('Normal — 160kbps (Free ou Premium)', 'high')
         self._quality_combo.addItem('Baixa — 96kbps', 'normal')
-        lay.addWidget(self._quality_combo)
+        quality_col.addWidget(self._quality_combo)
+
+        playlist_col = QVBoxLayout()
+        playlist_col.setSpacing(6)
+        lbl_playlist = QLabel('INSERIR AUTOMATICAMENTE NA PLAYLIST')
+        lbl_playlist.setObjectName('section')
+        playlist_col.addWidget(lbl_playlist)
+        self._sp_playlist_combo = QComboBox()
+        self._sp_playlist_combo.setFixedHeight(32)
+        self._sp_playlist_combo.addItem('NENHUMA', None)
+        playlist_col.addWidget(self._sp_playlist_combo)
+
+        quality_playlist_row = QHBoxLayout()
+        quality_playlist_row.setSpacing(14)
+        quality_playlist_row.addLayout(quality_col, 1)
+        quality_playlist_row.addLayout(playlist_col, 1)
+        lay.addLayout(quality_playlist_row)
 
         lay.addSpacing(2)
         self._btn_sp_download = QPushButton('BAIXAR')
@@ -1682,24 +1745,45 @@ class SpotifyDownloadDialog(QDialog):
         yt_search_row.addWidget(self._btn_yt_search)
         lay.addLayout(yt_search_row)
 
+        yt_results_col = QVBoxLayout()
+        yt_results_col.setSpacing(6)
+        lbl_results = QLabel('RESULTADOS DA BUSCA')
+        lbl_results.setObjectName('section')
+        yt_results_col.addWidget(lbl_results)
         self._yt_results_list = QListWidget()
         self._yt_results_list.setFixedHeight(110)
         self._yt_results_list.itemActivated.connect(self._on_yt_result_activated)
         self._yt_results_list.itemDoubleClicked.connect(self._on_yt_result_activated)
         self._reset_yt_results_placeholder()
-        lay.addWidget(self._yt_results_list)
+        yt_results_col.addWidget(self._yt_results_list)
 
+        yt_paste_col = QVBoxLayout()
+        yt_paste_col.setSpacing(6)
         lbl_paste = QLabel('OU COLE O LINK')
         lbl_paste.setObjectName('section')
-        lay.addWidget(lbl_paste)
+        yt_paste_col.addWidget(lbl_paste)
         self._yt_url_edit = QPlainTextEdit()
         self._yt_url_edit.setPlaceholderText(
             'https://music.youtube.com/watch?v=...\n'
             'https://www.youtube.com/watch?v=...\n'
             'ou o nome da música — uma por linha'
         )
-        self._yt_url_edit.setFixedHeight(70)
-        lay.addWidget(self._yt_url_edit)
+        self._yt_url_edit.setFixedHeight(110)
+        yt_paste_col.addWidget(self._yt_url_edit)
+
+        yt_results_paste_row = QHBoxLayout()
+        yt_results_paste_row.setSpacing(14)
+        yt_results_paste_row.addLayout(yt_results_col, 1)
+        yt_results_paste_row.addLayout(yt_paste_col, 1)
+        lay.addLayout(yt_results_paste_row)
+
+        lbl_playlist = QLabel('INSERIR AUTOMATICAMENTE NA PLAYLIST')
+        lbl_playlist.setObjectName('section')
+        lay.addWidget(lbl_playlist)
+        self._yt_playlist_combo = QComboBox()
+        self._yt_playlist_combo.setFixedHeight(32)
+        self._yt_playlist_combo.addItem('NENHUMA', None)
+        lay.addWidget(self._yt_playlist_combo)
 
         lay.addSpacing(2)
         self._btn_yt_download = QPushButton('BAIXAR')
@@ -2025,6 +2109,21 @@ class SpotifyDownloadDialog(QDialog):
             self._folder = default_download_folder(music_folder)
             self._folder_edit.setText(self._folder)
 
+    def set_playlists(self, names: list[str]) -> None:
+        """Popula os combos "inserir automaticamente na playlist" das duas
+        abas — chamado pelo MainWindow ao abrir o diálogo (nomes podem ter
+        mudado desde a última vez)."""
+        for combo in (self._sp_playlist_combo, self._yt_playlist_combo):
+            current = combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem('NENHUMA', None)
+            for i, name in enumerate(names):
+                combo.addItem(name, i)
+            idx = combo.findText(current)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+            combo.blockSignals(False)
+
     def _browse_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, 'Pasta de destino', self._folder)
         if folder:
@@ -2065,6 +2164,7 @@ class SpotifyDownloadDialog(QDialog):
         queries = [line.strip() for line in raw.splitlines() if line.strip()]
         self._reset_progress_ui()
         self._active_url_edit = self._sp_url_edit
+        self._active_playlist_idx = self._sp_playlist_combo.currentData()
         self._log(f'Iniciando Spotify: {len(queries)} link(s).')
         quality = self._quality_combo.currentData() or 'auto'
         self._launch_worker(_ZotifyDownloadWorker(queries, self._folder, quality=quality, parent=self))
@@ -2077,6 +2177,7 @@ class SpotifyDownloadDialog(QDialog):
         queries = [line.strip() for line in raw.splitlines() if line.strip()]
         self._reset_progress_ui()
         self._active_url_edit = self._yt_url_edit
+        self._active_playlist_idx = self._yt_playlist_combo.currentData()
         self._log(f'Iniciando YouTube Music: {len(queries)} link(s)/busca(s).')
         self._launch_worker(_YtDlpWorker(queries, self._folder, parent=self))
 
@@ -2086,10 +2187,19 @@ class SpotifyDownloadDialog(QDialog):
         worker.sig_status.connect(self._log)
         worker.sig_search_done.connect(self._on_search_done)
         worker.sig_song_progress.connect(self._on_song_progress)
+        worker.sig_song_downloaded.connect(self._on_song_downloaded)
         worker.sig_overall.connect(self._on_overall_progress)
         worker.sig_error.connect(self._on_error)
         worker.sig_finished.connect(self._on_finished)
         worker.start()
+
+    def _on_song_downloaded(self, idx: int, filepath: str) -> None:
+        """Chamado quando UMA música termina de baixar com sucesso (não em
+        skip) — se o usuário escolheu uma playlist, insere já no final dela."""
+        if self._active_playlist_idx is not None:
+            self.sig_add_to_playlist.emit(filepath, self._active_playlist_idx)
+            name = self._song_names[idx] if 0 <= idx < len(self._song_names) else filepath
+            self._log(f'  → adicionada à playlist: {name}')
 
     def _cancel_download(self) -> None:
         if self._worker:

@@ -11098,9 +11098,13 @@ class MainWindow(QMainWindow):
         from spotify_download import SpotifyDownloadDialog
         if self._download_dlg is None:
             self._download_dlg = SpotifyDownloadDialog(self._music_folder, colors=C, parent=self)
+            self._download_dlg.sig_add_to_playlist.connect(self._add_search_result)
         else:
             self._download_dlg.set_default_folder(self._music_folder)
             self._download_dlg.apply_colors(C)
+        # atualiza nomes das playlists (podem ter sido renomeadas)
+        all_panels = [p for pg in self._pages for p in pg.get_panels()]
+        self._download_dlg.set_playlists([p._name for p in all_panels])
         self._download_dlg.show()
         self._download_dlg.raise_()
         self._download_dlg.activateWindow()
