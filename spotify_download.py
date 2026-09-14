@@ -33,7 +33,9 @@ import threading
 import time
 import types
 import urllib.request
+from http.server import BaseHTTPRequestHandler as _BaseHTTPRequestHandler, HTTPServer as _HTTPServer
 from pathlib import Path
+from urllib.parse import urlparse as _urlparse, parse_qs as _parse_qs
 
 from PyQt6.QtCore import Qt, QSize, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
@@ -137,8 +139,197 @@ class _ClientCredentialsToken:
             return cls._token
 
 
+# ── autorização de usuário pra playlists ────────────────────────────────────
+# A Spotify bloqueia "faixas de playlist" (/v1/playlists/{id}/tracks) pra
+# qualquer app sem um usuário de verdade autorizado — nem Client Credentials
+# (nossas chaves, app-only) nem o client_id compartilhado do zotify/librespot
+# (sujeito a rate limit global) servem, mesmo pra playlists públicas oficiais
+# da própria Spotify. É um bloqueio deliberado da Spotify, não um bug daqui —
+# confirmado testando contra "Today's Top Hits" (playlist oficial): 403 em
+# ambos os casos. A única forma de ler isso é um token de USUÁRIO de verdade
+# (Authorization Code), pedido com as mesmas chaves (Client ID/Secret) que o
+# usuário já configura em _SpotifyApiKeysDialog — dá cota isolada (evita o
+# rate limit compartilhado) e permissão de verdade (evita o 403).
+_PLAYLIST_OAUTH_REDIRECT_URI = 'http://127.0.0.1:8888/callback'
+_PLAYLIST_OAUTH_SCOPE = 'playlist-read-private playlist-read-collaborative'
+
+
+def _playlist_oauth_path() -> Path:
+    return Path.home() / '.djmixplayer' / 'spotify_playlist_oauth.json'
+
+
+def _save_playlist_oauth_tokens(data: dict) -> None:
+    """Salva access_token/refresh_token — a Spotify só manda refresh_token na
+    primeira autorização; se um refresh não devolver um novo, preserva o
+    antigo (senão perderíamos a capacidade de renovar no futuro)."""
+    path = _playlist_oauth_path()
+    payload = {
+        'access_token': data.get('access_token', ''),
+        'refresh_token': data.get('refresh_token') or '',
+        'expires_at': time.time() + data.get('expires_in', 3600) - 30,
+    }
+    if not payload['refresh_token']:
+        payload['refresh_token'] = _load_playlist_oauth_tokens().get('refresh_token', '')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(payload, f)
+
+
+def _load_playlist_oauth_tokens() -> dict:
+    try:
+        with open(_playlist_oauth_path(), encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _has_playlist_authorization() -> bool:
+    return bool(_load_playlist_oauth_tokens().get('refresh_token'))
+
+
+def _revoke_playlist_authorization() -> None:
+    try:
+        _playlist_oauth_path().unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _get_playlist_user_token(client_id: str, client_secret: str) -> str | None:
+    """Token de usuário (escopo de playlists) com cache/refresh automático.
+    None se o usuário nunca autorizou (aí quem chama cai pro Client
+    Credentials, que funciona pra tudo de playlist EXCETO a lista de
+    faixas)."""
+    import requests
+    tokens = _load_playlist_oauth_tokens()
+    if not tokens.get('refresh_token'):
+        return None
+    if tokens.get('access_token') and time.time() < tokens.get('expires_at', 0):
+        return tokens['access_token']
+    try:
+        resp = requests.post(
+            'https://accounts.spotify.com/api/token',
+            data={'grant_type': 'refresh_token', 'refresh_token': tokens['refresh_token']},
+            auth=(client_id, client_secret), timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception:
+        return None
+    _save_playlist_oauth_tokens(data)
+    return data.get('access_token')
+
+
+class _OAuthCallbackHandler(_BaseHTTPRequestHandler):
+    """Handler mínimo pro redirect_uri local (127.0.0.1:8888/callback) —
+    só captura ?code=/?state=/?error= e mostra uma página estática de
+    confirmação; não serve mais nada além dessa única requisição."""
+
+    def do_GET(self):
+        query = _parse_qs(_urlparse(self.path).query)
+        self.server.oauth_result = {
+            'code': query.get('code', [None])[0],
+            'state': query.get('state', [None])[0],
+            'error': query.get('error', [None])[0],
+        }
+        ok = bool(self.server.oauth_result['code'])
+        msg = ('Autorização concluída — pode fechar esta janela.' if ok else
+               f"Falha na autorização: {self.server.oauth_result['error'] or 'desconhecida'}")
+        body = f'<html><body style="font-family:sans-serif;padding:2em">' \
+               f'<h2>{msg}</h2></body></html>'.encode('utf-8')
+        self.send_response(200 if ok else 400)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        pass  # silencia o log padrão do http.server (iria pro console/nada)
+
+
+def _run_oauth_callback_server(timeout: float = 180.0) -> dict:
+    """Sobe um servidor HTTP local só pra essa autorização e espera o
+    redirect da Spotify (com code=/error=) dentro do prazo total. Não
+    desliga na primeira requisição que chegar: o navegador (ou uma extensão)
+    pode bater em 127.0.0.1:8888 com algo irrelevante antes do redirect de
+    verdade (ex.: um pré-carregamento) — um servidor "atende 1 e desliga"
+    fecharia a porta bem na hora que o redirect real chegasse, dando
+    ERR_CONNECTION_REFUSED no navegador (visto na prática)."""
+    server = _HTTPServer(('127.0.0.1', 8888), _OAuthCallbackHandler)
+    deadline = time.time() + timeout
+    try:
+        while time.time() < deadline:
+            server.timeout = max(0.1, deadline - time.time())
+            server.oauth_result = None
+            server.handle_request()
+            result = server.oauth_result
+            if result and (result.get('code') or result.get('error')):
+                return result
+    finally:
+        server.server_close()
+    return {'code': None, 'state': None, 'error': 'timeout'}
+
+
+class _PlaylistAuthWorker(QThread):
+    """Login OAuth (Authorization Code, não Client Credentials) usando o
+    Client ID/Secret que o usuário já configurou — pede escopo de leitura de
+    playlists, algo que Client Credentials nunca pode ter (é um fluxo
+    app-only, sem conceito de usuário)."""
+    sig_auth_url = pyqtSignal(str)
+    sig_done = pyqtSignal(bool, str)  # ok, erro
+
+    def run(self) -> None:
+        import secrets
+        import urllib.parse
+        try:
+            client_id, client_secret = _load_spotify_api_creds()
+            if not (client_id and client_secret):
+                self.sig_done.emit(False, 'Configure Client ID/Secret primeiro (acima).')
+                return
+            state = secrets.token_urlsafe(16)
+            auth_url = 'https://accounts.spotify.com/authorize?' + urllib.parse.urlencode({
+                'response_type': 'code',
+                'client_id': client_id,
+                'scope': _PLAYLIST_OAUTH_SCOPE,
+                'redirect_uri': _PLAYLIST_OAUTH_REDIRECT_URI,
+                'state': state,
+            })
+            self.sig_auth_url.emit(auth_url)
+            result = _run_oauth_callback_server()
+            if not result.get('code'):
+                self.sig_done.emit(False, result.get('error') or 'Login cancelado ou expirou.')
+                return
+            if result.get('state') != state:
+                self.sig_done.emit(False, 'Resposta inesperada da Spotify (state não confere).')
+                return
+            import requests
+            resp = requests.post(
+                'https://accounts.spotify.com/api/token',
+                data={'grant_type': 'authorization_code', 'code': result['code'],
+                      'redirect_uri': _PLAYLIST_OAUTH_REDIRECT_URI},
+                auth=(client_id, client_secret), timeout=15)
+            resp.raise_for_status()
+            _save_playlist_oauth_tokens(resp.json())
+        except Exception as exc:
+            self.sig_done.emit(False, _short_exc(exc))
+            return
+        self.sig_done.emit(True, '')
+
+
 _TRACKS_BATCH_RE = re.compile(
     r'^(https://api\.spotify\.com/v1/tracks)\?ids=([^&,]+)(&.*)?$')
+
+_PLAYLIST_TRACKS_RE = re.compile(
+    r'^(https://api\.spotify\.com/v1/playlists/[^/?]+)/tracks((?:\?.*)?)$')
+
+
+def _rewrite_playlist_tracks_endpoint(url: str) -> str:
+    """'/v1/playlists/{id}/tracks' -> '/v1/playlists/{id}/items': a Spotify
+    removeu de vez o endpoint /tracks (fevereiro de 2026) — hoje só existe
+    /items, que também mudou o formato da resposta (chave 'item', não mais
+    'track'; ver ajuste correspondente em _resolve_queries)."""
+    m = _PLAYLIST_TRACKS_RE.match(url)
+    if not m:
+        return url
+    return f'{m.group(1)}/items{m.group(2)}'
 
 
 def _rewrite_single_track_batch(url: str) -> tuple[str, bool]:
@@ -158,13 +349,22 @@ def _rewrite_single_track_batch(url: str) -> tuple[str, bool]:
 def _client_credentials_get(url: str, client_id: str, client_secret: str,
                              params: dict | None = None):
     import requests
-    token = _ClientCredentialsToken.get(client_id, client_secret)
+    # "/v1/playlists/..." exige usuário de verdade (ver bloco de autorização
+    # de playlists acima) — Client Credentials nem chega a tentar nesse caso
+    # se já tiver token de usuário autorizado; senão cai no de sempre (que
+    # ainda funciona pros METADADOS da playlist, só não pras faixas)
+    token = None
+    if '/playlists/' in url:
+        token = _get_playlist_user_token(client_id, client_secret)
+    if not token:
+        token = _ClientCredentialsToken.get(client_id, client_secret)
     headers = {'Authorization': f'Bearer {token}', 'Accept': 'application/json'}
     # market=from_token só existe com um usuário logado (é a lógica de
     # "mercado do usuário") — sem sessão de usuário (Client Credentials), tem
     # que vir um mercado explícito, senão a Spotify rejeita o request
     url = url.replace('market=from_token', 'market=US')
     url, was_single_track_batch = _rewrite_single_track_batch(url)
+    url = _rewrite_playlist_tracks_endpoint(url)
     r = requests.get(url, headers=headers, params=params, timeout=15)
     try:
         body = r.json()
@@ -848,8 +1048,11 @@ class _ZotifyDownloadWorker(QThread):
                     pname, _owner = get_playlist_info(playlist_id)
                     enum = 1
                     for song in get_playlist_songs(playlist_id):
-                        tr = song.get(TRACK)
-                        if not tr or not tr.get(ID):
+                        # a Spotify trocou /tracks (removido em fev/2026) por
+                        # /items — resposta nova usa a chave 'item', não mais
+                        # 'track' (ver _rewrite_playlist_tracks_endpoint)
+                        tr = song.get('item') or song.get(TRACK)
+                        if not tr or not tr.get(ID) or tr.get('type') == 'episode':
                             continue
                         resolved.append({
                             'id': tr[ID], 'mode': 'playlist',
@@ -1419,6 +1622,25 @@ class _SpotifyApiKeysDialog(QDialog):
         howto.setStyleSheet(f"color:{C['text_dim']};font-size:11px;")
         root.addWidget(howto)
 
+        # ── autorização pra playlists ────────────────────────────────────
+        # A Spotify bloqueia a leitura de faixas de playlist pra qualquer app
+        # sem usuário autorizado — nem com essas chaves (Client Credentials,
+        # que é "app-only"), nem com o login normal do app (client_id
+        # compartilhado, sujeito a rate limit). Precisa desse passo a mais,
+        # só pra playlists (álbuns e faixas avulsas já funcionam sem isso).
+        root.addWidget(QLabel('PLAYLISTS (opcional)'))
+        self._playlist_worker: _PlaylistAuthWorker | None = None
+        self._playlist_status_lbl = QLabel('')
+        self._playlist_status_lbl.setWordWrap(True)
+        self._btn_playlist_auth = QPushButton()
+        self._btn_playlist_auth.setFixedHeight(30)
+        self._btn_playlist_auth.clicked.connect(self._on_playlist_auth_clicked)
+        playlist_row = QHBoxLayout()
+        playlist_row.addWidget(self._playlist_status_lbl, 1)
+        playlist_row.addWidget(self._btn_playlist_auth)
+        root.addLayout(playlist_row)
+        self._refresh_playlist_auth_status()
+
         btn_row = QHBoxLayout()
         btn_row.addStretch()
         btn_clear = QPushButton('Remover')
@@ -1457,6 +1679,48 @@ class _SpotifyApiKeysDialog(QDialog):
         self._id_edit.clear()
         self._secret_edit.clear()
         self.accept()
+
+    # ── autorização pra playlists ────────────────────────────────────────
+    def _refresh_playlist_auth_status(self) -> None:
+        if _has_playlist_authorization():
+            self._playlist_status_lbl.setText('✔ Playlists autorizadas.')
+            self._btn_playlist_auth.setText('Trocar de conta')
+        else:
+            self._playlist_status_lbl.setText(
+                'Sem autorização — baixar playlists (não álbuns/faixas) vai falhar.')
+            self._btn_playlist_auth.setText('Autorizar playlists')
+
+    def _on_playlist_auth_clicked(self) -> None:
+        client_id, client_secret = self._id_edit.text().strip(), self._secret_edit.text().strip()
+        if not (client_id and client_secret):
+            QMessageBox.warning(self, 'Autorizar playlists',
+                                 'Preencha e salve o Client ID/Secret primeiro.')
+            return
+        if client_id != _load_spotify_api_creds()[0]:
+            _save_spotify_api_creds(client_id, client_secret)
+        if _has_playlist_authorization():
+            _revoke_playlist_authorization()
+        self._btn_playlist_auth.setEnabled(False)
+        self._playlist_status_lbl.setText('Abrindo o navegador para autorizar playlists...')
+        self._playlist_worker = _PlaylistAuthWorker(self)
+        self._playlist_worker.sig_auth_url.connect(self._on_playlist_auth_url)
+        self._playlist_worker.sig_done.connect(self._on_playlist_auth_done)
+        self._playlist_worker.start()
+
+    def _on_playlist_auth_url(self, url: str) -> None:
+        self._playlist_status_lbl.setText(
+            'Autorize no navegador que abriu. Se não abriu sozinho, copie: ' + url)
+        try:
+            QDesktopServices.openUrl(QUrl(url))
+        except Exception:
+            pass
+
+    def _on_playlist_auth_done(self, ok: bool, err: str) -> None:
+        self._btn_playlist_auth.setEnabled(True)
+        if ok:
+            self._refresh_playlist_auth_status()
+        else:
+            self._playlist_status_lbl.setText(f'Falha: {err}' if err else 'Cancelado.')
 
 
 class SpotifyDownloadDialog(QDialog):
