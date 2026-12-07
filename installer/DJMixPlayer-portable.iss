@@ -1,5 +1,5 @@
 #define AppName "DJ Mix Player"
-#define AppVersion "1.4.7"
+#define AppVersion "1.4.8"
 #define AppExeName "DJMixPlayer.exe"
 
 [Setup]
