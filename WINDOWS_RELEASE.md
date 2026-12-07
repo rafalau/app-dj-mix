@@ -80,3 +80,14 @@ já resolvi do lado de cá.
 - Não precisa subir nada pro GitHub (não usamos mais Releases lá).
 - Não precisa mexer no número de versão em `version.py`/`installer\DJMixPlayer.iss`
   — isso é decidido junto com a release do Linux antes de você buildar.
+
+
+## Build do executável portátil (arquivo único)
+
+Na raiz do projeto, com Python 3.12 x64, Git e Inno Setup 6 instalados:
+
+1. Instale as dependências com `py -3.12 -m pip install -r requirements.txt`.
+2. Gere o executável com `py -3.12 -m PyInstaller --noconfirm djmix_portable.spec`
+   (sai em `dist\DJMixPlayer.exe`, com o Python já incluído — abre com dois cliques).
+3. Opcional: compile `installer\DJMixPlayer-portable.iss` no Inno Setup para gerar
+   um instalador desse executável em `dist\installer\`.

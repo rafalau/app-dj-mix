@@ -621,7 +621,7 @@ def run_startup_update_check(parent_widget: QWidget, colors: dict) -> None:
     worker.start()
 
 
-def run_import_selftest() -> str:
+def run_import_selftest(*, check_spotify_https: bool = False) -> str:
     """Verifica se cada dependência pesada (zotify, librespot, yt-dlp,
     ffmpeg etc.) importa e funciona de verdade — não só "importou sem
     erro", mas exercita um pedaço real de cada uma (ex.: instanciar um
@@ -689,6 +689,14 @@ def run_import_selftest() -> str:
         if not ver:
             raise RuntimeError('yt-dlp --version não retornou nada')
 
+    def _check_spotify_https() -> None:
+        import requests
+        from librespot.core import ApResolver
+        response = requests.get(ApResolver.base_url, params={'type': 'accesspoint'}, timeout=10)
+        response.raise_for_status()
+        if not response.json().get('accesspoint'):
+            raise RuntimeError('A resposta do Spotify não trouxe pontos de acesso.')
+
     check('zotify (import + submódulos)', _check_zotify)
     check('librespot (import + Session.Configuration)', _check_librespot)
     check('Cryptodome (cifra AES de teste)', _check_crypto)
@@ -696,6 +704,8 @@ def run_import_selftest() -> str:
     check('pwinput / tabulate / tqdm / zeroconf / websocket (import)', _check_misc)
     check('ffmpeg (binário, roda -version)', _check_ffmpeg)
     check('yt-dlp (binário, baixa se preciso, roda --version)', _check_ytdlp)
+    if check_spotify_https:
+        check('Spotify HTTPS (conexão sem credenciais)', _check_spotify_https)
 
     frozen = getattr(sys, 'frozen', False)
     header = (

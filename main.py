@@ -7,6 +7,7 @@ import sys
 import os
 import io
 import json
+import base64
 import math
 import time
 import random
@@ -14,12 +15,16 @@ import hashlib
 import tempfile
 import threading
 import unicodedata
+import re
+from html import unescape
 import urllib.request
 import sqlite3
 import logging
 import traceback
 from pathlib import Path
-from collections import OrderedDict
+from collections import Counter, OrderedDict
+from contextlib import contextmanager
+from bisect import bisect_right
 
 try:
     from version import APP_VERSION, APP_NAME, APP_AUTHOR
@@ -38,12 +43,12 @@ from PyQt6.QtWidgets import (
     QGridLayout, QLabel, QPushButton, QListWidget, QListWidgetItem,
     QLineEdit, QComboBox, QFileDialog, QMessageBox, QMenu,
     QTabWidget, QSizePolicy, QFrame, QScrollArea, QDialog, QSplashScreen, QProgressBar,
-    QListView, QAbstractButton, QStackedWidget,
+    QListView, QAbstractButton, QStackedWidget, QSlider, QCheckBox,
 )
-from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal, QObject, QMimeData, QUrl, QPointF, QRectF, QSize, QPoint, QAbstractListModel, QModelIndex
+from PyQt6.QtCore import Qt, QTime, QTimer, QThread, pyqtSignal, QObject, QMimeData, QUrl, QPointF, QRectF, QSize, QPoint, QAbstractListModel, QModelIndex, QBuffer, QIODevice, QLockFile
 from PyQt6.QtGui import (QPainter, QColor, QLinearGradient, QRadialGradient, QFont,
                          QDragEnterEvent, QDropEvent, QPolygonF, QFontDatabase,
-                         QPixmap, QIcon, QPen, QShortcut, QKeySequence, QCursor, QImage)
+                         QPixmap, QIcon, QPen, QShortcut, QKeySequence, QCursor, QImage, QImageReader)
 
 # ── Optional backends ─────────────────────────────────────────────────────────
 try:
@@ -901,6 +906,15 @@ def _setup_logging() -> logging.Logger:
 log = _setup_logging()
 
 
+def _database_is_busy(error: Exception) -> bool:
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    code = getattr(error, 'sqlite_errorcode', None)
+    if code is not None:
+        return (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    return 'locked' in str(error).lower() or 'busy' in str(error).lower()
+
+
 class Database:
     """SQLite persistence layer. WAL mode for fast concurrent reads."""
 
@@ -909,6 +923,7 @@ class Database:
         id           INTEGER PRIMARY KEY,
         path         TEXT    UNIQUE NOT NULL,
         display_name TEXT    NOT NULL DEFAULT '',
+        custom_name  INTEGER NOT NULL DEFAULT 0,
         mtime        REAL    DEFAULT 0,
         missing      INTEGER DEFAULT 0
     );
@@ -918,6 +933,9 @@ class Database:
         panel  INTEGER NOT NULL,
         name   TEXT    NOT NULL DEFAULT '',
         repeat INTEGER DEFAULT 0,
+        sequential INTEGER NOT NULL DEFAULT 1,
+        overlay INTEGER NOT NULL DEFAULT 0,
+        artist_column_fraction REAL,
         UNIQUE(page, panel)
     );
     CREATE TABLE IF NOT EXISTS playlist_tracks (
@@ -983,58 +1001,70 @@ class Database:
         if self._conn is not None:
             return
         DB_FILE.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(DB_FILE), check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        self._conn.executescript(self._SCHEMA)
-        try:
-            self._conn.execute("ALTER TABLE tracks ADD COLUMN default_cue INTEGER DEFAULT -1")
-        except sqlite3.OperationalError:
-            pass   # coluna já existe
-        try:
-            self._conn.execute("ALTER TABLE playlists ADD COLUMN automix INTEGER DEFAULT 0")
-        except sqlite3.OperationalError:
-            pass
-        try:
-            self._conn.execute("ALTER TABLE playlists ADD COLUMN automix_fade_secs INTEGER DEFAULT 5")
-        except sqlite3.OperationalError:
-            pass
+        for attempt in range(2):
+            conn = sqlite3.connect(str(DB_FILE), timeout=3.0, check_same_thread=False)
+            self._conn = conn
+            try:
+                if conn.execute("PRAGMA journal_mode").fetchone()[0] != 'wal':
+                    conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA foreign_keys=ON")
+                self._initialize_schema()
+                return
+            except Exception as error:
+                self.close()
+                if attempt or not _database_is_busy(error):
+                    raise
+                log.info('Banco em uso durante a abertura; tentando novamente')
+                time.sleep(0.25)
+
+    def _initialize_schema(self):
+        # Mantém a leitura das colunas e as alterações na mesma transação.
+        self._conn.executescript("BEGIN IMMEDIATE;\n" + self._SCHEMA)
+        for table, columns in (
+            ('tracks', {'custom_name': 'INTEGER NOT NULL DEFAULT 0',
+                        'default_cue': 'INTEGER DEFAULT -1'}),
+            ('playlists', {'automix': 'INTEGER DEFAULT 0',
+                           'automix_fade_secs': 'INTEGER DEFAULT 5',
+                           'sequential': 'INTEGER NOT NULL DEFAULT 1',
+                           'overlay': 'INTEGER NOT NULL DEFAULT 0',
+                           'artist_column_fraction': 'REAL'}),
+        ):
+            existing = {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})")}
+            for column, definition in columns.items():
+                if column not in existing:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
         # Migra cue_points para suportar slot 0-5 (era 0-4)
         row = self._conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='cue_points'"
         ).fetchone()
         if row and 'AND 4' in row[0]:
-            self._conn.executescript("""
-                BEGIN;
+            self._conn.execute("""
                 CREATE TABLE cue_points_new (
                     track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
                     slot     INTEGER NOT NULL CHECK(slot BETWEEN 0 AND 5),
                     position REAL    NOT NULL,
                     fade_in  INTEGER DEFAULT 1,
                     PRIMARY KEY (track_id, slot)
-                );
-                INSERT INTO cue_points_new SELECT * FROM cue_points;
-                DROP TABLE cue_points;
-                ALTER TABLE cue_points_new RENAME TO cue_points;
-                COMMIT;
+                )
             """)
+            self._conn.execute("INSERT INTO cue_points_new SELECT * FROM cue_points")
+            self._conn.execute("DROP TABLE cue_points")
+            self._conn.execute("ALTER TABLE cue_points_new RENAME TO cue_points")
         # Migra play_deck_slots de 64 para 128 slots
         pd_row = self._conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='play_deck_slots'"
         ).fetchone()
         if pd_row and 'AND 63' in pd_row[0]:
-            self._conn.executescript("""
-                BEGIN;
+            self._conn.execute("""
                 CREATE TABLE play_deck_slots_new (
                     slot     INTEGER PRIMARY KEY CHECK(slot BETWEEN 0 AND 127),
                     track_id INTEGER REFERENCES tracks(id)
-                );
-                INSERT INTO play_deck_slots_new SELECT * FROM play_deck_slots;
-                DROP TABLE play_deck_slots;
-                ALTER TABLE play_deck_slots_new RENAME TO play_deck_slots;
-                COMMIT;
+                )
             """)
+            self._conn.execute("INSERT INTO play_deck_slots_new SELECT * FROM play_deck_slots")
+            self._conn.execute("DROP TABLE play_deck_slots")
+            self._conn.execute("ALTER TABLE play_deck_slots_new RENAME TO play_deck_slots")
         self.ensure_default_profile()
         self._conn.commit()
 
@@ -1048,7 +1078,9 @@ class Database:
         """Insert or update a track; return its id."""
         cur = self._conn.execute(
             "INSERT INTO tracks(path, display_name, mtime) VALUES(?,?,?) "
-            "ON CONFLICT(path) DO UPDATE SET display_name=excluded.display_name, mtime=excluded.mtime "
+            "ON CONFLICT(path) DO UPDATE SET "
+            "display_name=CASE WHEN tracks.custom_name THEN tracks.display_name ELSE excluded.display_name END, "
+            "mtime=excluded.mtime "
             "RETURNING id", (path, display_name, mtime))
         row = cur.fetchone()
         if row:
@@ -1072,10 +1104,17 @@ class Database:
             [(v, k) for k, v in flags.items()])
         self._conn.commit()
 
-    def update_track_name(self, path: str, name: str, mtime: float) -> None:
-        self._conn.execute(
-            "UPDATE tracks SET display_name=?, mtime=? WHERE path=?", (name, mtime, path))
-        self._conn.commit()
+    def get_track_name(self, path: str) -> str:
+        row = self._conn.execute("SELECT display_name FROM tracks WHERE path=?", (path,)).fetchone()
+        return row[0] if row else ''
+
+    def set_track_name(self, path: str, name: str, mtime: float, *, custom: bool) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO tracks(path, display_name, mtime, custom_name) VALUES(?,?,?,?) "
+                "ON CONFLICT(path) DO UPDATE SET display_name=excluded.display_name, "
+                "mtime=excluded.mtime, custom_name=excluded.custom_name",
+                (path, name, mtime, int(custom)))
 
     def get_all_paths(self) -> list[str]:
         rows = self._conn.execute("SELECT path FROM tracks").fetchall()
@@ -1116,11 +1155,23 @@ class Database:
         self._conn.commit()
 
     # ── playlists ──────────────────────────────────────────────────────────
+    @staticmethod
+    def normalize_column_fraction(value) -> float | None:
+        try:
+            fraction = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not -float('inf') < fraction < float('inf'):
+            return None
+        return max(0.18, min(0.82, fraction))
+
     def load_playlists(self) -> list[list[dict]]:
-        """Return 8 pages × N panels as list[list[dict{name,repeat,songs}]]."""
+        """Return the playlists and their settings grouped by page."""
         pages: list[list[dict]] = [[] for _ in range(8)]
         pls = self._conn.execute(
-            "SELECT id, page, panel, name, repeat, automix, automix_fade_secs FROM playlists ORDER BY page, panel"
+            "SELECT id, page, panel, name, repeat, automix, automix_fade_secs, sequential, overlay, "
+            "artist_column_fraction "
+            "FROM playlists ORDER BY page, panel"
         ).fetchall()
         if not pls:
             return pages
@@ -1133,13 +1184,17 @@ class Database:
         tracks_by_pl: dict[int, list[str]] = {}
         for pl_id, path in all_tracks:
             tracks_by_pl.setdefault(pl_id, []).append(path)
-        for pl_id, page, panel, name, repeat, automix, automix_fade_secs in pls:
+        for (pl_id, page, panel, name, repeat, automix, automix_fade_secs, sequential, overlay,
+             artist_column_fraction) in pls:
             if 0 <= page < 8 and panel >= 0:
                 while len(pages[page]) <= panel:
                     pages[page].append({'name': '', 'repeat': 0, 'songs': []})
                 pages[page][panel] = {
                     'name': name,
                     'repeat': repeat,
+                    'sequential': bool(sequential),
+                    'overlay': bool(overlay),
+                    'artist_column_fraction': self.normalize_column_fraction(artist_column_fraction),
                     'automix': bool(automix),
                     'automix_fade_secs': automix_fade_secs or 5,
                     'songs': tracks_by_pl.get(pl_id, []),
@@ -1153,15 +1208,22 @@ class Database:
                 for panel_idx, panel in enumerate(page):
                     name             = panel.get('name', '')
                     repeat           = int(panel.get('repeat', 0))
+                    sequential       = int(bool(panel.get('sequential', True)))
+                    overlay          = int(bool(panel.get('overlay', False)))
                     automix          = int(bool(panel.get('automix', False)))
                     automix_fade_secs = int(panel.get('automix_fade_secs', 5))
+                    column_fraction   = self.normalize_column_fraction(panel.get('artist_column_fraction'))
                     songs            = panel.get('songs', [])
                     # upsert playlist
                     self._conn.execute(
-                        "INSERT INTO playlists(page,panel,name,repeat,automix,automix_fade_secs) VALUES(?,?,?,?,?,?) "
+                        "INSERT INTO playlists(page,panel,name,repeat,automix,automix_fade_secs,sequential,overlay,"
+                        "artist_column_fraction) VALUES(?,?,?,?,?,?,?,?,?) "
                         "ON CONFLICT(page,panel) DO UPDATE SET name=excluded.name, repeat=excluded.repeat,"
-                        " automix=excluded.automix, automix_fade_secs=excluded.automix_fade_secs",
-                        (page_idx, panel_idx, name, repeat, automix, automix_fade_secs))
+                        " automix=excluded.automix, automix_fade_secs=excluded.automix_fade_secs,"
+                        " sequential=excluded.sequential, overlay=excluded.overlay,"
+                        " artist_column_fraction=excluded.artist_column_fraction",
+                        (page_idx, panel_idx, name, repeat, automix, automix_fade_secs, sequential,
+                         overlay, column_fraction))
                     pl_id = self._conn.execute(
                         "SELECT id FROM playlists WHERE page=? AND panel=?",
                         (page_idx, panel_idx)).fetchone()[0]
@@ -1189,10 +1251,9 @@ class Database:
         """Garante que o perfil PADRÃO existe (dados vazios se não existir)."""
         import json as _json
         empty = _json.dumps({'playlists': [], 'sfx_slots': [], 'play_deck_slots': []})
-        with self._conn:
-            self._conn.execute(
-                "INSERT OR IGNORE INTO profiles(name, data) VALUES(?, ?)",
-                (_PROFILE_DEFAULT, empty))
+        self._conn.execute(
+            "INSERT OR IGNORE INTO profiles(name, data) VALUES(?, ?)",
+            (_PROFILE_DEFAULT, empty))
 
     def list_profiles(self) -> list[str]:
         rows = self._conn.execute(
@@ -1521,31 +1582,34 @@ class Database:
 DB = Database()
 
 
-def _reset_database() -> None:
-    """Faz backup do banco corrompido/incompatível e remove para forçar início limpo."""
-    import shutil, datetime
-    stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+def _reset_database() -> bool:
+    """Move o banco e seus arquivos de diário para um backup no mesmo diretório."""
+    import datetime
+    stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+    DB.close()
+    backup = DB_FILE.with_name(f'{DB_FILE.name}.bak_{stamp}')
+    files = [(DB_FILE, backup)]
+    for suffix in ('-wal', '-shm'):
+        files.append((DB_FILE.with_name(DB_FILE.name + suffix), backup.with_name(backup.name + suffix)))
+    files.append((DATA_FILE, DATA_FILE.with_name(f'{DATA_FILE.name}.bak_{stamp}')))
+    moved = []
     log.info(f'Iniciando reset do banco (stamp={stamp})')
-    for path in (DB_FILE, DATA_FILE):
-        if path.exists():
-            try:
-                bak = path.with_name(path.name + f'.bak_{stamp}')
-                shutil.move(str(path), str(bak))
-                log.info(f'Backup: {path} → {bak}')
-            except Exception:
-                log.warning(f'Não foi possível mover {path}, tentando deletar:\n' + traceback.format_exc())
-                try:
-                    path.unlink()
-                    log.info(f'Deletado: {path}')
-                except Exception:
-                    log.error(f'Falha ao deletar {path}:\n' + traceback.format_exc())
-    # Fecha conexão antiga se houver
     try:
-        DB.close()
-    except Exception:
-        pass
-    DB._conn = None
-    log.info('Reset concluído')
+        for path, destination in files:
+            if path.exists():
+                path.rename(destination)
+                moved.append((path, destination))
+                log.info('Backup: %s → %s', path, destination)
+    except OSError:
+        log.exception('Reset cancelado durante o backup')
+        for path, destination in reversed(moved):
+            if not path.exists():
+                try:
+                    destination.rename(path)
+                except OSError:
+                    log.exception('Backup permanece em %s', destination)
+        return False
+    return True
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -1909,51 +1973,167 @@ def _prune_sfx_cache() -> None:
         pass
 
 
-_APOSTROPHES = str.maketrans('', '', "'’‘`´")
+_APOSTROPHES = str.maketrans('', '', "'’‘`´ʼʻ＇‛")
+_SEARCH_BRACKETS = str.maketrans('()[]{}', '      ')
+_SEARCH_WORD = re.compile(r'[a-z0-9]+')
+_DONT_YOU = re.compile(r'\bdont you\b')
 
 
 def _normalize(s: str) -> str:
-    """Remove acentos, apóstrofos/aspas e converte para minúsculas — busca
-    tolerante a acentuação e independe de "Don't" vs "Dont" vs "Don’t"
-    (apóstrofo reto e curvo normalizavam diferente antes: o reto é ASCII e
-    sobrevivia ao encode, o curvo não tem decomposição e sumia sozinho)."""
-    folded = unicodedata.normalize('NFD', s).encode('ascii', 'ignore').decode('ascii').lower()
-    return folded.translate(_APOSTROPHES)
+    """Gera a chave de busca sem acentos, apóstrofos ou espaços repetidos."""
+    text = unescape(s).translate(_APOSTROPHES).translate(_SEARCH_BRACKETS)
+    text = ' '.join(text.split())
+    if text.endswith('...'):
+        text = text.rstrip('.').rstrip()
+    return unicodedata.normalize('NFD', text).encode('ascii', 'ignore').decode('ascii').lower()
+
+
+def _matches_search_words(key: str, required: Counter[str], prefix: str) -> bool:
+    """Encontra as palavras em qualquer ordem, com a última ainda incompleta."""
+    remaining = required.copy()
+    prefix_found = False
+    for match in _SEARCH_WORD.finditer(key):
+        word = match.group()
+        count = remaining.get(word, 0)
+        if count > 1:
+            remaining[word] = count - 1
+        elif count == 1:
+            del remaining[word]
+        elif word.startswith(prefix):
+            prefix_found = True
+        if not remaining and prefix_found:
+            return True
+    return False
+
+
+def _search_matcher(query: str):
+    term = _normalize(query)
+    words = _SEARCH_WORD.findall(term)
+    if len(words) < 2:
+        return lambda key: term in key
+    required = Counter(words[:-1])
+    prefix = words[-1]
+
+    # Alguns títulos abreviam "Don't You (Forget About Me)" sem o "You".
+    parts = _DONT_YOU.split(term)
+    shortened_title = None
+    if len(parts) > 1:
+        shortened_title = re.compile(r'\bdont\b(?: you\b)?'.join(map(re.escape, parts)))
+
+    def matches(key: str) -> bool:
+        return (term in key or _matches_search_words(key, required, prefix)
+                or (shortened_title is not None and shortened_title.search(key) is not None))
+
+    return matches
 
 
 # ── Auto-Cue ─────────────────────────────────────────────────────────────────
 _AUTOCUE_THRESHOLD = 0.01   # -40 dB: limiar para considerar "início do áudio"
-_AUTOCUE_MARGIN_S  = 0.08   # 80 ms de margem antes do ponto detectado
+_AUTOCUE_MARGIN_S  = 0.01   # pré-roll para o fade de entrada
 
-def _find_audio_start(data, sr: int) -> int:
-    """Retorna o frame onde o áudio começa de fato, pulando silêncio inicial."""
+def _find_audio_onset(data) -> int | None:
+    """Localiza a primeira amostra audível em blocos, com saída antecipada."""
     import numpy as np
-    chunk = 512
-    margin = int(sr * _AUTOCUE_MARGIN_S)
+    chunk = 4096
     for i in range(0, len(data), chunk):
-        if np.max(np.abs(data[i:i + chunk])) >= _AUTOCUE_THRESHOLD:
-            return max(0, i - margin)
-    return 0
+        hits = np.flatnonzero(np.any(np.abs(data[i:i + chunk]) >= _AUTOCUE_THRESHOLD, axis=1))
+        if hits.size:
+            return i + int(hits[0])
+    return None
+
+
+def _auto_cue_cursor(onset: int | None, rate: float) -> int:
+    return max(0, (onset or 0) - int(rate * _AUTOCUE_MARGIN_S))
 
 
 # ── Loader Thread ────────────────────────────────────────────────────────────
+class _PlaybackResampler:
+    """Converte PCM de uma faixa para o formato estável da saída."""
+
+    def __init__(self, source_rate: float, output_rate: int):
+        self._source_rate = int(source_rate)
+        self._resampler = (_av.AudioResampler(format='fltp', layout='stereo', rate=output_rate)
+                           if source_rate != output_rate else None)
+
+    def convert(self, data):
+        import numpy as np
+        if data.shape[1] == 1:
+            data = np.repeat(data, 2, axis=1)
+        if self._resampler is None:
+            return data
+        frame = _av.AudioFrame.from_ndarray(
+            np.ascontiguousarray(data.T), format='fltp', layout='stereo')
+        frame.sample_rate = self._source_rate
+        return self._join(self._resampler.resample(frame))
+
+    def finish(self):
+        if self._resampler is not None:
+            return self._join(self._resampler.resample(None))
+        return None
+
+    @staticmethod
+    def _join(frames):
+        import numpy as np
+        if not frames:
+            return np.empty((0, 2), dtype='float32')
+        return np.concatenate([frame.to_ndarray().T for frame in frames], axis=0)
+
+
+class _PCMBuffer:
+    """Blocos já decodificados, sem copiar a faixa inteira ao acrescentar dados."""
+
+    def __init__(self, head):
+        self._chunks = [head]
+        self._ends = [len(head)]
+        self._empty = head[:0]
+
+    def __len__(self):
+        return self._ends[-1]
+
+    def append(self, chunk):
+        if len(chunk):
+            self._chunks.append(chunk)
+            self._ends.append(self._ends[-1] + len(chunk))
+
+    def read(self, start: int, frames: int):
+        end = min(len(self), start + frames)
+        if end <= start:
+            return self._empty
+        index = bisect_right(self._ends, start)
+        offset = self._ends[index - 1] if index else 0
+        if end <= self._ends[index]:
+            return self._chunks[index][start - offset:end - offset]
+        parts = []
+        while start < end:
+            stop = min(end, self._ends[index])
+            parts.append(self._chunks[index][start - offset:stop - offset])
+            start = offset = stop
+            index += 1
+        import numpy as np
+        return np.concatenate(parts, axis=0)
+
+
 class _LoadThread(QThread):
-    """Carrega áudio em QThread. Só faz I/O — sem operações numpy após sf.read()
-    para evitar segfault em caso de memória corrompida por libmpg123."""
-    sig_partial = pyqtSignal(object, float, int)  # head_data, sr, total_frames
-    sig_done    = pyqtSignal(object, float)  # data completo, sr
+    """Decodifica a faixa e calcula o ponto inicial fora da interface."""
+    sig_partial = pyqtSignal(object, float, int, int)  # PCM, taxa, total e posição inicial
+    sig_chunk   = pyqtSignal(object)                  # bloco pronto para a saída progressiva
+    sig_done    = pyqtSignal(object, float, int)       # PCM completo ou None após os blocos
     sig_failed  = pyqtSignal()
 
     _HEAD_SECONDS = 8.0   # decodifica só isso primeiro pra poder tocar quase na hora
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, output_rate: int | None = None, *,
+                 auto_cue: bool = True, incremental: bool = False):
         super().__init__()
         self._path = path
+        self._output_rate = output_rate
+        self._auto_cue = auto_cue
+        self._incremental = incremental
 
     def _run_progressive_sf(self) -> bool:
         """Decodifica via soundfile em 2 etapas: um trecho inicial curto (emite
         sig_partial — o suficiente pra AudioEngine já começar a tocar) e depois
-        o resto do arquivo (emite sig_done, que só ESTENDE o buffer já tocando).
+        os blocos seguintes, entregues assim que são decodificados.
         Antes disso, sf.read() decodificava o arquivo INTEIRO de uma vez —
         centenas de ms numa faixa longa, com a faixa antiga tocando esse tempo
         todo (ou nada tocando, se cortada na hora). Retorna False se soundfile
@@ -1967,7 +2147,8 @@ class _LoadThread(QThread):
         try:
             sr           = float(f.samplerate)
             total_frames = int(f.frames)
-            head_frames  = min(total_frames, max(1, int(sr * self._HEAD_SECONDS)))
+            head_seconds = 1.0 if self._output_rate else self._HEAD_SECONDS
+            head_frames  = min(total_frames, max(1, int(sr * head_seconds)))
             head = f.read(frames=head_frames, dtype='float32', always_2d=True)
         except Exception:
             try: f.close()
@@ -1978,28 +2159,43 @@ class _LoadThread(QThread):
             except Exception: pass
             return False
 
-        self.sig_partial.emit(head, sr, total_frames)
-
-        if len(head) >= total_frames:
-            try: f.close()
-            except Exception: pass
-            self.sig_done.emit(head, sr)
-            return True
-        # já entregamos um trecho tocável — a partir daqui, lê o resto em
-        # pedaços (em vez de tudo numa chamada só). Alguns MP3s têm lixo
-        # (tag corrompida, bytes sobrando) perto do fim que faz o mpg123
-        # (usado pelo soundfile) desistir com erro de resync — em uma
-        # chamada só isso perdia a faixa inteira a partir do trecho inicial
-        # (silêncio depois de ~8s), mesmo tocando normal em outros players
-        # mais tolerantes. Lendo em pedaços, um erro perto do fim só corta
-        # os últimos segundos, preservando todo o resto já decodificado.
-        _REST_CHUNK_SECONDS = 5.0
-        chunk_frames = max(1, int(sr * _REST_CHUNK_SECONDS))
-        chunks = [head]
+        output_sr = sr
+        output_frames = total_frames
+        resampler = None
         read_so_far = len(head)
+        if self._output_rate and head.shape[1] <= 2:
+            try:
+                resampler = _PlaybackResampler(sr, self._output_rate)
+                converted = resampler.convert(head)
+                if len(converted):
+                    head = converted
+                    output_sr = float(self._output_rate)
+                    output_frames = round(total_frames * output_sr / sr)
+                else:
+                    resampler = None
+            except Exception as exc:
+                resampler = None
+                log.warning('Conversão de áudio para a saída falhou: %s', exc)
+
+        chunks = [head]
+        buffered_frames = len(head)
+        onset = _find_audio_onset(head) if self._auto_cue else 0
+        sent_partial = False
+        minimum_audio = max(1, int(output_sr * 0.10))
+        rest_frames = max(1, int(sr * (0.75 if self._incremental else 5.0)))
         try:
             while read_so_far < total_frames:
-                want = min(chunk_frames, total_frames - read_so_far)
+                if self.isInterruptionRequested():
+                    return True
+                if not sent_partial and onset is not None and buffered_frames - onset >= minimum_audio:
+                    prefix = np.concatenate(chunks, axis=0) if len(chunks) > 1 else head
+                    chunks = [prefix]
+                    self.sig_partial.emit(
+                        prefix, output_sr, output_frames, _auto_cue_cursor(onset, output_sr))
+                    sent_partial = True
+                # Só lê além da janela inicial antes de tocar se ainda estiver
+                # procurando o início ou se precisar completar o primeiro buffer.
+                want = min(rest_frames if sent_partial else head_frames, total_frames - read_so_far)
                 try:
                     chunk = f.read(frames=want, dtype='float32', always_2d=True)
                 except Exception as e:
@@ -2008,13 +2204,36 @@ class _LoadThread(QThread):
                     break
                 if chunk is None or len(chunk) == 0:
                     break
-                chunks.append(chunk)
                 read_so_far += len(chunk)
+                decoded = resampler.convert(chunk) if resampler is not None else chunk
+                if onset is None:
+                    local_onset = _find_audio_onset(decoded)
+                    if local_onset is not None:
+                        onset = buffered_frames + local_onset
+                if sent_partial and self._incremental:
+                    self.sig_chunk.emit(decoded)
+                else:
+                    chunks.append(decoded)
+                buffered_frames += len(decoded)
         finally:
             try: f.close()
             except Exception: pass
-        full = np.concatenate(chunks, axis=0) if len(chunks) > 1 else head
-        self.sig_done.emit(full, sr)
+        if resampler is not None:
+            tail = resampler.finish()
+            if tail is not None and len(tail):
+                if onset is None:
+                    local_onset = _find_audio_onset(tail)
+                    if local_onset is not None:
+                        onset = buffered_frames + local_onset
+                if sent_partial and self._incremental:
+                    self.sig_chunk.emit(tail)
+                else:
+                    chunks.append(tail)
+        if sent_partial and self._incremental:
+            full = None
+        else:
+            full = np.concatenate(chunks, axis=0) if len(chunks) > 1 else chunks[0]
+        self.sig_done.emit(full, output_sr, _auto_cue_cursor(onset, output_sr))
         return True
 
     def run(self):
@@ -2096,17 +2315,84 @@ class _LoadThread(QThread):
         if data is None:
             self.sig_failed.emit()
             return
-        self.sig_done.emit(data, float(sr))
+        if self._output_rate and data.shape[1] <= 2:
+            try:
+                resampler = _PlaybackResampler(sr, self._output_rate)
+                converted = resampler.convert(data)
+                tail = resampler.finish()
+                if tail is not None and len(tail):
+                    converted = np.concatenate((converted, tail), axis=0)
+                if len(converted):
+                    data, sr = converted, self._output_rate
+            except Exception as exc:
+                log.warning('Conversão de áudio para a saída falhou: %s', exc)
+        if not self.isInterruptionRequested():
+            onset = _find_audio_onset(data) if self._auto_cue else None
+            self.sig_done.emit(data, float(sr), _auto_cue_cursor(onset, sr))
+
+
+_SD_STREAM_LOCK = threading.Lock()
+
+
+@contextmanager
+def _audio_com():
+    """O WASAPI precisa de COM também nas threads que abrem ou fecham a saída."""
+    initialized = False
+    if sys.platform == 'win32':
+        import ctypes
+        ole32 = ctypes.windll.ole32
+        initialized = ole32.CoInitializeEx(None, 0) >= 0
+    try:
+        yield
+    finally:
+        if initialized:
+            ole32.CoUninitialize()
+
+
+def _open_output_stream(kwargs: dict, pw_node: str | None = None, pa_port: str | None = None):
+    """Serializa a abertura de saídas PortAudio entre música, CUE e efeitos."""
+    with _SD_STREAM_LOCK, _audio_com():
+        route = {'PIPEWIRE_NODE': pw_node, 'PULSE_SINK': pw_node} if pw_node else {}
+        old_route = {key: os.environ.get(key) for key in route}
+        try:
+            os.environ.update(route)
+            if pw_node and pa_port:
+                try:
+                    import pulsectl
+                    with pulsectl.Pulse('djmix-port') as pulse:
+                        pulse.sink_port_set(pw_node, pa_port)
+                except Exception:
+                    pass
+            stream = sd.OutputStream(**kwargs)
+            try:
+                stream.start()
+            except Exception:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+                raise
+            return stream
+        finally:
+            for key, value in old_route.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
 
 def _close_stream_obj(stream) -> None:
     """Fecha um sd.OutputStream já desanexado do engine (fire-and-forget, fora
     da UI thread — .stop()/.close() do WASAPI podem levar centenas de ms)."""
-    try:
-        stream.stop()
-        stream.close()
-    except Exception:
-        pass
+    with _SD_STREAM_LOCK, _audio_com():
+        try:
+            stream.stop()
+        except Exception:
+            pass
+        try:
+            stream.close()
+        except Exception:
+            pass
 
 
 def _retire_loader(engine, loader) -> None:
@@ -2115,6 +2401,8 @@ def _retire_loader(engine, loader) -> None:
     enquanto o QThread ainda está rodando produz 'QThread: Destroyed while
     thread is still running' — e em alguns casos derruba o app. `engine`
     precisa ter uma lista `_old_loaders`."""
+    if loader.isFinished():
+        return
     engine._old_loaders.append(loader)
 
     def _cleanup():
@@ -2124,6 +2412,7 @@ def _retire_loader(engine, loader) -> None:
             pass
 
     loader.finished.connect(_cleanup)
+    loader.requestInterruption()
 
 
 # ── Stream Open Thread ───────────────────────────────────────────────────────
@@ -2138,49 +2427,38 @@ class _StreamOpenThread(QThread):
     sig_failed = pyqtSignal(int)           # gen
 
     def __init__(self, kwargs: dict, old_stream, gen: int,
-                 pw_node: str | None = None, pa_port: str | None = None):
+                 pw_node: str | None = None, pa_port: str | None = None,
+                 allow_device_fallback: bool = True):
         super().__init__()
         self._kwargs     = kwargs
         self._old_stream = old_stream
         self._gen        = gen
         self._pw_node    = pw_node
         self._pa_port    = pa_port
+        self._allow_device_fallback = allow_device_fallback
 
     def run(self):
         if self._old_stream is not None:
-            try:
-                self._old_stream.stop()
-                self._old_stream.close()
-            except Exception:
-                pass
+            _close_stream_obj(self._old_stream)
         _backends_ready.wait(timeout=5.0)
-        if self._pw_node:
-            os.environ['PIPEWIRE_NODE'] = self._pw_node
-            os.environ['PULSE_SINK']    = self._pw_node
-            if self._pa_port:
-                try:
-                    import pulsectl as _pctl
-                    with _pctl.Pulse('djmix-port') as _p:
-                        _p.sink_port_set(self._pw_node, self._pa_port)
-                except Exception:
-                    pass
-        try:
+        candidates = [self._kwargs]
+        stable = self._kwargs.copy()
+        if stable.pop('latency', None) is not None:
+            stable['blocksize'] = 2048
+            candidates.append(stable)
+        if 'device' in stable and self._allow_device_fallback:
+            if 'latency' in self._kwargs:
+                candidates.append({key: value for key, value in self._kwargs.items() if key != 'device'})
+            candidates.append({key: value for key, value in stable.items() if key != 'device'})
+        for settings in candidates:
             try:
-                stream = sd.OutputStream(**self._kwargs)
-                stream.start()
-            except Exception as e:
-                print(f"AudioEngine: dispositivo falhou ({e}), usando padrão")
-                self._kwargs.pop('device', None)
-                stream = sd.OutputStream(**self._kwargs)
-                stream.start()
-        except Exception as e2:
-            print(f"AudioEngine stream error: {e2}")
-            self.sig_failed.emit(self._gen)
+                stream = _open_output_stream(settings, self._pw_node, self._pa_port)
+            except Exception as exc:
+                log.warning('Não foi possível abrir a saída de áudio: %s', exc)
+                continue
+            self.sig_ready.emit(stream, self._gen)
             return
-        finally:
-            os.environ.pop('PIPEWIRE_NODE', None)
-            os.environ.pop('PULSE_SINK', None)
-        self.sig_ready.emit(stream, self._gen)
+        self.sig_failed.emit(self._gen)
 
 
 # ── Audio Engine ──────────────────────────────────────────────────────────────
@@ -2191,11 +2469,12 @@ class AudioEngine(QObject):
     sig_vu       = pyqtSignal(float, float)
     sig_ended    = pyqtSignal()
     sig_loaded   = pyqtSignal(bool)   # True = carregou OK, False = erro
+    sig_output_failed = pyqtSignal()
 
-    def __init__(self):
+    def __init__(self, *, allow_device_fallback: bool = True):
         super().__init__()
         self._path       = None
-        self._data       = None    # numpy float32 array (frames × channels)
+        self._data: _PCMBuffer | None = None
         self._samplerate = 44100
         self._channels   = 2
         self._state      = 'stopped'
@@ -2205,9 +2484,11 @@ class AudioEngine(QObject):
         self._lock       = threading.Lock()
         self._stream     = None
         self._device     = None    # None = dispositivo padrão do sistema
-        self._vu_l       = 0.0
-        self._vu_r       = 0.0
-        self._vu_decay_ticks = 0
+        self._allow_device_fallback = allow_device_fallback
+        self._device_missing = False
+        self._windows_output: tuple[int | None, int | None] | None = None
+        self._vu_lock = threading.Lock()
+        self._vu_peaks = (0.0, 0.0)
 
         self._pw_node     = None   # PipeWire/PA sink name para roteamento
         self._pa_port     = None   # PA port name (Flatpak: troca porta ativa)
@@ -2223,7 +2504,13 @@ class AudioEngine(QObject):
         self._fade_out_frames = 0  # frames restantes de fade-out no callback
 
         self._stream_gen      = 0    # invalida aberturas de stream obsoletas (ver _StreamOpenThread)
+        self._opening_gen: int | None = None
         self._opening_streams: list = []   # _StreamOpenThread em andamento (mantém referência viva)
+        self._stream_open_attempts = 0
+        self._stream_retry_timer = QTimer(self)
+        self._stream_retry_timer.setSingleShot(True)
+        self._stream_retry_timer.setInterval(150)
+        self._stream_retry_timer.timeout.connect(self._retry_stream)
 
         self._tick_timer = QTimer()
         self._tick_timer.setInterval(40)
@@ -2237,7 +2524,11 @@ class AudioEngine(QObject):
     def set_device(self, name: str):
         old_idx     = self._device
         old_pw_node = self._pw_node
-        if not name or name == 'Dispositivo padrão':
+        old_missing = self._device_missing
+        is_default = not name or name == 'Dispositivo padrão'
+        if name and sys.platform == 'win32':
+            is_default |= name.casefold() in ('driver de som primário', 'primary sound driver')
+        if is_default:
             self._device  = None
             self._pw_node = None
             self._pa_port = None
@@ -2246,14 +2537,49 @@ class AudioEngine(QObject):
             self._device  = next((idx for n, idx in pairs if n == name), None)
             self._pw_node = _PW_NODE_MAP.get(name)
             self._pa_port = _PA_PORT_MAP.get(name)
-        if self._device == old_idx and self._pw_node == old_pw_node:
+        self._device_missing = not is_default and self._device is None and not self._allow_device_fallback
+        if self._device_missing:
+            self._invalidate_stream()
+            if self._state in ('playing', 'paused'):
+                self.stop()
+                self.sig_output_failed.emit()
             return
+        if self._device == old_idx and self._pw_node == old_pw_node and old_missing == self._device_missing:
+            return
+        self._windows_output = None
         if self._state in ('playing', 'paused') or self._stream is not None:
             # _start_stream() já fecha o stream antigo (se houver) e abre o
             # novo em background — ver _StreamOpenThread
+            self._start_stream(force=True)
+
+    def _playback_output(self) -> tuple[int | None, int | None]:
+        if sys.platform != 'win32' or not HAS_SD:
+            return self._device, None
+        if self._windows_output is None:
+            device = self._device
+            try:
+                if device is None:
+                    device = next((api['default_output_device'] for api in sd.query_hostapis()
+                                   if api['name'] == 'Windows WASAPI'
+                                   and api['default_output_device'] >= 0), None)
+                info = sd.query_devices(device, kind='output')
+                rate = int(info['default_samplerate']) if info['max_output_channels'] >= 2 else None
+            except Exception:
+                device, rate = self._device, None
+            self._windows_output = device, rate
+        return self._windows_output
+
+    def prepare_output(self):
+        """Abre a saída padrão em silêncio enquanto a janela é carregada."""
+        if not HAS_AV or self._data is not None or self._pending_load or self._stream is not None:
+            return
+        _, rate = self._playback_output()
+        if rate is not None:
+            self._samplerate = rate
+            self._channels = 2
             self._start_stream()
 
-    def load(self, path: str):
+    def load(self, path: str, *, auto_cue: bool = True):
         """Carrega arquivo em QThread. Emite sig_loaded(bool) ao concluir na thread principal."""
         # NÃO para o áudio aqui — engine continua tocando a faixa atual enquanto a
         # nova decodifica em background; o swap acontece atomicamente em _on_loaded/
@@ -2261,48 +2587,61 @@ class AudioEngine(QObject):
         self._loading_path = path
         self._pending_load = True   # bloqueia sig_ended até _on_partial_loaded()/_on_load_failed()
         self._awaiting_extension = False
+        self._stream_open_attempts = 0
         # Desconecta loader antigo (seus sinais serão ignorados) mas mantém a
         # referência viva até ele terminar de verdade — ver _retire_loader
         if self._loader is not None:
             try:
                 self._loader.sig_partial.disconnect()
+                self._loader.sig_chunk.disconnect()
                 self._loader.sig_done.disconnect()
                 self._loader.sig_failed.disconnect()
             except Exception:
                 pass
             _retire_loader(self, self._loader)
-        loader = _LoadThread(path)
+        _, rate = self._playback_output()
+        loader = _LoadThread(path, rate if HAS_AV else None, auto_cue=auto_cue, incremental=True)
         loader.sig_partial.connect(self._on_partial_loaded)
+        loader.sig_chunk.connect(self._on_chunk_loaded)
         loader.sig_done.connect(self._on_loaded)
         loader.sig_failed.connect(self._on_load_failed)
         self._loader = loader
         loader.start()
 
-    def _invalidate_stream(self):
+    def _invalidate_stream(self, *, wait: bool = False):
         """Fecha o stream atual (se houver) em background e invalida a geração —
         usado quando a taxa/canais mudam no meio da troca de faixa. O play()
         (autoplay ou CUE pendente) que vem em seguida vê self._stream is None
         e abre o novo, também em background, via _start_stream()."""
+        self._stream_gen += 1
+        self._stream_retry_timer.stop()
+        self._stream_open_attempts = 0
         if self._stream is not None:
             old_stream = self._stream
             self._stream = None
-            self._stream_gen += 1
-            threading.Thread(target=_close_stream_obj, args=(old_stream,), daemon=True).start()
+            if wait:
+                _close_stream_obj(old_stream)
+            else:
+                threading.Thread(target=_close_stream_obj, args=(old_stream,), daemon=True).start()
 
-    def _on_partial_loaded(self, data, sr, total_frames: int):
+    def _on_partial_loaded(self, data, sr, total_frames: int, start_cursor: int):
         """Primeiro pedaço decodificado (ver _LoadThread._run_progressive_sf) —
         já dá pra tocar; o resto do arquivo chega depois via _on_loaded() e só
         estende o buffer, sem reiniciar nada."""
+        sender = self.sender()
+        if sender is not None and sender is not self._loader:
+            return
         import numpy as np
         new_sr = int(sr)
         new_ch = data.shape[1] if data.ndim > 1 else 1
         n = max(1, new_sr // 100)
         ramp = np.linspace(0.0, 1.0, n, dtype='float32').reshape(-1, 1)
         need_restart = (new_sr != self._samplerate or new_ch != self._channels)
-        start_cursor = _find_audio_start(data, new_sr)
+        if need_restart:
+            self._invalidate_stream()
         self._fade_out_frames = 0
         with self._lock:
-            self._data        = data
+            self._data        = _PCMBuffer(data)
             self._cursor      = start_cursor
             self._fade_ramp   = ramp
             self._fade_frames = n
@@ -2311,21 +2650,32 @@ class AudioEngine(QObject):
         self._path          = getattr(self, '_loading_path', '')
         self._total_frames  = total_frames   # duração REAL — pode ser maior que len(data)
         self._duration       = int(total_frames / new_sr)
-        if need_restart:
-            self._invalidate_stream()
         self._awaiting_extension = True
         self._pending_load = False
         self.sig_dur.emit(self._duration)
         self.sig_loaded.emit(True)
 
-    def _on_loaded(self, data, sr):
+    def _on_chunk_loaded(self, data):
+        if self.sender() is self._loader and self._awaiting_extension:
+            with self._lock:
+                self._data.append(data)
+
+    def _on_loaded(self, data, sr, start_cursor: int):
+        sender = self.sender()
+        if sender is not None and sender is not self._loader:
+            return
         if self._awaiting_extension:
-            # resto do arquivo (decode progressivo) — só estende o buffer que
-            # já está tocando desde _on_partial_loaded; cursor/estado intactos
             self._awaiting_extension = False
             with self._lock:
-                self._data = data
-            self._total_frames = len(data)
+                if data is not None and int(sr) == self._samplerate and data.shape[1] == self._channels:
+                    self._data = _PCMBuffer(data)
+                self._total_frames = len(self._data)
+            duration = int(self._total_frames / self._samplerate)
+            if duration != self._duration:
+                self._duration = duration
+                self.sig_dur.emit(duration)
+            return
+        if data is None:
             return
         # sem decode progressivo (fallback AV/ffmpeg/pygame) — comportamento
         # de sempre: arquivo já vem completo numa única entrega
@@ -2336,13 +2686,12 @@ class AudioEngine(QObject):
         n = max(1, new_sr // 100)
         ramp = np.linspace(0.0, 1.0, n, dtype='float32').reshape(-1, 1)
         need_restart = (new_sr != self._samplerate or new_ch != self._channels)
-        # calcula cursor ANTES do lock — _find_audio_start itera todo o array
-        # e bloquearia o callback de áudio se rodasse dentro do lock
-        start_cursor = _find_audio_start(data, new_sr)
+        if need_restart:
+            self._invalidate_stream()
         self._fade_out_frames = 0  # cancela fade-out pendente antes do swap
         # swap atômico sob lock — callback continua rodando sem interrupção
         with self._lock:
-            self._data        = data
+            self._data        = _PCMBuffer(data)
             self._cursor      = start_cursor
             self._fade_ramp   = ramp
             self._fade_frames = n
@@ -2351,45 +2700,59 @@ class AudioEngine(QObject):
         self._path       = getattr(self, '_loading_path', '')
         self._total_frames = len(data)
         self._duration   = int(len(data) / new_sr)
-        if need_restart:
-            self._invalidate_stream()
         self._pending_load = False  # libera detecção de fim-de-faixa para a nova faixa
         self.sig_dur.emit(self._duration)
         self.sig_loaded.emit(True)
 
     def _on_load_failed(self):
+        sender = self.sender()
+        if sender is not None and sender is not self._loader:
+            return
         self._pending_load = False
+        if self._awaiting_extension:
+            self._awaiting_extension = False
+            self._total_frames = len(self._data)
+            self._duration = int(self._total_frames / self._samplerate)
+            self.sig_dur.emit(self._duration)
+            return
         self.sig_state.emit('stopped')
         self.sig_loaded.emit(False)
 
     def play(self):
         if self._data is None:
             return
-        if self._state == 'paused':
+        if self._device_missing:
+            self.stop()
+            self.sig_output_failed.emit()
+            return
+        if self._state != 'playing':
+            self._stream_open_attempts = 0
             self._state = 'playing'
             self.sig_state.emit('playing')
-            return
         # Sempre verifica o stream — pode ter sido fechado por mudança de sample rate
         # mesmo enquanto state já era 'playing' (troca de faixa com taxa diferente).
         if self._stream is None or not self._stream.active:
             self._start_stream()
-        if self._state != 'playing':
-            self._state = 'playing'
-            self.sig_state.emit('playing')
 
     def pause(self):
         if self._state == 'playing':
+            self._stream_retry_timer.stop()
             self._state = 'paused'
+            self._reset_vu()
             self.sig_state.emit('paused')
 
     def stop(self):
-        if self._state == 'playing' and self._fo_ramp is not None:
+        self._stream_retry_timer.stop()
+        self._stream_open_attempts = 0
+        if (self._state == 'playing' and self._fo_ramp is not None
+                and self._stream is not None and self._stream.active):
             # dispara fade-out de ~5ms no callback antes de silenciar
             self._fade_out_frames = len(self._fo_ramp)
         else:
             with self._lock:
                 self._cursor = 0
         self._state = 'stopped'
+        self._reset_vu()
         self.sig_state.emit('stopped')
         self.sig_pos.emit(0.0)
 
@@ -2416,7 +2779,7 @@ class AudioEngine(QObject):
         self._volume = max(0.0, min(1.0, v))
 
     def pos_seconds(self) -> float:
-        if self._duration == 0 or self._data is None:
+        if self._data is None:
             return 0.0
         with self._lock:
             cursor = self._cursor
@@ -2428,13 +2791,23 @@ class AudioEngine(QObject):
     def duration(self): return self._duration
 
     # ── internal ───────────────────────────────────────────────────────────
-    def _start_stream(self):
+    def _retry_stream(self):
+        if self._state == 'playing' and not self._pending_load:
+            self._start_stream()
+
+    def _start_stream(self, *, force: bool = False):
         """Fecha o stream antigo (se houver) e abre o novo em background — ver
         _StreamOpenThread. sd.OutputStream() + .close() são chamadas WASAPI que
         travavam a UI por até ~300ms a cada troca de faixa com sample rate ou
         canais diferentes; aqui só o trabalho rápido (ramps) fica na UI thread."""
-        if not HAS_SD or self._data is None:
+        if not HAS_SD:
             return
+        if not force and self._opening_gen == self._stream_gen:
+            return
+        self._stream_retry_timer.stop()
+        if force:
+            self._stream_open_attempts = 0
+        self._stream_open_attempts += 1
         import numpy as np
         # pré-computa ramp de fade-in de ~20 ms para eliminar estalo na entrada
         # (sempre aplicado, mesmo com o fade-in do CUE desativado)
@@ -2449,15 +2822,7 @@ class AudioEngine(QObject):
         self._stream = None
         self._stream_gen += 1
         gen = self._stream_gen
-
-        def _on_stream_finished(_gen=gen):
-            # streams antigos são fechados em background (ver _StreamOpenThread)
-            # DEPOIS que a faixa nova já pode estar tocando — sem este filtro,
-            # o finished_callback do stream antigo dispararia aqui e o motor
-            # acharia (errado) que a faixa ATUAL acabou de terminar.
-            if _gen != self._stream_gen:
-                return
-            self._on_finished()
+        self._opening_gen = gen
 
         def _on_stream_callback(outdata, frames, time_info, status, _gen=gen):
             # o stream antigo continua ATIVO por até ~250ms enquanto é fechado
@@ -2478,12 +2843,16 @@ class AudioEngine(QObject):
             dtype='float32',
             blocksize=2048,  # ~46ms — mais estável no Windows (scheduler OS tem granularidade maior)
             callback=_on_stream_callback,
-            finished_callback=_on_stream_finished,
         )
-        if self._device is not None:
-            kwargs['device'] = self._device
+        device, _ = self._playback_output()
+        if sys.platform == 'win32':
+            kwargs.update(blocksize=0, latency='low')
+        if device is not None:
+            kwargs['device'] = device
 
-        th = _StreamOpenThread(kwargs, old_stream, gen, self._pw_node, self._pa_port)
+        th = _StreamOpenThread(
+            kwargs, old_stream, gen, self._pw_node, self._pa_port,
+            self._allow_device_fallback or self._device is None)
         self._opening_streams.append(th)
 
         def _ready(stream, g, _th=th):
@@ -2493,8 +2862,9 @@ class AudioEngine(QObject):
                 pass
             if g != self._stream_gen:
                 # uma troca mais nova já disparou outra abertura — descarta esta
-                _close_stream_obj(stream)
+                threading.Thread(target=_close_stream_obj, args=(stream,), daemon=True).start()
                 return
+            self._opening_gen = None
             self._stream = stream
 
         def _failed(g, _th=th):
@@ -2503,7 +2873,15 @@ class AudioEngine(QObject):
             except ValueError:
                 pass
             if g == self._stream_gen:
+                self._opening_gen = None
                 self._stream = None
+                if self._state == 'playing' and not self._pending_load:
+                    # O dispositivo pode estar ocupado momentaneamente por outro stream.
+                    if self._stream_open_attempts < 8:
+                        self._stream_retry_timer.start()
+                    else:
+                        self.stop()
+                        self.sig_output_failed.emit()
 
         th.sig_ready.connect(_ready)
         th.sig_failed.connect(_failed)
@@ -2518,19 +2896,14 @@ class AudioEngine(QObject):
             with self._lock:
                 data  = self._data
                 start = self._cursor
-                if start < len(data):
-                    chunk = data[start:start + frames]
-                    self._cursor = min(start + frames, len(data))
-                else:
-                    # além do que já foi decodificado (decode progressivo) —
-                    # não mexe no cursor, só silêncio até a extensão chegar lá
-                    chunk = data[0:0]
+                chunk = data.read(start, frames)
+                self._cursor = start + len(chunk)
             apply_n = min(len(chunk), fo, frames)
             if apply_n > 0:
                 r = ramp[ramp_start:ramp_start + apply_n]
                 outdata[:apply_n] = chunk[:apply_n] * self._volume * r
             outdata[apply_n:] = 0
-            new_fo = max(0, fo - apply_n)
+            new_fo = max(0, fo - frames)
             self._fade_out_frames = new_fo
             if new_fo == 0:
                 with self._lock:
@@ -2543,18 +2916,10 @@ class AudioEngine(QObject):
         with self._lock:
             data  = self._data   # dentro do lock para sincronizar com swap de música
             start = self._cursor
-            if start < len(data):
-                end   = start + frames
-                chunk = data[start:end]
-                self._cursor = min(end, len(data))
-            else:
-                # cursor além do que já foi decodificado (decode progressivo
-                # ainda não chegou lá — ex.: CUE bem à frente numa faixa
-                # recém-carregada). NÃO mexe no cursor: se resetasse pra
-                # len(data), a próxima extensão nunca mais alcançaria o ponto
-                # pedido sem um novo seek manual. Só fica em silêncio até a
-                # extensão em background estender o buffer até aqui.
-                chunk = data[0:0]
+            # Um CUE pode apontar além do PCM disponível. Mantém o cursor até
+            # que os blocos que cobrem aquele ponto cheguem ao buffer.
+            chunk = data.read(start, frames)
+            self._cursor = start + len(chunk)
         n = len(chunk)
         if n < frames:
             outdata[:n] = chunk * self._volume
@@ -2567,19 +2932,18 @@ class AudioEngine(QObject):
             fade_n = min(self._fade_frames, frames)
             outdata[:fade_n] *= self._fade_ramp[pos:pos + fade_n]
             self._fade_frames -= fade_n
-
-    def _on_finished(self):
-        if self._state == 'playing':
-            if self._pending_load:
-                return  # novo carregamento em curso — swap via _on_loaded
-            self._state = 'stopped'
-            with self._lock:
-                self._cursor = 0
-            self.sig_state.emit('stopped')
-            self.sig_ended.emit()
+        if n:
+            block = outdata[:n]
+            high, low = block.max(axis=0), block.min(axis=0)
+            left = max(float(high[0]), -float(low[0]))
+            right = max(float(high[1]), -float(low[1])) if outdata.shape[1] > 1 else left
+            with self._vu_lock:
+                if self._state == 'playing':
+                    old_left, old_right = self._vu_peaks
+                    self._vu_peaks = (max(left, old_left), max(right, old_right))
 
     def _pos_frac(self) -> float:
-        if self._duration == 0 or self._data is None:
+        if self._data is None or len(self._data) == 0:
             return 0.0
         with self._lock:
             cursor = self._cursor
@@ -2593,47 +2957,45 @@ class AudioEngine(QObject):
         if self._state == 'playing':
             frac = self._pos_frac()
             self.sig_pos.emit(frac)
-            self._animate_vu()
+            if self._stream is not None:
+                if self._stream.active:
+                    self._stream_open_attempts = 0
+                elif frac < 1.0 and not self._pending_load:
+                    self._reset_vu()
+                    if self._stream_open_attempts < 8:
+                        self._start_stream()
+                    else:
+                        self.stop()
+                        self.sig_output_failed.emit()
+                    return
             # detecta fim da música via timer (stream permanece ativo em silêncio)
             if self._data is not None and frac >= 1.0:
                 # _pending_load é True desde load() até _on_loaded()/_on_load_failed().
                 # isRunning() voltaria False antes do sinal Qt chegar à thread principal,
                 # causando sig_ended prematuro. O flag é a barreira correta.
-                if self._pending_load:
+                if self._pending_load or self._awaiting_extension:
+                    self._publish_vu()
                     return
                 self._state = 'stopped'
                 with self._lock:
                     self._cursor = 0
+                self._reset_vu()
                 self.sig_state.emit('stopped')
                 self.sig_pos.emit(0.0)
                 self.sig_ended.emit()
-        else:
-            self._decay_vu()
+                return
+            self._publish_vu()
 
-    def _animate_vu(self):
-        self._vu_decay_ticks = 0
-        t = time.time()
-        base = 0.55 + 0.30 * abs(
-            0.5 * (1 + math.sin(t * 4.1)) *
-            (0.7 + 0.3 * math.sin(t * 7.3))
-        )
-        self._vu_l = max(0.0, min(1.0, base + random.gauss(0, 0.07)))
-        self._vu_r = max(0.0, min(1.0, base + random.gauss(0, 0.07)))
-        self.sig_vu.emit(self._vu_l, self._vu_r)
+    def _publish_vu(self):
+        with self._vu_lock:
+            peaks = self._vu_peaks
+            self._vu_peaks = (0.0, 0.0)
+        self.sig_vu.emit(*peaks)
 
-    def _decay_vu(self):
-        # Continua emitindo por um tempo mesmo depois do nível zerar, pra dar
-        # tempo do "pico" (peak-hold) do VU — que decai mais devagar e
-        # independente — também chegar até o zero, em vez de travar no meio.
-        self._vu_decay_ticks += 1
-        if self._vu_l > 0.001 or self._vu_r > 0.001:
-            self._vu_l *= 0.82
-            self._vu_r *= 0.82
-        else:
-            self._vu_l = 0.0
-            self._vu_r = 0.0
-        if self._vu_decay_ticks <= 150:
-            self.sig_vu.emit(self._vu_l, self._vu_r)
+    def _reset_vu(self):
+        with self._vu_lock:
+            self._vu_peaks = (0.0, 0.0)
+        self.sig_vu.emit(0.0, 0.0)
 
 
 # ── CUE Engine ────────────────────────────────────────────────────────────────
@@ -2704,13 +3066,12 @@ class CueEngine(QObject):
         self._loader = loader
         loader.start()
 
-    def _on_loaded(self, data, sr):
+    def _on_loaded(self, data, sr, start_cursor: int):
         self._data       = data
         self._samplerate = int(sr)
         self._channels   = data.shape[1] if data.ndim > 1 else 1
         self._path       = getattr(self, '_loading_path', '')
         self._duration   = int(len(data) / self._samplerate)
-        start_cursor = _find_audio_start(data, int(sr))
         with self._lock:
             self._cursor = start_cursor
         self.sig_dur.emit(self._duration)
@@ -2805,33 +3166,15 @@ class CueEngine(QObject):
         )
         if self._device is not None:
             kwargs['device'] = self._device
-        if self._pw_node:
-            os.environ['PIPEWIRE_NODE'] = self._pw_node
-            os.environ['PULSE_SINK'] = self._pw_node
-            if self._pa_port:
-                try:
-                    import pulsectl as _pctl
-                    with _pctl.Pulse('djmix-port') as _p:
-                        _p.sink_port_set(self._pw_node, self._pa_port)
-                except Exception:
-                    pass
         try:
-            self._stream = sd.OutputStream(**kwargs)
-            self._stream.start()
+            self._stream = _open_output_stream(kwargs, self._pw_node, self._pa_port)
         except Exception as e:
             print(f"CueEngine stream error: {e}")
             self._stream = None
-        finally:
-            os.environ.pop('PIPEWIRE_NODE', None)
-            os.environ.pop('PULSE_SINK', None)
 
     def _close_stream(self):
         if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            except Exception:
-                pass
+            _close_stream_obj(self._stream)
             self._stream = None
 
     def _callback(self, outdata, frames, time_info, status):
@@ -4385,6 +4728,30 @@ class DigitalVUBar(QWidget):
 
 
 # ── Digital VU Bar Horizontal ─────────────────────────────────────────────────
+_VU_STYLES = {
+    'analog': 'Analógico estéreo',
+    'led': 'Segmentado (LED)',
+    'solid': 'Barra contínua',
+    'pointer': 'Ponteiro',
+}
+_VU_CHANNELS = {'left': 'Canal esquerdo', 'right': 'Canal direito'}
+_VU_LOGO_SIZE = QSize(320, 160)
+
+
+def _vu_display_level(peak: float) -> float:
+    return max(0.0, min(1.0, 1.0 + math.log10(max(peak, 1e-6)) / 2.4))
+
+
+def _vu_logo_pixmap(encoded: str) -> QPixmap:
+    logo = QPixmap()
+    if encoded:
+        try:
+            logo.loadFromData(base64.b64decode(encoded, validate=True), 'PNG')
+        except (ValueError, TypeError):
+            pass
+    return logo
+
+
 class HDigitalVUBar(QWidget):
     _FONT_LBL = None
 
@@ -4397,20 +4764,28 @@ class HDigitalVUBar(QWidget):
         self._peak = 0.0
         self._hold = 0
         self._label = label
+        self.meter_style = 'led'
         self._pen_lbl = QPen(QColor('#555555'))
         self.setFixedHeight(10)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
     def set_level(self, v: float):
-        self._lvl = max(0.0, min(1.0, v))
-        if self._lvl > self._peak:
+        self._lvl = _vu_display_level(v)
+        if self._lvl == 0:
+            self._peak = 0.0
+            self._hold = 0
+        elif self._lvl > self._peak:
             self._peak = self._lvl
-            self._hold = 28
+            self._hold = 6
         else:
             if self._hold > 0:
                 self._hold -= 1
             else:
                 self._peak = max(0.0, self._peak - 0.010)
+        self.update()
+
+    def set_meter_style(self, style: str):
+        self.meter_style = style if style in _VU_STYLES else 'led'
         self.update()
 
     def paintEvent(self, _):
@@ -4434,6 +4809,26 @@ class HDigitalVUBar(QWidget):
                    self._label)
 
         x0 = LBL_W + 2
+        if bar_w <= 0:
+            return
+        if self.meter_style == 'solid':
+            p.fillRect(x0, 1, bar_w, h - 2, dim_c[0])
+            gradient = QLinearGradient(x0, 0, x0 + bar_w, 0)
+            for stop, color in zip((0.0, 0.72, 1.0), lit_c):
+                gradient.setColorAt(stop, color)
+            p.fillRect(x0, 1, int(bar_w * self._lvl), h - 2, gradient)
+            if self._peak:
+                p.fillRect(x0 + min(bar_w - 1, int(bar_w * self._peak)), 1, 1, h - 2, lit_c[1])
+            return
+        if self.meter_style == 'pointer':
+            for step in range(11):
+                pct = step / 10
+                x = x0 + int((bar_w - 1) * pct)
+                p.fillRect(x, h - 3, 1, 2, dim_c[2 if pct >= .85 else 1 if pct >= .65 else 0])
+            if self._lvl:
+                x = x0 + int((bar_w - 2) * self._lvl)
+                p.fillRect(x, 1, 2, h - 3, lit_c[2 if self._lvl >= .85 else 1 if self._lvl >= .65 else 0])
+            return
         for i in range(total):
             pct = i / total
             ci = 2 if pct >= 0.85 else (1 if pct >= 0.65 else 0)
@@ -4448,14 +4843,364 @@ class HDigitalVUBar(QWidget):
         p.end()
 
 
+class BrandedVUMeter(QWidget):
+    """Mostrador de agulha compacto com identificação própria por canal."""
+
+    sig_customize = pyqtSignal()
+    _FACE_SIZE = QSize(164, 116)
+    _PIVOT = QPointF(82, 79)
+
+    def __init__(self, channel: str, parent=None):
+        super().__init__(parent)
+        self._channel = channel
+        self._level = 0.0
+        self._face = None
+        self._logo = QPixmap()
+        self._text = ''
+        self.setMinimumSize(90, 98)
+        self.setAccessibleName(channel)
+        self.setToolTip(f'{channel} · duplo clique ou clique direito para personalizar')
+
+    def set_level(self, peak: float):
+        level = _vu_display_level(peak)
+        if level != self._level:
+            self._level = level
+            self.update()
+
+    def set_branding(self, *, text: str, logo: str):
+        self._text = text
+        self._logo = _vu_logo_pixmap(logo)
+        instructions = f'{self._channel} · duplo clique ou clique direito para personalizar'
+        self.setToolTip(f'{text}\n{instructions}' if text else instructions)
+        self._face = None
+        self.update()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.sig_customize.emit()
+            event.accept()
+        else:
+            super().mouseDoubleClickEvent(event)
+
+    def contextMenuEvent(self, event):
+        menu = QMenu(self)
+        customize = menu.addAction('Personalizar VU…')
+        if menu.exec(event.globalPos()) is customize:
+            self.sig_customize.emit()
+
+    @classmethod
+    def _point(cls, position: float, radius: float) -> QPointF:
+        angle = math.radians(150 - position * 120)
+        return cls._PIVOT + QPointF(radius * math.cos(angle), -radius * math.sin(angle))
+
+    def resizeEvent(self, event):
+        self._face = None
+        super().resizeEvent(event)
+
+    def _draw_face(self, painter):
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor('#536270'), 1))
+        painter.setBrush(QColor('#17242e'))
+        painter.drawRoundedRect(QRectF(1, 1, 162, 114), 8, 8)
+
+        painter.setFont(QFont('Roboto Condensed', 8, QFont.Weight.Bold))
+        for i in range(17):
+            position = i / 16
+            major = i % 4 == 0
+            color = '#edac72' if position >= 0.875 else '#7dd0c5'
+            painter.setPen(QPen(QColor(color), 1.3 if major else 0.7))
+            painter.drawLine(self._point(position, 62), self._point(position, 55 if major else 58))
+            if major:
+                point = self._point(position, 49)
+                painter.setPen(QColor('#cbd6dd'))
+                painter.drawText(QRectF(point.x() - 10, point.y() - 6, 20, 12),
+                                 Qt.AlignmentFlag.AlignCenter, str(-48 + 3 * i))
+
+        painter.setPen(QColor('#9fafbd'))
+        painter.setFont(QFont('Roboto Condensed', 8, QFont.Weight.Bold))
+        painter.drawText(QRectF(12, 63, 56, 14), Qt.AlignmentFlag.AlignVCenter,
+                         'ESQ' if self._channel == _VU_CHANNELS['left'] else 'DIR')
+        painter.drawText(QRectF(125, 63, 27, 14),
+                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, 'dB')
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor('#202f3c'))
+        painter.drawRoundedRect(QRectF(7, 85, 150, 25), 4, 4)
+        text_box = QRectF(13, 85, 138, 25)
+        if not self._logo.isNull():
+            logo_width = 56 if self._text else 138
+            fitted = self._logo.size().scaled(QSize(logo_width, 21), Qt.AspectRatioMode.KeepAspectRatio)
+            position = 13 + (logo_width - fitted.width()) / 2
+            logo_box = QRectF(position, 87 + (21 - fitted.height()) / 2,
+                              fitted.width(), fitted.height())
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.drawPixmap(logo_box, self._logo, QRectF(self._logo.rect()))
+            text_box = QRectF(73, 85, 78, 25)
+        if self._text:
+            painter.setFont(QFont('Roboto Condensed', 9, QFont.Weight.Bold))
+            painter.setPen(QColor('#e7eef3'))
+            visible = painter.fontMetrics().elidedText(
+                self._text, Qt.TextElideMode.ElideRight, int(text_box.width()))
+            painter.drawText(text_box, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignHCenter,
+                             visible)
+
+    def paintEvent(self, event):
+        sx = self.width() / self._FACE_SIZE.width()
+        sy = self.height() / self._FACE_SIZE.height()
+        if self._face is None or self._face.devicePixelRatio() != self.devicePixelRatioF():
+            dpr = self.devicePixelRatioF()
+            self._face = QPixmap(round(self.width() * dpr), round(self.height() * dpr))
+            self._face.setDevicePixelRatio(dpr)
+            self._face.fill(Qt.GlobalColor.transparent)
+            base = QPainter(self._face)
+            base.scale(sx, sy)
+            self._draw_face(base)
+            base.end()
+        painter = QPainter(self)
+        painter.drawPixmap(0, 0, self._face)
+        painter.scale(sx, sy)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor('#f2c799'), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(self._PIVOT, self._point(self._level, 54))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor('#b8c6ce'))
+        painter.drawEllipse(self._PIVOT, 3.1, 3.1)
+        painter.end()
+
+
+class VUBrandingDialog(QDialog):
+    def __init__(self, branding: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('Personalizar VU estéreo')
+        self.resize(560, 250)
+        self.setStyleSheet(f"background:{C['bg']};color:{C['text']};")
+        self._logos = {}
+        self._editors = {}
+        self._previews = {}
+        root = QVBoxLayout(self)
+        channels = QHBoxLayout()
+        for key, title in _VU_CHANNELS.items():
+            panel = QVBoxLayout()
+            panel.addWidget(QLabel(title))
+            data = branding.get(key, {})
+            image = QLabel('Sem logo')
+            image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            image.setFixedHeight(66)
+            image.setStyleSheet(f"background:{C['panel2']};border-radius:4px;")
+            self._previews[key] = image
+            panel.addWidget(image)
+            self._set_logo(key, data.get('logo', ''))
+            buttons = QHBoxLayout()
+            choose = QPushButton('Escolher logo…')
+            choose.clicked.connect(lambda _, channel=key: self._choose_logo(channel))
+            clear = QPushButton('Remover')
+            clear.clicked.connect(lambda _, channel=key: self._set_logo(channel, ''))
+            buttons.addWidget(choose, 1)
+            buttons.addWidget(clear)
+            panel.addLayout(buttons)
+            editor = QLineEdit(data.get('text', ''))
+            editor.setMaxLength(80)
+            editor.setAccessibleName(f'Texto do {title.lower()}')
+            editor.setPlaceholderText('Texto ao lado da logo')
+            self._editors[key] = editor
+            panel.addWidget(editor)
+            channels.addLayout(panel, 1)
+        root.addLayout(channels)
+        root.addStretch()
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        cancel = QPushButton('Cancelar')
+        cancel.clicked.connect(self.reject)
+        save = QPushButton('Salvar')
+        save.setDefault(True)
+        save.clicked.connect(self.accept)
+        buttons.addWidget(cancel)
+        buttons.addWidget(save)
+        root.addLayout(buttons)
+
+    def _set_logo(self, channel: str, encoded: str):
+        self._logos[channel] = encoded
+        preview = self._previews[channel]
+        logo = _vu_logo_pixmap(encoded)
+        if logo.isNull():
+            preview.setText('Sem logo')
+        else:
+            preview.setPixmap(logo.scaled(QSize(184, 56), Qt.AspectRatioMode.KeepAspectRatio,
+                                         Qt.TransformationMode.SmoothTransformation))
+
+    def _choose_logo(self, channel: str):
+        path, _ = QFileDialog.getOpenFileName(
+            self, 'Escolher logo do VU', '', 'Imagens (*.png *.jpg *.jpeg *.webp *.bmp)')
+        if not path:
+            return
+        reader = QImageReader(path)
+        reader.setAutoTransform(True)
+        size = reader.size()
+        if size.width() > _VU_LOGO_SIZE.width() or size.height() > _VU_LOGO_SIZE.height():
+            reader.setScaledSize(size.scaled(_VU_LOGO_SIZE, Qt.AspectRatioMode.KeepAspectRatio))
+        image = reader.read()
+        if image.isNull():
+            QMessageBox.warning(self, 'Logo do VU', 'Não foi possível abrir essa imagem.')
+            return
+        if image.width() > _VU_LOGO_SIZE.width() or image.height() > _VU_LOGO_SIZE.height():
+            image = image.scaled(_VU_LOGO_SIZE, Qt.AspectRatioMode.KeepAspectRatio,
+                                 Qt.TransformationMode.SmoothTransformation)
+        buffer = QBuffer()
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        if image.save(buffer, 'PNG'):
+            self._set_logo(channel, base64.b64encode(bytes(buffer.data())).decode('ascii'))
+
+    def branding(self) -> dict:
+        return {channel: {'text': editor.text().strip(), 'logo': self._logos[channel]}
+                for channel, editor in self._editors.items()}
+
+
+class VUResizeHandle(QWidget):
+    sig_started = pyqtSignal()
+    sig_resized = pyqtSignal(int)
+    sig_finished = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._origin = None
+        self.setFixedWidth(8)
+        self.setCursor(Qt.CursorShape.SizeHorCursor)
+        self.setAccessibleName('Borda de redimensionamento do VU')
+        self.setToolTip('Arraste a borda para ajustar a largura do VU')
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._origin = event.globalPosition().x()
+            self.sig_started.emit()
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._origin is not None:
+            self.sig_resized.emit(round(self._origin - event.globalPosition().x()))
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._origin is not None:
+            self._origin = None
+            self.sig_finished.emit()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        center = self.width() // 2
+        painter.fillRect(center, 7, 1, self.height() - 14, QColor(C['border2']))
+        color = QColor(C['accent_lt'] if self.underMouse() else C['text_dim'])
+        for offset in (-7, 0, 7):
+            painter.fillRect(center - 1, self.height() // 2 + offset, 3, 3, color)
+        painter.end()
+
+
+_CLOCK_STYLES = {
+    'seconds': 'Digital com segundos',
+    'large': 'Digital grande',
+    '12h': 'Digital 12 h (AM/PM)',
+    'analog': 'Analógico',
+}
+
+
+class LocalClock(QLabel):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAccessibleName('Hora local')
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._now = QTime.currentTime()
+        self.set_clock_style('seconds')
+
+    def set_clock_style(self, style: str):
+        self.clock_style = style if style in _CLOCK_STYLES else 'seconds'
+        self.setFixedSize(42 if self.clock_style == 'analog' else 108, 34)
+        size = 21 if self.clock_style == 'large' else 17
+        self.setStyleSheet(
+            f"background:{C['panel2']};color:{C['text']};"
+            f"border:1px solid {C['border2']};border-radius:5px;"
+            f"font-family:Consolas,monospace;font-size:{size}px;font-weight:bold;")
+        self.set_time(QTime.currentTime())
+
+    def set_time(self, now: QTime):
+        self._now = now
+        full = now.toString('HH:mm:ss')
+        self.setToolTip(full)
+        formats = {'seconds': 'HH:mm:ss', 'large': 'HH:mm', '12h': 'hh:mm AP'}
+        self.setText(now.toString(formats.get(self.clock_style, 'HH:mm:ss')))
+        if self.clock_style == 'analog':
+            self.update()
+
+    def paintEvent(self, event):
+        if self.clock_style != 'analog':
+            super().paintEvent(event)
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        center = QPointF(self.width() / 2, self.height() / 2)
+        painter.setPen(QPen(QColor(C['border2']), 1))
+        painter.setBrush(QColor(C['panel2']))
+        painter.drawEllipse(center, 15, 15)
+        for hour in range(12):
+            angle = hour * math.tau / 12
+            unit = QPointF(math.sin(angle), -math.cos(angle))
+            painter.setPen(QPen(QColor(C['text_dim']), 1))
+            painter.drawLine(center + unit * 12, center + unit * (9 if hour % 3 == 0 else 10.5))
+        now = self._now
+        hands = (
+            ((now.hour() % 12 + now.minute() / 60) / 12, 7, 1.8, C['text']),
+            ((now.minute() + now.second() / 60) / 60, 10, 1.4, C['text']),
+            (now.second() / 60, 12, 0.9, C['accent_lt']),
+        )
+        for turn, length, stroke, color in hands:
+            angle = turn * math.tau
+            painter.setPen(QPen(QColor(color), stroke, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawLine(center, center + QPointF(math.sin(angle), -math.cos(angle)) * length)
+        painter.end()
+
+
 # ── Delegate: garante cor verde na música tocando em qualquer estado ──────────
-from PyQt6.QtWidgets import QStyledItemDelegate, QStyle
+from PyQt6.QtWidgets import QStyledItemDelegate, QStyle, QStyleOptionViewItem
 from PyQt6.QtGui import QColor
+
+
+def _playlist_track_columns(path: str, name: str) -> tuple[str, str]:
+    """Conserva a divisão escrita no nome de exibição, inclusive após renomear."""
+    name = name.strip()
+    for separator in (' — ', ' – ', ' - '):
+        left, found, right = name.partition(separator)
+        if found and left.strip() and right.strip():
+            return left.strip(), right.strip()
+    return _ARTIST_CACHE.get(path, ''), name
+
 
 class SongDelegate(QStyledItemDelegate):
     PLAYING_ROLE  = Qt.ItemDataRole.UserRole + 2
     MISSING_ROLE  = Qt.ItemDataRole.UserRole + 4
     _CUE_BADGE_FONT = QFont('Roboto', 9, QFont.Weight.Bold)
+    split_x: int | None = None
+
+    def _draw_name(self, painter, rect, index):
+        name = index.data(Qt.ItemDataRole.DisplayRole) or ''
+        flags = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+        if self.split_x is None:
+            painter.drawText(rect, flags, name)
+            return
+        path = index.data(Qt.ItemDataRole.UserRole) or ''
+        artist, title = _playlist_track_columns(path, name)
+        middle = max(rect.left(), min(rect.right() + 1, self.split_x))
+        cols = ((QRectF(rect.left(), rect.top(), max(0, middle - rect.left() - 5), rect.height()), artist),
+                (QRectF(middle + 5, rect.top(), max(0, rect.right() - middle - 4), rect.height()), title))
+        metrics = painter.fontMetrics()
+        for col, text in cols:
+            if col.width() > 0:
+                painter.drawText(col, flags, metrics.elidedText(
+                    text, Qt.TextElideMode.ElideRight, int(col.width())))
 
     def paint(self, painter, option, index):
         playing = index.data(self.PLAYING_ROLE)
@@ -4492,11 +5237,7 @@ class SongDelegate(QStyledItemDelegate):
             font.setBold(True)
             painter.setFont(font)
             right_pad = 50 if has_cues else 4
-            painter.drawText(
-                option.rect.adjusted(5 + tri_w + 1, 0, -right_pad, 0),
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                index.data(Qt.ItemDataRole.DisplayRole) or ''
-            )
+            self._draw_name(painter, option.rect.adjusted(5 + tri_w + 1, 0, -right_pad, 0), index)
             painter.restore()
         elif missing:
             painter.save()
@@ -4515,11 +5256,7 @@ class SongDelegate(QStyledItemDelegate):
             painter.fillRect(option.rect, bg)
             painter.setPen(QColor(fg))
             right_pad = 50 if has_cues else 4
-            painter.drawText(
-                option.rect.adjusted(8, 0, -right_pad, 0),
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                index.data(Qt.ItemDataRole.DisplayRole) or ''
-            )
+            self._draw_name(painter, option.rect.adjusted(8, 0, -right_pad, 0), index)
             painter.restore()
         elif played:
             painter.save()
@@ -4536,11 +5273,18 @@ class SongDelegate(QStyledItemDelegate):
             pt = PLAYLIST_COLORS['played_text']
             painter.setPen(QColor(PLAYLIST_COLORS['item_text']) if (selected or mouseover) else QColor(pt))
             right_pad = 50 if has_cues else 4
-            painter.drawText(
-                option.rect.adjusted(8, 0, -right_pad, 0),
-                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                index.data(Qt.ItemDataRole.DisplayRole) or ''
-            )
+            self._draw_name(painter, option.rect.adjusted(8, 0, -right_pad, 0), index)
+            painter.restore()
+        elif self.split_x is not None:
+            item = QStyleOptionViewItem(option)
+            self.initStyleOption(item, index)
+            item.text = ''
+            style = item.widget.style() if item.widget is not None else QApplication.style()
+            style.drawControl(QStyle.ControlElement.CE_ItemViewItem, item, painter, item.widget)
+            painter.save()
+            painter.setFont(item.font)
+            painter.setPen(QColor(PLAYLIST_COLORS['item_text']))
+            self._draw_name(painter, option.rect.adjusted(8, 0, -50 if has_cues else -4, 0), index)
             painter.restore()
         else:
             if has_cues:
@@ -4579,6 +5323,7 @@ class PlaylistModel(QAbstractListModel):
         self._names:    dict[str, str]  = {}
         self._missing:  dict[str, bool] = {}
         self._playing:  str | None      = None
+        self._overlay_playing: str | None = None
         self._panel_id: int             = 0   # preenchido pelo PlaylistPanel
 
     # ── QAbstractListModel interface ──────────────────────────────────────
@@ -4593,7 +5338,7 @@ class PlaylistModel(QAbstractListModel):
             return f"  {self._names.get(path) or Path(path).stem.upper()}"
         if role == self.PATH_ROLE:    return path
         if role == self.NAME_ROLE:    return self._names.get(path) or Path(path).stem.upper()
-        if role == self.PLAYING_ROLE: return path == self._playing
+        if role == self.PLAYING_ROLE: return path in (self._playing, self._overlay_playing)
         if role == self.PLAYED_ROLE:  return path in PLAYED_PATHS
         if role == self.MISSING_ROLE: return self._missing.get(path, False)
         return None
@@ -4726,6 +5471,14 @@ class PlaylistModel(QAbstractListModel):
                 idx = self.index(i)
                 self.dataChanged.emit(idx, idx, [self.PLAYING_ROLE])
 
+    def set_overlay_playing(self, path: str | None):
+        old = self._overlay_playing
+        self._overlay_playing = path
+        for row, candidate in enumerate(self._paths):
+            if candidate in (old, path):
+                index = self.index(row)
+                self.dataChanged.emit(index, index, [self.PLAYING_ROLE])
+
     def update_missing(self, missing: dict[str, bool]) -> None:
         self._missing.update(missing)
         if self._paths:
@@ -4755,7 +5508,7 @@ class PlaylistModel(QAbstractListModel):
         if path in self._paths:
             row = self._paths.index(path)
             idx = self.index(row)
-            self.dataChanged.emit(idx, idx)
+            self.dataChanged.emit(idx, idx, [Qt.ItemDataRole.DisplayRole])
 
     def contains(self, path: str) -> bool:
         return path in self._path_set
@@ -4786,6 +5539,7 @@ class BulkImporter(QThread):
             mt   = _file_mtime(path)
             try:
                 DB.ensure_track(path, name, mt)
+                name = DB.get_track_name(path) or name
             except Exception:
                 pass
             batch.append((path, name))
@@ -4928,12 +5682,13 @@ class _JsonImportProgressDialog(QDialog):
 
 
 class PlaylistPanel(QWidget):
-    sig_play             = pyqtSignal(str)
+    sig_play             = pyqtSignal(str, object, bool)  # caminho, playlist, alternar reprodução
     sig_play_pre         = pyqtSignal(str)
     sig_stop             = pyqtSignal()
     sig_cue              = pyqtSignal(str)
     sig_focus            = pyqtSignal(str)
     sig_activated        = pyqtSignal(object)   # emite self quando o painel é clicado
+    sig_track_name       = pyqtSignal(str, str, object)
     sig_automix_changed  = pyqtSignal(bool)
 
     def __init__(self, name: str, color: str, parent=None):
@@ -4942,8 +5697,14 @@ class PlaylistPanel(QWidget):
         self._default_name = name
         self._color        = color
         self._repeat            = 0   # 0=off  1=repeat one  2=repeat all
+        self._sequential        = True
+        self._overlay           = False
         self._automix           = False
         self._automix_fade_secs = 5
+        self._columns_enabled = False
+        self._column_fraction: float | None = None
+        self._default_column_fraction = 0.5
+        self._dragging_columns = False
         self._style_state  = None
         self._hdr_inactive = f"background:{PLAYLIST_COLORS['header']};border-radius:3px 3px 0 0;"
         self.setAcceptDrops(True)
@@ -4955,6 +5716,9 @@ class PlaylistPanel(QWidget):
         self._model.modelReset.connect(self._mark_norm_cache_dirty)
         self._model.rowsInserted.connect(self._mark_norm_cache_dirty)
         self._model.rowsRemoved.connect(self._mark_norm_cache_dirty)
+        self._model.rowsMoved.connect(self._mark_norm_cache_dirty)
+        self._model.layoutChanged.connect(self._mark_norm_cache_dirty)
+        self._model.dataChanged.connect(self._on_filter_data_changed)
 
     def _build(self):
         layout = QVBoxLayout(self)
@@ -5098,11 +5862,28 @@ class PlaylistPanel(QWidget):
 
         layout.addWidget(subhdr)
 
+        self._column_header = QWidget()
+        self._column_header.setFixedHeight(21)
+        self._column_header.setMouseTracking(True)
+        self._column_header.setStyleSheet(f"background:{PLAYLIST_COLORS['header']};")
+        for key, name in (('_artist_header', 'Artista'), ('_title_header', 'Título')):
+            label = QLabel(name, self._column_header)
+            label.setStyleSheet(f"color:{PLAYLIST_COLORS['header_text']};"
+                                "font-size:11px;font-weight:bold;padding-left:6px;")
+            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            setattr(self, key, label)
+        self._artist_header.setStyleSheet(self._artist_header.styleSheet() +
+                                         f"border-right:1px solid {C['border2']};")
+        self._column_header.setToolTip('Arraste a divisória para ajustar as colunas')
+        layout.addWidget(self._column_header)
+        self._column_header.hide()
+
         # ── song list ─────────────────────────────────────────────────────
         self._model = PlaylistModel()
         self._list  = QListView()
         self._list.setModel(self._model)
-        self._list.setItemDelegate(SongDelegate())
+        self._song_delegate = SongDelegate(self._list)
+        self._list.setItemDelegate(self._song_delegate)
         self._list.setSelectionMode(QListView.SelectionMode.ExtendedSelection)
         self._list.setDragEnabled(True)
         self._list.setDragDropMode(QListView.DragDropMode.DragOnly)
@@ -5128,6 +5909,14 @@ class PlaylistPanel(QWidget):
             lambda idx: self.sig_focus.emit(self._model.path_at(idx.row()) or '') if idx.isValid() else None)
         self._list.keyPressEvent = self._list_key_press
         layout.addWidget(self._list)
+
+        self._column_line = QFrame(self._list.viewport())
+        self._column_line.setStyleSheet(f"background:{C['border2']};")
+        self._column_line.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._column_line.hide()
+        self._column_header.installEventFilter(self)
+        self._list.verticalScrollBar().valueChanged.connect(
+            lambda _: self._sync_track_columns() if self._columns_enabled else None)
 
         # ── drop indicator (linha azul entre itens) ───────────────────────
         from PyQt6.QtWidgets import QFrame as _QFrame
@@ -5212,6 +6001,14 @@ class PlaylistPanel(QWidget):
         a_add    = menu.addAction('＋  Adicionar músicas')
         a_folder = menu.addAction('⊕  Adicionar pasta')
         a_shuf   = menu.addAction('⇄  Embaralhar playlist')
+        a_sequential = menu.addAction('Reprodução sequencial')
+        a_sequential.setCheckable(True)
+        a_sequential.setChecked(self._sequential)
+        a_sequential.toggled.connect(self._set_sequential)
+        a_overlay = menu.addAction('Overlay (Mix Trax)')
+        a_overlay.setCheckable(True)
+        a_overlay.setChecked(self._overlay)
+        a_overlay.toggled.connect(self._set_overlay)
         menu.addSeparator()
         a_clear  = menu.addAction('✕  Limpar playlist')
         pos = self._btn_menu.mapToGlobal(self._btn_menu.rect().bottomRight())
@@ -5223,6 +6020,12 @@ class PlaylistPanel(QWidget):
         elif action == a_shuf:   self._shuffle_songs()
         elif action == a_clear:  self._clear()
 
+    def _set_sequential(self, enabled: bool):
+        self._sequential = enabled
+
+    def _set_overlay(self, enabled: bool):
+        self._overlay = enabled
+
     def _apply_list_style(self, active):
         if active == 'focused':
             self._list.setStyleSheet(_SS_PANEL['focused'])
@@ -5231,8 +6034,76 @@ class PlaylistPanel(QWidget):
         else:
             self._list.setStyleSheet(_SS_PANEL['inactive'])
 
+    def set_track_columns(self, enabled: bool, fraction: float):
+        self._columns_enabled = enabled
+        self._default_column_fraction = fraction
+        self._column_header.setVisible(enabled)
+        self._column_line.setVisible(enabled)
+        self._list.viewport().setMouseTracking(enabled or self._list.hasMouseTracking())
+        if not enabled:
+            self._list.viewport().unsetCursor()
+        self._sync_track_columns()
+
+    def set_column_fraction(self, value):
+        self._column_fraction = Database.normalize_column_fraction(value)
+        self._sync_track_columns()
+
+    def _sync_track_columns(self):
+        view = self._list.viewport()
+        self._song_delegate.split_x = None
+        if self._columns_enabled and view.width() > 0:
+            width = view.width()
+            margin = min(55, width // 3)
+            fraction = self._column_fraction or self._default_column_fraction
+            x = max(margin, min(width - margin, round(width * fraction)))
+            self._song_delegate.split_x = x
+            self._column_line.setGeometry(x, 0, 1, view.height())
+            self._column_line.raise_()
+            start = view.mapToGlobal(QPoint()).x() - self._column_header.mapToGlobal(QPoint()).x()
+            self._artist_header.setGeometry(start, 0, x + 1, self._column_header.height())
+            self._title_header.setGeometry(start + x + 1, 0, width - x - 1, self._column_header.height())
+        view.update()
+
+    def _column_mouse_event(self, obj, ev):
+        from PyQt6.QtCore import QEvent
+        view = self._list.viewport()
+        event_type = ev.type()
+        if event_type == QEvent.Type.Resize:
+            self._sync_track_columns()
+            return False
+        if event_type == QEvent.Type.Leave and not self._dragging_columns:
+            obj.unsetCursor()
+            return False
+        if event_type not in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress,
+                              QEvent.Type.MouseButtonRelease):
+            return False
+        x = round(ev.globalPosition().x()) - view.mapToGlobal(QPoint()).x()
+        split = self._song_delegate.split_x
+        near = split is not None and abs(x - split) <= 5
+        if event_type == QEvent.Type.MouseMove:
+            if self._dragging_columns:
+                self._column_fraction = max(0.18, min(0.82, x / max(1, view.width())))
+                self._sync_track_columns()
+                return True
+            if near:
+                obj.setCursor(Qt.CursorShape.SizeHorCursor)
+            else:
+                obj.unsetCursor()
+        elif ev.button() == Qt.MouseButton.LeftButton:
+            if event_type == QEvent.Type.MouseButtonPress and near and not ev.modifiers():
+                self._dragging_columns = True
+                obj.setCursor(Qt.CursorShape.SizeHorCursor)
+                return True
+            if event_type == QEvent.Type.MouseButtonRelease and self._dragging_columns:
+                self._dragging_columns = False
+                return True
+        return False
+
     def eventFilter(self, obj, ev):
         from PyQt6.QtCore import QEvent
+        if self._columns_enabled and obj in (self._column_header, self._list.viewport()):
+            if self._column_mouse_event(obj, ev):
+                return True
         if obj is self._list.viewport():
             if ev.type() == QEvent.Type.MouseButtonPress:
                 self.sig_activated.emit(self)
@@ -5268,10 +6139,8 @@ class PlaylistPanel(QWidget):
         if not idx.isValid():
             return
         path = self._model.path_at(idx.row()) or ''
-        if path and path == self._model._playing:
-            self.sig_stop.emit()
-        else:
-            self.sig_play.emit(path)
+        if path:
+            self.sig_play.emit(path, self, True)
 
     def _list_key_press(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
@@ -5279,7 +6148,10 @@ class PlaylistPanel(QWidget):
             if idx.isValid():
                 path = self._model.path_at(idx.row())
                 if path:
-                    self.sig_play.emit(path)
+                    if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                        self.sig_play_pre.emit(path)
+                    else:
+                        self.sig_play.emit(path, self, False)
         elif event.key() == Qt.Key.Key_Delete:
             sel_rows = sorted(
                 {i.row() for i in self._list.selectionModel().selectedRows()},
@@ -5518,19 +6390,19 @@ class PlaylistPanel(QWidget):
         current = self._model.name_at(self._model._paths.index(path)) or display_name(path)
         new_name, ok = self._ask_upper(self, 'Renomear exibição', 'Nome de exibição:', current)
         if ok and new_name:
-            self._model.rename_path(path, new_name)
-            try:
-                DB.ensure_track(path, new_name, _file_mtime(path))
-            except Exception:
-                pass
+            self._set_song_name(path, new_name, custom=True)
 
     def _restore_song_name(self, path: str):
-        original = display_name(path)
-        self._model.rename_path(path, original)
+        self._set_song_name(path, display_name(path), custom=False)
+
+    def _set_song_name(self, path: str, name: str, *, custom: bool):
         try:
-            DB.ensure_track(path, original, _file_mtime(path))
-        except Exception:
-            pass
+            DB.set_track_name(path, name, _file_mtime(path), custom=custom)
+        except sqlite3.Error as error:
+            QMessageBox.warning(self, 'Renomear música', f'Não foi possível salvar o nome:\n{error}')
+            return
+        self._model.rename_path(path, name)
+        self.sig_track_name.emit(path, name, self)
 
     def _clear(self):
         if QMessageBox.question(
@@ -5742,7 +6614,7 @@ class PlaylistPanel(QWidget):
             a_export_pl = menu.addAction('⬆  Exportar playlist...')
             a_import_pl = menu.addAction('⬇  Importar playlist...')
             action = menu.exec(self._list.mapToGlobal(pos))
-            if   action == a_play:   self.sig_play.emit(path)
+            if   action == a_play:   self.sig_play.emit(path, self, False)
             elif action == a_cue:    self.sig_cue.emit(path)
             elif action == a_start_begin: CUE_DEFAULT_START.pop(path, None)
             elif action in a_start_cues:  CUE_DEFAULT_START[path] = a_start_cues.index(action)
@@ -5810,7 +6682,7 @@ class PlaylistPanel(QWidget):
     # ── public ────────────────────────────────────────────────────────────
     def add_song(self, path: str, name: str = '') -> None:
         if not name:
-            name = display_name(path)
+            name = DB.get_track_name(path) or display_name(path)
         if self._model.add_path(path, name):
             # persist track in DB so next startup reads from cache
             mt = _file_mtime(path)
@@ -5826,6 +6698,12 @@ class PlaylistPanel(QWidget):
 
     def _mark_norm_cache_dirty(self) -> None:
         self._norm_cache_dirty = True
+        if self._filter_edit.text():
+            self._filter_timer.start()
+
+    def _on_filter_data_changed(self, _first, _last, roles):
+        if not roles or Qt.ItemDataRole.DisplayRole in roles:
+            self._mark_norm_cache_dirty()
 
     def _rebuild_norm_cache(self) -> None:
         cache = []
@@ -5848,7 +6726,7 @@ class PlaylistPanel(QWidget):
         self._do_filter()
 
     def _do_filter(self) -> None:
-        q_n = _normalize(self._filter_edit.text()) if self._filter_edit.text() else ''
+        matches = _search_matcher(self._filter_edit.text())
         if self._norm_cache_dirty:
             self._rebuild_norm_cache()
         cache = self._norm_cache
@@ -5857,11 +6735,7 @@ class PlaylistPanel(QWidget):
         self._list.setUpdatesEnabled(False)
         try:
             for i, (n_name, n_file, n_artist) in enumerate(cache):
-                hidden = bool(q_n) and (
-                    q_n not in n_name
-                    and q_n not in n_file
-                    and q_n not in n_artist
-                )
+                hidden = not (matches(n_name) or matches(n_file) or matches(n_artist))
                 if self._list.isRowHidden(i) != hidden:
                     self._list.setRowHidden(i, hidden)
         finally:
@@ -5876,6 +6750,9 @@ class PlaylistPanel(QWidget):
             'name':             self._name,
             'songs':            self._model.paths(),
             'repeat':           self._repeat,
+            'sequential':       self._sequential,
+            'overlay':          self._overlay,
+            'artist_column_fraction': self._column_fraction,
             'automix':          self._automix,
             'automix_fade_secs': self._automix_fade_secs,
         }
@@ -5890,11 +6767,7 @@ class PlaylistPanel(QWidget):
             return
         data = {
             'version': 1,
-            'name':    self._name,
-            'repeat':  self._repeat,
-            'automix': self._automix,
-            'automix_fade_secs': self._automix_fade_secs,
-            'songs':   paths,
+            **self.to_dict(),
             'cue_points': {p: CUE_POINTS[p] for p in paths if p in CUE_POINTS},
             'cue_fadein': {p: CUE_FADEIN[p]  for p in paths if p in CUE_FADEIN},
         }
@@ -5939,8 +6812,11 @@ class PlaylistPanel(QWidget):
                 return
         if replace:
             self._model.clear()
+            self._sequential = bool(data.get('sequential', True))
+            self._overlay = bool(data.get('overlay', False))
+            self.set_column_fraction(data.get('artist_column_fraction'))
         for p in songs:
-            self._model.add_path(p, display_name(p))
+            self._model.add_path(p, DB.get_track_name(p) or display_name(p))
         for p, slots in data.get('cue_points', {}).items():
             if isinstance(slots, list):
                 CUE_POINTS[p] = ([(float(v) if v is not None else None)
@@ -5954,6 +6830,9 @@ class PlaylistPanel(QWidget):
     def clear_data(self) -> None:
         self._model.clear()
         self._repeat = 0
+        self._sequential = True
+        self._overlay = False
+        self.set_column_fraction(None)
         self._apply_repeat_style()
         self._upd_count()
         self._name = self._default_name
@@ -5970,12 +6849,13 @@ class PlaylistPanel(QWidget):
 
 # ── Tab Page (grid configurável) ──────────────────────────────────────────────
 class TabPage(QWidget):
-    sig_play      = pyqtSignal(str)
+    sig_play      = pyqtSignal(str, object, bool)
     sig_play_pre  = pyqtSignal(str)
     sig_stop      = pyqtSignal()
     sig_cue       = pyqtSignal(str)
     sig_focus     = pyqtSignal(str)
     sig_activated = pyqtSignal(object)
+    sig_track_name = pyqtSignal(str, str, object)
 
     def __init__(self, idx: int, cols: int = 3, rows: int = 3, parent=None):
         super().__init__(parent)
@@ -6001,6 +6881,7 @@ class TabPage(QWidget):
             panel.sig_cue.connect(self.sig_cue)
             panel.sig_focus.connect(self.sig_focus)
             panel.sig_activated.connect(self.sig_activated)
+            panel.sig_track_name.connect(self.sig_track_name)
             panel.set_automix_visible(True)
             self._panels.append(panel)
             g.addWidget(panel, r, c)
@@ -6017,8 +6898,13 @@ class TabPage(QWidget):
     def filter(self, q: str):
         for p in self._panels: p.filter(q)
 
-    def set_playing(self, path: str | None):
-        for p in self._panels: p.set_playing(path)
+    def set_playing(self, path: str | None, panel: PlaylistPanel | None = None):
+        for p in self._panels:
+            p.set_playing(path if panel is None or p is panel else None)
+
+    def set_track_columns(self, enabled: bool, fraction: float):
+        for panel in self._panels:
+            panel.set_track_columns(enabled, fraction)
 
     def to_dict(self) -> list:   return [p.to_dict() for p in self._panels]
     def from_dict(self, data: list):
@@ -6366,10 +7252,13 @@ class TransportBar(QWidget):
         self._dur   = 0
         self._state = 'stopped'
         self._ac    = accent_triplet
+        self._compact_layout = None
+        self._song_name = 'Nenhuma música selecionada'
         self._build()
 
     def _build(self):
         outer = QHBoxLayout(self)
+        self._outer = outer
         outer.setContentsMargins(16, 2, 16, 2)
         outer.setSpacing(10)
 
@@ -6394,7 +7283,8 @@ class TransportBar(QWidget):
         top_row.setSpacing(0)
         top_row.setContentsMargins(0, 0, 0, 0)
 
-        self._title = QLabel('Nenhuma música selecionada')
+        self._title = QLabel(self._song_name)
+        self._title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._title.setFixedHeight(22)
         title_clr = self._ac[1] if self._ac else C['text_dim']
@@ -6412,6 +7302,7 @@ class TransportBar(QWidget):
 
         # ── Linha 3: tempo | botões | volume ─────────────────────────────
         btn_row = QHBoxLayout()
+        self._buttons_layout = btn_row
         btn_row.setSpacing(10)
         btn_row.setContentsMargins(12, 2, 0, 0)
         btn_row.setAlignment(Qt.AlignmentFlag.AlignVCenter)
@@ -6459,9 +7350,7 @@ class TransportBar(QWidget):
 
         # Volume ao lado direito dos botões
         vlbl = QLabel('VOLUME')
-        vol_lbl_clr = self._ac[1] if self._ac else C['text_dim']
-        vlbl.setStyleSheet(
-            f"color:{vol_lbl_clr};font-size:11px;letter-spacing:2px;font-weight:bold;")
+        self._volume_label = vlbl
         vlbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         vlbl.setContentsMargins(0, 5, 0, 0)
         self._vol = VolumeSlider(self._ac)
@@ -6489,10 +7378,51 @@ class TransportBar(QWidget):
         self.sig_stop.emit()
 
     # ── public ────────────────────────────────────────────────────────────
+    def set_compact(self, compact: bool, *, show_cover: bool):
+        layout = (compact, show_cover)
+        if layout != self._compact_layout:
+            self._compact_layout = layout
+            margin = 5 if compact else 16
+            self._outer.setContentsMargins(margin, 2, margin, 2)
+            self._outer.setSpacing(6 if compact else 10)
+            self._buttons_layout.setSpacing(3 if compact else 10)
+            self._buttons_layout.setContentsMargins(0 if compact else 12, 2, 0, 0)
+            vol_width = 48 if compact else 140
+            self._vol.setFixedWidth(vol_width)
+            self._volume_label.setFixedWidth(vol_width)
+            vol_label_color = self._ac[1] if self._ac else C['text_dim']
+            self._volume_label.setStyleSheet(
+                f"color:{vol_label_color};font-size:{8 if compact else 11}px;"
+                f"letter-spacing:{0 if compact else 2}px;font-weight:bold;")
+            buttons = (self._btn_prev, self._btn_stop, self._btn_playpause, self._btn_next)
+            for button, size in zip(buttons, (26, 29, 42, 26) if compact else (32, 36, 52, 32)):
+                button.setFixedSize(size, size)
+            cover_size = 50 if compact else self.COVER_SIZE
+            self._cover.setFixedSize(cover_size, cover_size)
+            self._cover.setVisible(show_cover)
+            elapsed = self._ac[0] if self._ac else C['text']
+            remaining = self._ac[1] if self._ac else C['accent_lt']
+            for label, color, size in ((self._elapsed, elapsed, 13 if compact else 18),
+                                       (self._total, remaining, 11 if compact else 14)):
+                label.setStyleSheet(f"color:{color};font-family:'Courier New',Courier;"
+                                    f"font-size:{size}px;font-weight:bold;")
+        self._elide_title()
+
+    def _elide_title(self):
+        margins = self._outer.contentsMargins()
+        width = self.width() - margins.left() - margins.right()
+        if not self._cover.isHidden():
+            width -= self._cover.width() + self._outer.spacing()
+        self._title.setText(self._title.fontMetrics().elidedText(
+            self._song_name, Qt.TextElideMode.ElideMiddle, max(0, width)))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._elide_title()
+
     def set_song(self, name: str):
-        metrics = self._title.fontMetrics()
-        elided  = metrics.elidedText(name, Qt.TextElideMode.ElideMiddle, 400)
-        self._title.setText(elided)
+        self._song_name = name
+        self._elide_title()
         self._title.setToolTip(name)
 
     def set_cover(self, pixmap: 'QPixmap | None'):
@@ -6530,6 +7460,7 @@ class SFXEngine:
     def __init__(self, size: int = 50):
         self._slots: list[str | None] = [None] * size
         self._active_idx: int | None  = None
+        self._active_source = None
         self._device: int | None      = None
         self._volume: float           = 1.0
         # sounddevice stream state
@@ -6592,11 +7523,7 @@ class SFXEngine:
         with self._lock:
             self._play_data = None
         if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            except Exception:
-                pass
+            _close_stream_obj(self._stream)
             self._stream = None
         if self._active_sound is not None:
             try:
@@ -6605,20 +7532,31 @@ class SFXEngine:
                 pass
             self._active_sound = None
         self._active_idx = None
+        self._active_source = None
 
-    def play(self, idx: int, volume: float = 1.0) -> float:
+    def play(self, idx: int, volume: float = 1.0, *, restart: bool = False) -> float:
         """Para qualquer som ativo, toca o slot idx e retorna duração (0 se falhar)."""
-        self.stop()
         path = self._slots[idx]
         if not path:
+            self.stop()
             return 0.0
+        if not restart:
+            self.stop()
         self._volume = max(0.0, min(1.0, volume))
         resolved = self._resolve_play_path(path)
+        source = (resolved, _file_mtime(resolved), self._device)
+        if restart:
+            if self._active_idx == idx and self._active_source == source:
+                dur = self._restart_active()
+                if dur > 0:
+                    return dur
+            self.stop()
 
         # --- sounddevice (device-aware) ---
         if HAS_SD and HAS_SF:
             dur = self._play_sd(idx, resolved)
             if dur > 0:
+                self._active_source = source
                 return dur
 
         # --- pygame fallback ---
@@ -6631,10 +7569,28 @@ class SFXEngine:
             sound.play()
             self._active_sound = sound
             self._active_idx   = idx
+            self._active_source = source
             return sound.get_length()
         except Exception as e:
             print(f"SFX pygame: {e}")
             return 0.0
+
+    def _restart_active(self) -> float:
+        """Volta ao início reaproveitando a saída e o áudio já carregado."""
+        if self._stream is not None:
+            with self._lock:
+                if self._play_data is not None:
+                    self._play_pos = 0
+                    return len(self._play_data) / self._stream.samplerate
+        if self._active_sound is not None:
+            try:
+                self._active_sound.stop()
+                self._active_sound.set_volume(self._volume)
+                if self._active_sound.play() is not None:
+                    return self._active_sound.get_length()
+            except pygame.error as e:
+                print(f"SFX pygame: {e}")
+        return 0.0
 
     def _play_sd(self, idx: int, path: str) -> float:
         """Reproduz via sounddevice. Retorna duração ou 0 se falhar."""
@@ -6684,11 +7640,11 @@ class SFXEngine:
         if self._device is not None:
             kwargs['device'] = self._device
         try:
-            stream = sd.OutputStream(**kwargs)
+            stream = _open_output_stream(kwargs)
         except Exception:
             try:
                 kwargs.pop('device', None)
-                stream = sd.OutputStream(**kwargs)
+                stream = _open_output_stream(kwargs)
             except Exception as e:
                 print(f"SFX sd.OutputStream: {e}")
                 with self._lock:
@@ -6697,7 +7653,6 @@ class SFXEngine:
 
         self._stream     = stream
         self._active_idx = idx
-        stream.start()
         return dur
 
     # Formatos que pygame.mixer.Sound não consegue tocar de forma confiável
@@ -6744,6 +7699,7 @@ class MusicSearchDialog(QDialog):
     MAX_RESULTS = 300
     MAX_SCAN_FILES = 300000   # limite de segurança (ex: apontar sem querer pra unidade inteira)
     MIN_SEARCH_CHARS = 2      # abaixo disso não filtra — evita varrer a lista à toa a cada letra
+    SEARCH_SLICE_SECONDS = 0.002
 
     def __init__(self, music_folder: str, parent=None):
         super().__init__(parent)
@@ -6756,7 +7712,8 @@ class MusicSearchDialog(QDialog):
         self.setStyleSheet(f"background:{C['bg']};color:{C['text']};")
         self._folder     = music_folder
         self._all_files: list[str] = []
-        self._all_entries: list[tuple[str, str, str]] = []  # (path, display, search_key)
+        self._all_entries: list[tuple[str, str, str, str]] = []  # caminho, nome, chave original e caminho normalizado
+        self._display_names: dict[str, tuple[str, str]] = {}
         self._scan_result: list | None = None   # preenchido pela thread, lido pelo timer
         self._scan_progress: tuple[int, int] = (0, 0)   # (feitos, total) — idem
 
@@ -6819,6 +7776,12 @@ class MusicSearchDialog(QDialog):
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(150)
         self._search_timer.timeout.connect(self._do_search)
+        self._result_timer = QTimer(self)
+        self._result_timer.setSingleShot(True)
+        self._result_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._result_timer.setInterval(4)
+        self._result_timer.timeout.connect(self._continue_search)
+        self._search_rows = None
 
         self._status_lbl = QLabel('Aguardando...')
         self._status_lbl.setStyleSheet(f"color:{C['text_dim']};font-size:10px;")
@@ -6835,6 +7798,7 @@ class MusicSearchDialog(QDialog):
         root.addWidget(self._progress_bar)
 
         self._list = QListWidget()
+        self._list.setUniformItemSizes(True)
         self._list.setStyleSheet(f"""
             QListWidget{{
                 background:{C['panel']};border:1px solid {C['border']};
@@ -6873,6 +7837,8 @@ class MusicSearchDialog(QDialog):
                 'Pasta não configurada. Defina em ⚙ CONFIG. e reabra a busca.')
 
     def set_folder(self, folder: str):
+        self._search_timer.stop()
+        self._cancel_search_rows()
         self._folder = folder
         self._folder_lbl.setText(f'Pasta: {folder or "(não configurada)"}')
         self._all_files = []
@@ -6917,22 +7883,15 @@ class MusicSearchDialog(QDialog):
             # thread principal (como estava) trava a UI enquanto lê milhares
             # de arquivos, especialmente em HD. Reporta progresso real (feito/
             # total) pra tela não parecer travada nesse meio tempo.
-            db_names: dict[str, str] = {}
-            try:
-                db_names = DB.get_track_names()
-            except Exception:
-                pass
-
             total = len(results)
             self._scan_progress = (0, total)
             entries = []
             artist_batch: list[tuple[str, str, float]] = []
             for i, p in enumerate(results):
-                cached = db_names.get(p, '')
-                disp   = cached if cached else Path(p).stem.upper()
+                disp   = Path(p).stem.upper()
                 artist = get_artist(p)
-                key    = _normalize(disp + ' ' + Path(p).name + ' ' + artist)
-                entries.append((p, disp, key))
+                key    = _normalize(Path(p).name + ' ' + artist)
+                entries.append((p, disp, key, os.path.normcase(p)))
                 artist_batch.append((p, artist, _file_mtime(p)))
                 if i % 20 == 0 or i == total - 1:
                     self._scan_progress = (i + 1, total)
@@ -6943,22 +7902,6 @@ class MusicSearchDialog(QDialog):
                 DB.save_artist_cache(artist_batch)
             except Exception:
                 pass
-
-            # Unifica entradas com o MESMO nome de exibição (ex.: a mesma
-            # música copiada em duas pastas do HD) — compara só o nome, exato
-            # (case/espaços à parte), pra não arriscar esconder músicas
-            # diferentes que só coincidem em outra coisa. `results` já vem
-            # ordenado por nome de arquivo, então fica sempre a primeira
-            # ocorrência (determinístico).
-            seen_names: set[str] = set()
-            deduped = []
-            for p, disp, key in entries:
-                name_key = disp.strip().casefold()
-                if name_key in seen_names:
-                    continue
-                seen_names.add(name_key)
-                deduped.append((p, disp, key))
-            entries = deduped
 
             self._scan_result = (results, entries, truncated)   # escrita atômica, lida pelo timer
 
@@ -6982,7 +7925,7 @@ class MusicSearchDialog(QDialog):
         self._all_files = paths
         self._all_entries = entries
 
-        n = len(entries)   # já deduplicado — reflete músicas únicas, não arquivos
+        n = len(entries)
         if n == 0:
             self._status_lbl.setText('Nenhum arquivo de áudio encontrado nessa pasta.')
         else:
@@ -6993,6 +7936,8 @@ class MusicSearchDialog(QDialog):
                        'músicas na pasta que não foram listadas.')
             self._status_lbl.setText(msg)
             self._search_edit.setFocus()
+            if len(self._search_edit.text().strip()) >= self.MIN_SEARCH_CHARS:
+                self._do_search()
 
     def _on_search_text_changed(self, text: str):
         """Debounce da busca ao vivo. Campo vazio (ex.: apagou tudo com
@@ -7000,6 +7945,8 @@ class MusicSearchDialog(QDialog):
         de mostrar tudo de novo. Abaixo de MIN_SEARCH_CHARS também não filtra,
         pra não varrer a lista inteira a troco de nada."""
         term = text.strip()
+        self._cancel_search_rows()
+        self._list.clear()
         if not term:
             self._search_timer.stop()
             self._clear_results()
@@ -7021,22 +7968,53 @@ class MusicSearchDialog(QDialog):
                 ' — digite para buscar')
 
     def _do_search(self):
-        term = _normalize(self._search_edit.text().strip())
-        if not self._all_entries:
+        self._cancel_search_rows()
+        text = self._search_edit.text().strip()
+        if not self._all_entries or len(text) < self.MIN_SEARCH_CHARS:
             return
-        self._list.setUpdatesEnabled(False)
         self._list.clear()
-        shown = 0
-        for path, disp, key in self._all_entries:
-            if not term or term in key:
-                item = QListWidgetItem(disp)
+        self._status_lbl.setText('Buscando…')
+        self._search_rows = self._iter_search_rows(_search_matcher(text))
+        self._continue_search()
+
+    def _cancel_search_rows(self):
+        self._result_timer.stop()
+        self._search_rows = None
+
+    def _iter_search_rows(self, matches):
+        seen_names = set()
+        for path, disp, key, path_key in self._all_entries:
+            name, normalized = self._display_names.get(path_key, (disp, ''))
+            if matches(key) or (normalized and matches(normalized)):
+                dedup_key = name.strip().casefold()
+                if dedup_key not in seen_names:
+                    seen_names.add(dedup_key)
+                    yield name, path
+                    continue
+            yield None
+
+    def _continue_search(self):
+        if self._search_rows is None:
+            return
+        # Devolve o controle entre lotes, mesmo quando poucas faixas batem.
+        # O callback de áudio em Python precisa conseguir executar nesse intervalo.
+        deadline = time.perf_counter() + self.SEARCH_SLICE_SECONDS
+        for row in self._search_rows:
+            if row is not None:
+                name, path = row
+                item = QListWidgetItem(name)
                 item.setData(Qt.ItemDataRole.UserRole, path)
                 self._list.addItem(item)
-                shown += 1
-                if shown >= self.MAX_RESULTS:
+                if self._list.count() == 1:
+                    self._list.setCurrentRow(0)
+                if self._list.count() >= self.MAX_RESULTS:
                     break
-        self._list.setUpdatesEnabled(True)
+            if time.perf_counter() >= deadline:
+                self._result_timer.start()
+                return
 
+        self._search_rows = None
+        shown = self._list.count()
         total = len(self._all_entries)
         if shown >= self.MAX_RESULTS and shown < total:
             self._status_lbl.setText(f'Mostrando {shown} de {total} — refine a busca')
@@ -7044,15 +8022,11 @@ class MusicSearchDialog(QDialog):
             self._status_lbl.setText(
                 f'{shown} resultado{"s" if shown != 1 else ""} de {total} arquivos')
 
-        if shown > 0:
-            # seleciona o primeiro resultado (Enter já ativa direto) sem
-            # tirar o foco do campo de texto — o usuário pode continuar digitando
-            self._list.setCurrentRow(0)
-
     def _reset_search_ui(self):
         """Volta ao estado inicial: campo e lista vazios
         (usado ao reabrir o diálogo e pelo botão '✕' de limpar busca)."""
         self._search_timer.stop()
+        self._cancel_search_rows()
         self._search_edit.blockSignals(True)
         self._search_edit.clear()
         self._search_edit.blockSignals(False)
@@ -7061,7 +8035,22 @@ class MusicSearchDialog(QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._display_names = {
+            os.path.normcase(path): (name, _normalize(name))
+            for path, name in DB.get_track_names().items() if name
+        }
         self._reset_search_ui()
+
+    def hideEvent(self, event):
+        self._search_timer.stop()
+        self._cancel_search_rows()
+        super().hideEvent(event)
+
+    def set_track_name(self, path: str, name: str):
+        self._display_names[os.path.normcase(path)] = name, _normalize(name)
+        if self.isVisible() and len(self._search_edit.text().strip()) >= self.MIN_SEARCH_CHARS:
+            self._cancel_search_rows()
+            self._search_timer.start()
 
     def eventFilter(self, obj, event):
         from PyQt6.QtCore import QEvent
@@ -8324,15 +9313,19 @@ class ProfileDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
+    sig_profiles      = pyqtSignal()
+    sig_customize_vu  = pyqtSignal()
     _sig_update_found = pyqtSignal(str, str, str, str)   # version, url, sha256, changelog
     _sig_no_update    = pyqtSignal()
 
     def __init__(self, devices: list, main_device: str, cue_device: str,
-                 music_folder: str = '', save_callback=None, parent=None):
+                 music_folder: str = '', save_callback=None, parent=None, *,
+                 vu_style='led', clock_style='seconds', mix_trax_volume=0.45,
+                 track_columns=False):
         super().__init__(parent)
         self.setWindowTitle('Configurações')
         self.setModal(True)
-        self.setFixedSize(520, 470)
+        self.setFixedSize(520, 600)
         self._save_callback  = save_callback
         self._reset_all      = False
         self._import_file    = ''
@@ -8360,7 +9353,7 @@ class SettingsDialog(QDialog):
         """
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 22, 28, 22)
-        root.setSpacing(18)
+        root.setSpacing(14)
 
         title = QLabel('⚙  CONFIGURAÇÕES')
         title.setStyleSheet(
@@ -8368,13 +9361,15 @@ class SettingsDialog(QDialog):
         root.addWidget(title)
 
         form = QGridLayout()
-        form.setSpacing(12)
+        form.setSpacing(10)
         form.setColumnMinimumWidth(0, 110)
+        default_device = 'Dispositivo padrão'
+        choices = [default_device, *(name for name in devices if name != default_device)]
 
         lbl_main = QLabel('SAÍDA')
         lbl_main.setStyleSheet(f"color:{C['text_dim']};font-size:12px;letter-spacing:1px;")
         self._main_combo = QComboBox()
-        self._main_combo.addItems(devices)
+        self._main_combo.addItems(choices)
         self._main_combo.setStyleSheet(_combo_style)
         if main_device:
             idx = self._main_combo.findText(main_device)
@@ -8386,7 +9381,7 @@ class SettingsDialog(QDialog):
         lbl_cue = QLabel('PRÉ ESCUTA')
         lbl_cue.setStyleSheet(f"color:{C['text_dim']};font-size:12px;letter-spacing:1px;")
         self._cue_combo = QComboBox()
-        self._cue_combo.addItems(devices)
+        self._cue_combo.addItems(choices)
         self._cue_combo.setStyleSheet(_combo_style)
         if cue_device:
             idx = self._cue_combo.findText(cue_device)
@@ -8425,10 +9420,68 @@ class SettingsDialog(QDialog):
         form.addWidget(lbl_folder, 2, 0)
         form.addLayout(folder_row, 2, 1)
 
+        lbl_vu = QLabel('ESTILO DO VU')
+        lbl_vu.setStyleSheet(f"color:{C['text_dim']};font-size:12px;letter-spacing:1px;")
+        self._vu_combo = QComboBox()
+        self._vu_combo.setStyleSheet(_combo_style)
+        for key, label in _VU_STYLES.items():
+            self._vu_combo.addItem(label, key)
+        self._vu_combo.setCurrentIndex(max(0, self._vu_combo.findData(vu_style)))
+        form.addWidget(lbl_vu, 3, 0)
+        vu_row = QHBoxLayout()
+        vu_row.addWidget(self._vu_combo, 1)
+        customize_vu = QPushButton('Logo e texto…')
+        customize_vu.setToolTip('Personalizar o logo e o texto de cada canal do VU analógico')
+        customize_vu.clicked.connect(self.sig_customize_vu)
+        vu_row.addWidget(customize_vu)
+        form.addLayout(vu_row, 3, 1)
+
+        lbl_clock = QLabel('RELÓGIO')
+        lbl_clock.setStyleSheet(f"color:{C['text_dim']};font-size:12px;letter-spacing:1px;")
+        self._clock_combo = QComboBox()
+        self._clock_combo.setStyleSheet(_combo_style)
+        for key, label in _CLOCK_STYLES.items():
+            self._clock_combo.addItem(label, key)
+        self._clock_combo.setCurrentIndex(max(0, self._clock_combo.findData(clock_style)))
+        form.addWidget(lbl_clock, 4, 0)
+        form.addWidget(self._clock_combo, 4, 1)
+
+        lbl_mix = QLabel('VOLUME MIX TRAX')
+        lbl_mix.setStyleSheet(f"color:{C['text_dim']};font-size:12px;letter-spacing:1px;")
+        self._mix_volume = QSlider(Qt.Orientation.Horizontal)
+        self._mix_volume.setRange(0, 100)
+        self._mix_volume.setValue(round(mix_trax_volume * 100))
+        self._mix_volume.setAccessibleName('Volume do Mix Trax')
+        percent = QLabel(f'{self._mix_volume.value()}%')
+        percent.setFixedWidth(42)
+        self._mix_volume.valueChanged.connect(lambda value: percent.setText(f'{value}%'))
+        mix_row = QHBoxLayout()
+        mix_row.addWidget(self._mix_volume, 1)
+        mix_row.addWidget(percent)
+        form.addWidget(lbl_mix, 5, 0)
+        form.addLayout(mix_row, 5, 1)
+
+        lbl_playlist = QLabel('PLAYLISTS')
+        lbl_playlist.setStyleSheet(f"color:{C['text_dim']};font-size:12px;letter-spacing:1px;")
+        self._track_columns_check = QCheckBox('Mostrar colunas Artista e Título')
+        self._track_columns_check.setChecked(track_columns)
+        form.addWidget(lbl_playlist, 6, 0)
+        form.addWidget(self._track_columns_check, 6, 1)
+
         root.addLayout(form)
         root.addStretch()
 
-        # ── Ações (2 linhas × 2 botões, estilo uniforme) ──────────────
+        btn_profiles = QPushButton('Perfis')
+        btn_profiles.setIcon(_flat_icon('user', 15, C['accent_lt']))
+        btn_profiles.setFixedHeight(36)
+        btn_profiles.setStyleSheet(
+            f"QPushButton{{background:{C['panel2']};color:{C['text']};"
+            f"border:1px solid {C['border2']};border-radius:6px;font-size:13px;}}"
+            f"QPushButton:hover{{background:{C['hover']};border-color:{C['accent_lt']};}}")
+        btn_profiles.clicked.connect(self.sig_profiles)
+        root.addWidget(btn_profiles)
+
+        # ── Ações ───────────────────────────────────────────────────
         row1 = QHBoxLayout()
         row1.setSpacing(8)
         btn_export = _FlatBtn('export', 'Exportar Config.')
@@ -8480,6 +9533,18 @@ class SettingsDialog(QDialog):
         btn_row.addSpacing(8)
         btn_row.addWidget(btn_ok)
         root.addLayout(btn_row)
+
+    def vu_style(self) -> str:
+        return self._vu_combo.currentData()
+
+    def clock_style(self) -> str:
+        return self._clock_combo.currentData()
+
+    def mix_trax_volume(self) -> float:
+        return self._mix_volume.value() / 100.0
+
+    def track_columns(self) -> bool:
+        return self._track_columns_check.isChecked()
 
     def _do_reset_all(self):
         msg = QMessageBox(self)
@@ -8750,7 +9815,12 @@ class MainWindow(QMainWindow):
         self._sig_update.connect(self._show_update_dialog)
         self._splash_msg('Inicializando áudio...', 20)
         self._engine        = AudioEngine()
-        self._pre_engine    = AudioEngine()
+        self._pre_engine    = AudioEngine(allow_device_fallback=False)
+        self._overlay_engine = AudioEngine()
+        self._overlay_current: str | None = None
+        self._overlay_panel: PlaylistPanel | None = None
+        self._mix_trax_volume = 0.45
+        self._overlay_engine.set_volume(self._mix_trax_volume)
         self._xfade_engine  = AudioEngine()
         self._cover_loaders: list = []   # _CoverLoadThread em andamento (mantém referência viva)
         self._xfade_active      = False
@@ -8768,6 +9838,8 @@ class MainWindow(QMainWindow):
         self._sfx_trim_engine = CueEngine()   # pré-escuta própria do editor In/Out da sonoplastia
         self._current: str | None = None
         self._pages:   list[TabPage] = []
+        self._track_columns_enabled = False
+        self._track_column_fraction = 0.5
         self._cur_panel     = None   # PlaylistPanel com a música atual
         self._cur_row       = -1     # índice da música atual no painel
         self._main_device:   str = ''
@@ -8817,6 +9889,8 @@ class MainWindow(QMainWindow):
         self._splash_msg('Carregando playlists...', 80)
         DB.open()
         self._load()
+        if sys.platform == 'win32':
+            QTimer.singleShot(0, self._warm_main_output)
         self._validator = FileValidator(DB, parent=self)
         self._validator.sig_done.connect(self._on_validation_done)
         self._validator.start()
@@ -8828,6 +9902,12 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(4000, self._check_update)
         # Inicia carregamento de metadados em background após o app abrir
         QTimer.singleShot(800, self._start_metadata_loader)
+
+    def _warm_main_output(self):
+        if _backends_ready.is_set():
+            self._engine.prepare_output()
+        else:
+            QTimer.singleShot(100, self._warm_main_output)
 
     def _splash_msg(self, msg: str, progress: int = 0) -> None:
         if self._splash is not None:
@@ -9027,29 +10107,13 @@ class MainWindow(QMainWindow):
         tbl.addWidget(self._lbl_meta)
         tbl.addSpacing(8)
 
-        # Profiles button — mesmo estilo do RESET mas azul
-        _prof_bg     = '#0d2a4a' if not THEME_IS_LIGHT else '#dbeeff'
-        _prof_hover  = '#1a3d6e' if not THEME_IS_LIGHT else '#c0dbf5'
-        _prof_border = '#1e5fa8' if not THEME_IS_LIGHT else '#3a80cc'
-        _prof_fg     = '#5aacf5' if not THEME_IS_LIGHT else '#1a5ca8'
-        self._btn_profiles = QPushButton('  PERFIL')
-        self._btn_profiles.setIcon(_flat_icon('user', 13, _prof_fg))
-        self._btn_profiles.setIconSize(QSize(13, 13))
-        self._btn_profiles.setFixedHeight(34)
-        self._btn_profiles.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._btn_profiles.setToolTip('Perfis (salvar/carregar playlists + sonoplastia)')
-        self._btn_profiles.setStyleSheet(f"""
-            QPushButton{{
-                background:{_prof_bg};color:{_prof_fg};
-                border:1px solid {_prof_border};border-radius:5px;
-                font-size:11px;font-weight:bold;letter-spacing:1px;padding:0 14px;
-            }}
-            QPushButton:hover{{
-                background:{_prof_hover};border-color:{_prof_fg};
-            }}
-        """)
-        self._btn_profiles.clicked.connect(self._open_profiles)
-        tbl.addWidget(self._btn_profiles)
+        self._clock = LocalClock()
+        self._clock_timer = QTimer(self)
+        self._clock_timer.setInterval(200)
+        self._clock_timer.timeout.connect(self._update_clock)
+        self._update_clock()
+        self._clock_timer.start()
+        tbl.addWidget(self._clock)
         tbl.addSpacing(4)
 
         # Settings gear button
@@ -9158,12 +10222,13 @@ class MainWindow(QMainWindow):
         for i in range(8):
             cols, rows = self._tab_layouts[i]
             page = TabPage(i, cols, rows)
-            page.sig_play.connect(self._play)
+            page.sig_play.connect(self._play_from_playlist)
             page.sig_play_pre.connect(self._play_pre)
             page.sig_stop.connect(self._stop)
             page.sig_cue.connect(self._on_cue)
             page.sig_focus.connect(self._on_focus)
             page.sig_activated.connect(self._set_active_panel)
+            page.sig_track_name.connect(self._on_track_name_changed)
             self._pages.append(page)
             self._stack.addWidget(page)
 
@@ -9192,6 +10257,7 @@ class MainWindow(QMainWindow):
         # Wrapper: tab selector + stacked transport bars
         transport_wrap = QWidget()
         transport_wrap.setStyleSheet("background:transparent;")
+        transport_wrap.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         twl = QVBoxLayout(transport_wrap)
         twl.setContentsMargins(0, 4, 0, 0)
         twl.setSpacing(2)
@@ -9209,6 +10275,16 @@ class MainWindow(QMainWindow):
         self._btn_tab_pre  .clicked.connect(lambda: self._switch_player_tab(1))
         tab_hl.addWidget(self._btn_tab_saida)
         tab_hl.addWidget(self._btn_tab_pre)
+        self._btn_stop_overlay = QPushButton('■  MIX TRAX')
+        self._btn_stop_overlay.setFixedHeight(15)
+        self._btn_stop_overlay.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_stop_overlay.setStyleSheet(
+            "QPushButton{background:#52326d;color:#fff;border:0;border-radius:3px;"
+            "font-size:8px;font-weight:bold;padding:0 7px;}"
+            "QPushButton:hover{background:#70478f;}")
+        self._btn_stop_overlay.clicked.connect(self._stop_overlay)
+        self._btn_stop_overlay.hide()
+        tab_hl.addWidget(self._btn_stop_overlay)
         tab_hl.addStretch()
         twl.addWidget(tab_row)
 
@@ -9224,14 +10300,34 @@ class MainWindow(QMainWindow):
         bl.addWidget(transport_wrap, 1)
 
         # VU separator
-        vsep = QFrame()
-        vsep.setFrameShape(QFrame.Shape.VLine)
-        vsep.setStyleSheet(f"color:{C['border2']};margin:10px 0;")
-        bl.addWidget(vsep)
+        self._vu_separator = QFrame()
+        self._vu_separator.setFrameShape(QFrame.Shape.VLine)
+        self._vu_separator.setStyleSheet(f"color:{C['border2']};margin:10px 0;")
+        bl.addWidget(self._vu_separator)
 
-        # VU + Sonoplastia
+        self._vu_preferred_width = 0
+        self._vu_resize_handle = VUResizeHandle()
+        self._vu_resize_handle.sig_started.connect(self._start_vu_resize)
+        self._vu_resize_handle.sig_resized.connect(self._resize_analog_vu)
+        self._vu_resize_handle.sig_finished.connect(self._save_analog_vu_width)
+        bl.addWidget(self._vu_resize_handle)
+
+        self._analog_vu_wrap = QWidget()
+        analog_layout = QHBoxLayout(self._analog_vu_wrap)
+        analog_layout.setContentsMargins(5, 5, 5, 5)
+        analog_layout.setSpacing(4)
+        self._analog_meters = {}
+        self._vu_branding = {}
+        for channel, title in _VU_CHANNELS.items():
+            meter = BrandedVUMeter(title)
+            meter.sig_customize.connect(self._open_vu_branding)
+            self._analog_meters[channel] = meter
+            analog_layout.addWidget(meter, 1)
+        bl.addWidget(self._analog_vu_wrap)
+
+        # VU horizontal + Sonoplastia
         vu_wrap = QWidget()
-        vu_wrap.setFixedWidth(540)
+        self._sfx_wrap = vu_wrap
         vu_root = QVBoxLayout(vu_wrap)
         vu_root.setContentsMargins(6, 2, 6, 7)
         vu_root.setSpacing(2)
@@ -9244,6 +10340,7 @@ class MainWindow(QMainWindow):
         # ── Sonoplastia: header com abas ─────────────────────────────────
         sfx_header = QWidget()
         sfx_h = QHBoxLayout(sfx_header)
+        self._sfx_header = sfx_h
         sfx_h.setContentsMargins(0, 0, 0, 0)
         sfx_h.setSpacing(4)
         sfx_lbl = QLabel('SONOPLASTIA')
@@ -9251,6 +10348,22 @@ class MainWindow(QMainWindow):
             f"color:{C['text_dim']};font-size:9px;font-weight:bold;letter-spacing:2px;")
         sfx_h.addWidget(sfx_lbl)
         sfx_h.addStretch()
+        self._btn_sfx_metralhadora = QPushButton('Metralhadora')
+        self._btn_sfx_metralhadora.setCheckable(True)
+        self._btn_sfx_metralhadora.setFixedHeight(16)
+        self._btn_sfx_metralhadora.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._btn_sfx_metralhadora.setToolTip(
+            'Ative para reiniciar o som ao apertar o mesmo botão durante a reprodução.')
+        self._btn_sfx_metralhadora.setStyleSheet(
+            f"QPushButton{{background:{C['panel2']};color:{C['text_dim']};"
+            f"border:1px solid {C['border2']};border-radius:3px;"
+            f"font-size:9px;font-weight:bold;padding:0 6px;}}"
+            f"QPushButton:hover{{background:{C['hover']};}}"
+            f"QPushButton:checked{{background:{C['sel']};color:#ffffff;"
+            f"border-color:{C['accent_lt']};}}")
+        self._btn_sfx_metralhadora.clicked.connect(
+            lambda checked: DB.set_setting('sfx_metralhadora', '1' if checked else '0'))
+        sfx_h.addWidget(self._btn_sfx_metralhadora)
         _stop_bg, _stop_hover, _stop_border, _stop_fg = (
             ('#fbe0e0', '#f6c9c9', '#e6432a', '#c62828') if THEME_IS_LIGHT else
             ('#5a0000', '#7a0000', '#aa0000', '#ff4444')
@@ -9301,6 +10414,7 @@ class MainWindow(QMainWindow):
             btn = _SFXBtn(i)
             btn.setText(f'{(i+1)%10}\n— vazio —')
             btn.setFixedHeight(30)
+            btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.setStyleSheet(self._sfx_btn_style(None))
             btn.clicked.connect(lambda _, idx=i: self._play_sfx(idx))
@@ -9310,11 +10424,14 @@ class MainWindow(QMainWindow):
             btn.sig_drop.connect(self._sfx_drop)
             self._sfx_btns.append(btn)
             sfx_grid.addWidget(btn, i // 5, i % 5)
+        for column in range(5):
+            sfx_grid.setColumnStretch(column, 1)
         vu_root.addLayout(sfx_grid)
 
         bl.addWidget(vu_wrap)
 
         root.addWidget(bottom)
+        self._set_vu_style('analog')
         self._update_player_tab_style(0)
 
     # ── signal wiring ─────────────────────────────────────────────────────
@@ -9326,6 +10443,7 @@ class MainWindow(QMainWindow):
         e.sig_vu    .connect(self._on_vu)
         e.sig_ended .connect(self._on_ended)
         e.sig_loaded.connect(self._on_load_result)
+        e.sig_output_failed.connect(self._clear_playing)
 
         t = self._transport
         t.sig_play  .connect(e.play)
@@ -9342,15 +10460,20 @@ class MainWindow(QMainWindow):
         pe.sig_dur   .connect(self._pre_transport.set_duration)
         pe.sig_ended .connect(self._on_pre_ended)
         pe.sig_loaded.connect(self._on_pre_load_result)
+        pe.sig_output_failed.connect(self._on_pre_output_failed)
 
         pt = self._pre_transport
-        pt.sig_play  .connect(pe.play)
+        pt.sig_play  .connect(self._resume_preview)
         pt.sig_pause .connect(pe.pause)
         pt.sig_stop  .connect(self._pre_stop)
         pt.sig_prev  .connect(self._pre_prev)
         pt.sig_next  .connect(self._pre_next)
         pt.sig_seek  .connect(pe.seek)
         pt.sig_volume.connect(pe.set_volume)
+
+        self._overlay_engine.sig_loaded.connect(self._on_overlay_loaded)
+        self._overlay_engine.sig_ended.connect(self._on_overlay_ended)
+        self._overlay_engine.sig_output_failed.connect(self._on_overlay_failed)
 
         xe = self._xfade_engine
         xe.sig_loaded.connect(self._on_xfade_loaded)
@@ -9402,6 +10525,11 @@ class MainWindow(QMainWindow):
                     self._active_panel._list.setFocus()
                     return True
 
+            # Ctrl+Enter também funciona quando o campo de filtro está focado.
+            if ctrl and not alt and not shift and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self._preview_selected()
+                return True
+
             focused = QApplication.focusWidget()
             if isinstance(focused, QLineEdit):
                 return False
@@ -9433,22 +10561,12 @@ class MainWindow(QMainWindow):
                     self._focus_playlist(_NUM[key] - 1)
                     return True
 
-            # Ctrl+Enter → pré-escuta da música selecionada + vai para aba PRÉ ESCUTA
-            if ctrl and not alt and not shift and key == Qt.Key.Key_Return:
-                if self._active_panel:
-                    idx2 = self._active_panel._list.currentIndex()
-                    if idx2.isValid():
-                        path = self._active_panel._model.path_at(idx2.row())
-                        if path:
-                            self._play_pre(path)
-                return True
-
             # Ctrl+Espaço → play/pause pré-escuta
             if ctrl and not alt and not shift and key == Qt.Key.Key_Space:
                 if self._pre_engine.state == 'playing':
                     self._pre_engine.pause()
                 else:
-                    self._pre_engine.play()
+                    self._resume_preview()
                 return True
 
             # Ctrl+← → seek pré-escuta ±2s
@@ -9462,13 +10580,13 @@ class MainWindow(QMainWindow):
                 return True
 
             # Enter → toca música selecionada na saída principal
-            if plain and key == Qt.Key.Key_Return:
+            if plain and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                 if self._active_panel:
                     idx2 = self._active_panel._list.currentIndex()
                     if idx2.isValid():
                         path = self._active_panel._model.path_at(idx2.row())
                         if path:
-                            self._play(path)
+                            self._play_from_playlist(path, self._active_panel)
                 return True
 
             # Espaço → play/pause saída principal
@@ -9556,7 +10674,8 @@ class MainWindow(QMainWindow):
         path = path or self._focused or ''
         for pg in self._pages:
             for panel in pg.get_panels():
-                is_playing = bool(self._current and self._current in panel._model.paths())
+                is_playing = bool(self._current and panel is self._cur_panel
+                                  and panel._model.contains(self._current))
                 is_focused = bool(path and path in panel._model.paths())
                 if is_playing:
                     panel.set_active(True)
@@ -9588,13 +10707,14 @@ class MainWindow(QMainWindow):
             self._current      = path
             self._pending_path = path
             self._pending_cue  = lambda: self._apply_cue(path, idx, frac)
+            self._set_current_playlist(path, self._active_panel)
             name = display_name(path)
             self._transport.set_song(name)
             self._request_cover(path, self._transport.set_cover,
                                  lambda: self._current == path)
             for pg in self._pages:
-                pg.set_playing(path)
-            self._engine.load(path)
+                pg.set_playing(path, self._cur_panel)
+            self._engine.load(path, auto_cue=False)
             self._refresh_cue_buttons()
             return
         self._apply_cue(path, idx, frac)
@@ -9656,6 +10776,9 @@ class MainWindow(QMainWindow):
             panel_obj._name = d.get('name', panel_obj._default_name)
             panel_obj._lbl.setText(panel_obj._name)
             panel_obj._repeat = int(d.get('repeat', 0)) % 3
+            panel_obj._sequential = bool(d.get('sequential', True))
+            panel_obj._overlay = bool(d.get('overlay', False))
+            panel_obj.set_column_fraction(d.get('artist_column_fraction'))
             panel_obj._apply_repeat_style()
             if d.get('automix'):
                 panel_obj._automix = True
@@ -9756,15 +10879,19 @@ class MainWindow(QMainWindow):
                      track_names: dict) -> None:
         """Replace tab's page with a new (cols×rows) layout and populate from cache."""
         old = self._pages[tab_idx]
+        if self._overlay_panel in old.get_panels():
+            self._stop_overlay()
         self._stack.removeWidget(old)
         old.deleteLater()
         page = TabPage(tab_idx, cols, rows)
-        page.sig_play.connect(self._play)
+        page.sig_play.connect(self._play_from_playlist)
         page.sig_play_pre.connect(self._play_pre)
         page.sig_stop.connect(self._stop)
         page.sig_cue.connect(self._on_cue)
         page.sig_focus.connect(self._on_focus)
         page.sig_activated.connect(self._set_active_panel)
+        page.sig_track_name.connect(self._on_track_name_changed)
+        page.set_track_columns(self._track_columns_enabled, self._track_column_fraction)
         self._pages[tab_idx] = page
         self._stack.insertWidget(tab_idx, page)
         self._tab_layouts[tab_idx] = (cols, rows)
@@ -9777,6 +10904,9 @@ class MainWindow(QMainWindow):
             panel_obj._name = name
             panel_obj._lbl.setText(name)
             panel_obj._repeat = int(d.get('repeat', 0)) % 3
+            panel_obj._sequential = bool(d.get('sequential', True))
+            panel_obj._overlay = bool(d.get('overlay', False))
+            panel_obj.set_column_fraction(d.get('artist_column_fraction'))
             panel_obj._apply_repeat_style()
             panel_obj.load_paths(d.get('songs', []), track_names)
             panel_obj._upd_count()
@@ -9890,39 +11020,59 @@ class MainWindow(QMainWindow):
         th.sig_done.connect(_done)
         th.start()
 
-    def _play(self, path: str):
+    def _set_current_playlist(self, path: str, panel: PlaylistPanel | None):
+        self._cur_panel = None
+        self._cur_row = -1
+        if panel is not None:
+            paths = panel._model.paths()
+            if path in paths:
+                self._cur_panel = panel
+                self._cur_row = paths.index(path)
+                return
+        for page in self._pages:
+            for candidate in page.get_panels():
+                paths = candidate._model.paths()
+                if path in paths:
+                    self._cur_panel = candidate
+                    self._cur_row = paths.index(path)
+                    return
+
+    def _play_from_playlist(self, path: str, panel: PlaylistPanel, toggle: bool = False):
+        if self._transport_stack.currentIndex() == 1:
+            self._play_pre(path)
+        elif panel._overlay:
+            if toggle and path == self._overlay_current and panel is self._overlay_panel:
+                self._stop_overlay()
+            else:
+                self._play_overlay(path, panel)
+        elif toggle and path == self._current and panel is self._cur_panel:
+            self._stop()
+        else:
+            self._play(path, panel)
+
+    def _play(self, path: str, panel: PlaylistPanel | None = None):
         if self._xfade_active:
             self._cancel_xfade()
-        self._switch_player_tab(0)
         self._current      = path
         self._pending_path = path
         self._pending_cue  = None
         self._load_autoplay = True
         PLAYED_PATHS.add(path)
 
-        self._cur_panel = None
-        self._cur_row   = -1
-        for pg in self._pages:
-            for panel in pg.get_panels():
-                paths = panel._model.paths()
-                if path in paths:
-                    self._cur_panel = panel
-                    self._cur_row   = paths.index(path)
-                    break
-            if self._cur_panel:
-                break
+        self._set_current_playlist(path, panel)
+        # O carregamento roda em paralelo com a atualização da interface.
+        self._engine.load(path, auto_cue=CUE_DEFAULT_START.get(path) is None)
 
-        name = display_name(path)
+        panel_name = None
+        if self._cur_panel is not None:
+            panel_name = self._cur_panel._model.name_at(self._cur_row)
+        name = panel_name or display_name(path)
         self._transport.set_song(name)
         self._request_cover(path, self._transport.set_cover,
                              lambda: self._current == path)
         for pg in self._pages:
-            pg.set_playing(path)
+            pg.set_playing(path, self._cur_panel)
         self._refresh_cue_buttons()
-
-        # Não para o engine aqui — ele continua tocando a faixa atual enquanto a
-        # nova decodifica; _on_loaded faz o swap atômico sem gap de silêncio.
-        self._engine.load(path)
 
     def _on_load_result(self, success: bool):
         if not success:
@@ -9956,6 +11106,11 @@ class MainWindow(QMainWindow):
             self._cancel_xfade()
         self._load_autoplay = False  # cancela autoplay de carregamento em progresso
         self._engine.stop()
+        self._clear_playing()
+
+    def _clear_playing(self):
+        if self._xfade_active:
+            self._cancel_xfade()
         self._current = None
         for pg in self._pages:
             pg.set_playing(None)
@@ -9964,7 +11119,9 @@ class MainWindow(QMainWindow):
     def _on_pos(self, frac: float):
         self._transport.set_pos(frac, self._engine.pos_seconds())
         if (not self._xfade_active
+                and not self._engine._pending_load
                 and self._cur_panel is not None
+                and self._cur_panel._sequential
                 and getattr(self._cur_panel, '_automix', False)):
             dur        = self._engine.duration
             fade_secs  = getattr(self._cur_panel, '_automix_fade_secs', 5)
@@ -9974,15 +11131,88 @@ class MainWindow(QMainWindow):
                     self._start_xfade()
 
     def _on_vu(self, l: float, r: float):
-        self._hvu_l.set_level(l)
-        self._hvu_r.set_level(r)
+        if self._vu_style == 'analog':
+            self._analog_meters['left'].set_level(l)
+            self._analog_meters['right'].set_level(r)
+        else:
+            self._hvu_l.set_level(l)
+            self._hvu_r.set_level(r)
+
+    def _set_vu_style(self, style: str):
+        self._vu_style = style if style in _VU_STYLES else 'analog'
+        analog = self._vu_style == 'analog'
+        self._analog_vu_wrap.setVisible(analog)
+        self._vu_resize_handle.setVisible(analog)
+        self._vu_separator.setVisible(not analog)
+        for meter in (self._hvu_l, self._hvu_r):
+            meter.set_meter_style(self._vu_style)
+            meter.setVisible(not analog)
+        self._on_vu(0.0, 0.0)
+        self._update_vu_layout()
+
+    def _update_vu_layout(self):
+        analog = self._vu_style == 'analog'
+        width = max(900, self.width())
+        self._sfx_header.setSpacing(3 if analog else 4)
+        sfx_width = max(346, min(450, width * 35 // 100)) if analog else 540
+        self._sfx_wrap.setFixedWidth(sfx_width)
+        minimum, maximum = self._vu_width_limits()
+        preferred = self._vu_preferred_width or min(340, width // 4)
+        vu_width = max(minimum, min(maximum, preferred))
+        self._analog_vu_wrap.setFixedWidth(vu_width)
+        room = width - sfx_width - 10
+        room -= vu_width + self._vu_resize_handle.width() if analog else 3
+        compact_player = analog or room < 520
+        for player in (self._transport, self._pre_transport):
+            player.set_compact(compact_player, show_cover=not compact_player or room >= 380)
+
+    def _vu_width_limits(self) -> tuple[int, int]:
+        minimum = self._analog_vu_wrap.minimumSizeHint().width()
+        available = max(900, self.width()) - self._sfx_wrap.width() - self._vu_resize_handle.width() - 10
+        return minimum, max(minimum, min(600, available - 320))
+
+    def _start_vu_resize(self):
+        self._vu_drag_start_width = self._analog_vu_wrap.width()
+
+    def _resize_analog_vu(self, delta: int):
+        minimum, maximum = self._vu_width_limits()
+        candidate = max(minimum, min(maximum, self._vu_drag_start_width + delta))
+        if candidate != self._analog_vu_wrap.width():
+            self._vu_preferred_width = candidate
+            self._update_vu_layout()
+
+    def _save_analog_vu_width(self):
+        DB.set_setting('vu_width', str(self._vu_preferred_width))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, '_vu_style'):
+            self._update_vu_layout()
+
+    def _apply_vu_branding(self, branding: dict):
+        self._vu_branding = {}
+        for channel, meter in self._analog_meters.items():
+            data = branding.get(channel)
+            fields = {key: data[key] if isinstance(data, dict) and isinstance(data.get(key), str) else ''
+                      for key in ('text', 'logo')}
+            self._vu_branding[channel] = fields
+            meter.set_branding(**fields)
+
+    def _open_vu_branding(self, *, parent=None):
+        dlg = VUBrandingDialog(self._vu_branding, parent=parent or self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._apply_vu_branding(dlg.branding())
+            DB.set_setting('vu_branding', json.dumps(self._vu_branding, ensure_ascii=False))
+
+    def _update_clock(self):
+        self._clock.set_time(QTime.currentTime())
 
     def _prev(self):
         if self._cur_panel is not None and self._cur_row > 0:
             row = self._cur_row - 1
             path = self._cur_panel._model.path_at(row)
             if path:
-                self._play(path)
+                self._play(path, self._cur_panel)
                 self._cur_panel._list.setCurrentIndex(self._cur_panel._model.index(row))
                 self._cur_panel._list.scrollTo(self._cur_panel._model.index(row))
 
@@ -9991,35 +11221,25 @@ class MainWindow(QMainWindow):
             row = self._cur_row + 1
             path = self._cur_panel._model.path_at(row)
             if path:
-                self._play(path)
+                self._play(path, self._cur_panel)
                 self._cur_panel._list.setCurrentIndex(self._cur_panel._model.index(row))
                 self._cur_panel._list.scrollTo(self._cur_panel._model.index(row))
 
     def _on_ended(self):
+        panel = self._cur_panel
         if self._xfade_active:
-            self._complete_xfade()
+            if panel is not None and panel._sequential:
+                self._complete_xfade()
+                return
+            self._cancel_xfade()
+
+        next_row = self._automatic_next_row()
+        if next_row is not None:
+            self._play(panel._model.path_at(next_row), panel)
+            index = panel._model.index(next_row)
+            panel._list.setCurrentIndex(index)
+            panel._list.scrollTo(index)
             return
-        if self._cur_panel is not None and self._cur_row >= 0:
-            repeat = self._cur_panel._repeat
-            songs  = self._cur_panel._model.paths()
-
-            if repeat == 1:                        # repeat one
-                self._play(songs[self._cur_row])
-                self._cur_panel._list.setCurrentIndex(self._cur_panel._model.index(self._cur_row))
-                return
-
-            next_row = self._cur_row + 1
-            if next_row < len(songs):              # advance normally
-                self._play(songs[next_row])
-                self._cur_panel._list.setCurrentIndex(self._cur_panel._model.index(next_row))
-                self._cur_panel._list.scrollTo(self._cur_panel._model.index(next_row))
-                return
-
-            if repeat == 2 and songs:              # repeat all — volta ao início
-                self._play(songs[0])
-                self._cur_panel._list.setCurrentIndex(self._cur_panel._model.index(0))
-                self._cur_panel._list.scrollTo(self._cur_panel._model.index(0))
-                return
 
         self._current   = None
         self._cur_panel = None
@@ -10028,27 +11248,30 @@ class MainWindow(QMainWindow):
             pg.set_playing(None)
         self._refresh_cue_buttons()
 
+    def _automatic_next_row(self, panel=None, path=None) -> int | None:
+        if panel is None:
+            panel, path = self._cur_panel, self._current
+        if panel is None or not panel._sequential:
+            return None
+        songs = panel._model.paths()
+        if path not in songs:
+            return None
+        row = songs.index(path)
+        if panel._repeat == 1:
+            return row
+        if row + 1 < len(songs):
+            return row + 1
+        return 0 if panel._repeat == 2 else None
+
     # ── auto mix (crossfade) ─────────────────────────────────────────────────
     def _start_xfade(self):
         panel = self._cur_panel
-        if panel is None:
-            return
-        songs  = panel._model.paths()
-        repeat = panel._repeat
-        if repeat == 1:
-            next_row = self._cur_row
-        else:
-            next_row = self._cur_row + 1
-            if next_row >= len(songs):
-                if repeat == 2 and songs:
-                    next_row = 0
-                else:
-                    return
-        if next_row < 0 or next_row >= len(songs):
+        next_row = self._automatic_next_row()
+        if next_row is None:
             return
 
         self._xfade_active      = True
-        self._xfade_next_path   = songs[next_row]
+        self._xfade_next_path   = panel._model.path_at(next_row)
         self._xfade_next_row    = next_row
         self._xfade_step        = 0
         self._xfade_total_steps = getattr(panel, '_automix_fade_secs', 5) * 10
@@ -10056,11 +11279,15 @@ class MainWindow(QMainWindow):
 
         self._xfade_engine.set_device(self._main_device)
         self._xfade_engine.set_volume(0.0)
-        self._xfade_engine.load(self._xfade_next_path)
+        self._xfade_engine.load(
+            self._xfade_next_path, auto_cue=CUE_DEFAULT_START.get(self._xfade_next_path) is None)
         self._xfade_timer.start()
 
     def _on_xfade_loaded(self, success: bool):
         if success and self._xfade_active:
+            if self._cur_panel is None or not self._cur_panel._sequential:
+                self._cancel_xfade()
+                return
             path        = self._xfade_next_path
             default_idx = CUE_DEFAULT_START.get(path) if path else None
             slots       = CUE_POINTS.get(path) if path else None
@@ -10074,6 +11301,9 @@ class MainWindow(QMainWindow):
     def _xfade_tick(self):
         if not self._xfade_active:
             self._xfade_timer.stop()
+            return
+        if self._cur_panel is None or not self._cur_panel._sequential:
+            self._cancel_xfade()
             return
         self._xfade_step += 1
         t   = min(self._xfade_step / self._xfade_total_steps, 1.0)
@@ -10118,7 +11348,7 @@ class MainWindow(QMainWindow):
         self._transport.set_duration(self._engine.duration)
         self._transport.set_state('playing')
         for pg in self._pages:
-            pg.set_playing(next_path)
+            pg.set_playing(next_path, panel)
         self._refresh_cue_buttons()
         if panel:
             panel._list.setCurrentIndex(panel._model.index(next_row))
@@ -10141,6 +11371,7 @@ class MainWindow(QMainWindow):
             (old_e.sig_vu,     self._on_vu),
             (old_e.sig_ended,  self._on_ended),
             (old_e.sig_loaded, self._on_load_result),
+            (old_e.sig_output_failed, self._clear_playing),
         ]:
             try: sig.disconnect(slot)
             except Exception: pass
@@ -10154,6 +11385,7 @@ class MainWindow(QMainWindow):
         new_e.sig_vu    .connect(self._on_vu)
         new_e.sig_ended .connect(self._on_ended)
         new_e.sig_loaded.connect(self._on_load_result)
+        new_e.sig_output_failed.connect(self._clear_playing)
 
     def _rewire_xfade_engine(self, old_xe, new_xe):
         try: old_xe.sig_loaded.disconnect(self._on_xfade_loaded)
@@ -10190,13 +11422,28 @@ class MainWindow(QMainWindow):
     def _play_pre(self, path: str):
         self._pre_current   = path
         self._pre_load_play = True
+        self._pre_engine.stop()
+        self._pre_engine.load(path)
+        self._switch_player_tab(1)
         name = display_name(path)
         self._pre_transport.set_song(name)
         self._request_cover(path, self._pre_transport.set_cover,
                              lambda: self._pre_current == path)
-        self._pre_engine.stop()
-        self._pre_engine.load(path)
-        self._switch_player_tab(1)
+
+    def _preview_selected(self):
+        panel = self._active_panel
+        index = panel._list.currentIndex() if panel is not None else QModelIndex()
+        path = panel._model.path_at(index.row()) if index.isValid() else None
+        path = path or self._focused
+        if path:
+            self._play_pre(path)
+
+    def _resume_preview(self):
+        if self._pre_current is None:
+            self._preview_selected()
+        elif not self._pre_engine._pending_load:
+            self._pre_transport.set_song(display_name(self._pre_current))
+            self._pre_engine.play()
 
     def _on_pre_pos(self, frac: float):
         self._pre_transport.set_pos(frac, self._pre_engine.pos_seconds())
@@ -10206,14 +11453,21 @@ class MainWindow(QMainWindow):
 
     def _on_pre_load_result(self, ok: bool):
         if not ok:
+            self._pre_load_play = False
             self._pre_current = None
+            self._pre_transport.set_song('Não foi possível carregar a pré-escuta')
             return
         self._pre_transport.set_duration(self._pre_engine.duration)
         if self._pre_load_play:
             self._pre_load_play = False
             self._pre_engine.play()
 
+    def _on_pre_output_failed(self):
+        self._pre_load_play = False
+        self._pre_transport.set_song('Pré-escuta indisponível — confira a saída em Configurações')
+
     def _pre_stop(self):
+        self._pre_load_play = False
         self._pre_engine.stop()
         self._pre_current = None
         self._pre_transport.set_song('Nenhuma música selecionada')
@@ -10224,6 +11478,46 @@ class MainWindow(QMainWindow):
 
     def _pre_next(self):
         pass
+
+    # ── Overlay / Mix Trax ────────────────────────────────────────────────
+    def _play_overlay(self, path: str, panel: PlaylistPanel):
+        if self._overlay_panel is not None and self._overlay_panel is not panel:
+            self._overlay_panel._model.set_overlay_playing(None)
+        self._overlay_panel = panel
+        self._overlay_current = path
+        panel._model.set_overlay_playing(path)
+        row = panel._model.paths().index(path)
+        name = panel._model.name_at(row) or Path(path).stem
+        self._btn_stop_overlay.setToolTip(f'Parar Mix Trax · {name}')
+        self._btn_stop_overlay.show()
+        self._overlay_engine.load(path)
+
+    def _on_overlay_loaded(self, ok: bool):
+        if self._overlay_current is not None:
+            if ok:
+                self._overlay_engine.play()
+            else:
+                self._on_overlay_failed()
+
+    def _on_overlay_ended(self):
+        panel = self._overlay_panel
+        row = self._automatic_next_row(panel, self._overlay_current) if panel is not None else None
+        if row is not None and panel._overlay:
+            self._play_overlay(panel._model.path_at(row), panel)
+        else:
+            self._stop_overlay()
+
+    def _on_overlay_failed(self):
+        self._stop_overlay()
+        QMessageBox.warning(self, 'Mix Trax', 'Não foi possível iniciar a faixa de overlay.')
+
+    def _stop_overlay(self):
+        self._overlay_current = None
+        self._overlay_engine.stop()
+        if self._overlay_panel is not None:
+            self._overlay_panel._model.set_overlay_playing(None)
+        self._overlay_panel = None
+        self._btn_stop_overlay.hide()
 
     # ── Play Deck ─────────────────────────────────────────────────────────────
     def _on_deck_btn(self):
@@ -10548,8 +11842,20 @@ class MainWindow(QMainWindow):
             self._engine.set_device('')
             self._cue_engine.set_device('')
             self._pre_engine.set_device('')
+            self._stop_overlay()
+            self._overlay_engine.set_device('')
+            self._mix_trax_volume = 0.45
+            self._overlay_engine.set_volume(self._mix_trax_volume)
             self._sfx_engine.set_device('')
             self._play_deck_engine.set_device('')
+            self._btn_sfx_metralhadora.setChecked(False)
+            self._set_vu_style('analog')
+            self._vu_preferred_width = 0
+            self._update_vu_layout()
+            self._clock.set_clock_style('seconds')
+            self._track_column_fraction = 0.5
+            self._set_track_columns(False)
+            self._apply_vu_branding({})
             try: self._refresh_search_btn()
             except Exception as e: print(f"reset/search_btn: {e}")
 
@@ -10637,6 +11943,9 @@ class MainWindow(QMainWindow):
                 panel._name = d.get('name', panel._default_name)
                 panel._lbl.setText(panel._name)
                 panel._repeat = int(d.get('repeat', 0)) % 3
+                panel._sequential = bool(d.get('sequential', True))
+                panel._overlay = bool(d.get('overlay', False))
+                panel.set_column_fraction(d.get('artist_column_fraction'))
                 panel._apply_repeat_style()
                 panel._automix = bool(d.get('automix', False))
                 panel._apply_automix_style()
@@ -10652,7 +11961,11 @@ class MainWindow(QMainWindow):
         # Restaura indicador de tocando (não para a música)
         if self._current:
             for page in self._pages:
-                page.set_playing(self._current)
+                page.set_playing(self._current, self._cur_panel)
+        if self._overlay_panel is not None and (
+                not self._overlay_panel._overlay or
+                not self._overlay_panel._model.contains(self._overlay_current)):
+            self._stop_overlay()
 
         # ── SFX slots ──────────────────────────────────────────────────
         sfx_slots = data.get('sfx_slots', [])
@@ -10682,10 +11995,10 @@ class MainWindow(QMainWindow):
         DB.save_play_deck_slots(
             [self._play_deck_engine.get_slot(i) for i in range(128)])
 
-    def _open_profiles(self):
+    def _open_profiles(self, *, parent=None):
         current_data = self._collect_profile_data()
         dlg = ProfileDialog(current_data=current_data,
-                            active_profile=self._active_profile, parent=self)
+                            active_profile=self._active_profile, parent=parent or self)
         dlg.sig_load.connect(self._apply_profile)
         dlg.exec()
         if dlg._loaded_name:
@@ -10700,7 +12013,13 @@ class MainWindow(QMainWindow):
             music_folder=self._music_folder,
             save_callback=self._save,
             parent=self,
+            vu_style=self._vu_style,
+            clock_style=self._clock.clock_style,
+            mix_trax_volume=self._mix_trax_volume,
+            track_columns=self._track_columns_enabled,
         )
+        dlg.sig_profiles.connect(lambda: self._open_profiles(parent=dlg))
+        dlg.sig_customize_vu.connect(lambda: self._open_vu_branding(parent=dlg))
         dlg.exec()
         if dlg._reset_all:
             self._do_full_reset()
@@ -10715,10 +12034,19 @@ class MainWindow(QMainWindow):
             self._start_json_import(data)
             return
         if dlg.result() == QDialog.DialogCode.Accepted:
+            self._set_vu_style(dlg.vu_style())
+            self._clock.set_clock_style(dlg.clock_style())
+            self._mix_trax_volume = dlg.mix_trax_volume()
+            self._overlay_engine.set_volume(self._mix_trax_volume)
+            self._set_track_columns(dlg.track_columns())
+            DB.set_settings({'vu_style': self._vu_style, 'clock_style': self._clock.clock_style,
+                             'mix_trax_volume': str(self._mix_trax_volume),
+                             'track_columns': '1' if self._track_columns_enabled else '0'})
             self._main_device  = dlg.main_device()
             self._cue_device   = dlg.cue_device()
             new_folder         = dlg.music_folder()
             self._engine.set_device(self._main_device)
+            self._overlay_engine.set_device(self._main_device)
             self._cue_engine.set_device(self._cue_device)
             self._pre_engine.set_device(self._cue_device)
             self._sfx_engine.set_device(self._main_device)
@@ -10941,27 +12269,21 @@ class MainWindow(QMainWindow):
             if path:
                 self._sfx_set_slot(idx, path)
             return
-        # toggle: clicou no que já está tocando → para com fade in
-        if self._sfx_engine.active_idx == idx:
-            self._sfx_restore_timer.stop()
-            self._sfx_fade_timer.stop()
-            prev = idx
-            self._sfx_engine.stop()
-            self._sfx_refresh_btn(prev)
-            self._duck_release('sfx')
+        prev = self._sfx_engine.active_idx
+        restart = prev == idx
+        if restart and not self._btn_sfx_metralhadora.isChecked():
+            self._sfx_stop_all()
             return
         # cancela fade/timer anteriores
         self._sfx_restore_timer.stop()
         self._sfx_fade_timer.stop()
-        prev = self._sfx_engine.active_idx
-        if prev is not None:
-            self._sfx_engine.stop()
-            self._sfx_refresh_btn(prev)
         self._duck_acquire('sfx')
         # toca IMEDIATAMENTE — o duck da música principal roda em paralelo, via
         # timer, e não deve mais atrasar o início do efeito (antes o play só
         # disparava depois dos 200ms do fade-out, o que era sentido como atraso)
-        dur = self._sfx_engine.play(idx, self._sfx_volume)
+        dur = self._sfx_engine.play(idx, self._sfx_volume, restart=restart)
+        if prev is not None and prev != idx:
+            self._sfx_refresh_btn(prev)
         self._sfx_refresh_btn(idx)
         self._sfx_start_fade_out()
         if dur <= 0:
@@ -11036,7 +12358,7 @@ class MainWindow(QMainWindow):
     def _open_search(self):
         if not self._search_dlg:
             self._search_dlg = MusicSearchDialog(self._music_folder, parent=self)
-            self._search_dlg.sig_play.connect(self._play)
+            self._search_dlg.sig_play.connect(self._play_from_search)
             self._search_dlg.sig_add.connect(self._add_search_result)
             self._search_dlg.sig_sfx.connect(
                 lambda path, idx: self._sfx_set_slot(idx, path))
@@ -11063,6 +12385,25 @@ class MainWindow(QMainWindow):
         all_panels = [p for pg in self._pages for p in pg.get_panels()]
         if 0 <= panel_idx < len(all_panels):
             all_panels[panel_idx].add_song(path)
+
+    def _play_from_search(self, path: str):
+        if self._transport_stack.currentIndex() == 1:
+            self._play_pre(path)
+        else:
+            self._play(path)
+
+    def _on_track_name_changed(self, path: str, name: str, source: PlaylistPanel):
+        for page in self._pages:
+            for panel in page.get_panels():
+                if panel is not source and panel._model.contains(path):
+                    panel._model.rename_path(path, name)
+        if self._search_dlg is not None:
+            self._search_dlg.set_track_name(path, name)
+
+    def _set_track_columns(self, enabled: bool):
+        self._track_columns_enabled = enabled
+        for page in self._pages:
+            page.set_track_columns(enabled, self._track_column_fraction)
 
     def _on_cue(self, path: str):
         self._cue_engine.set_device(self._cue_device)
@@ -11144,8 +12485,31 @@ class MainWindow(QMainWindow):
             log.info('_load: carregando settings')
             settings = DB.get_settings()
 
+            self._btn_sfx_metralhadora.setChecked(settings.get('sfx_metralhadora') == '1')
+            try:
+                self._vu_preferred_width = max(0, min(600, int(settings.get('vu_width', 0))))
+            except (TypeError, ValueError):
+                self._vu_preferred_width = 0
+            self._clock.set_clock_style(settings.get('clock_style', 'seconds'))
+            # A largura global usada pelos builds anteriores é o padrão de
+            # uma playlist enquanto ela ainda não tem um ajuste próprio.
+            self._track_column_fraction = Database.normalize_column_fraction(
+                settings.get('track_column_fraction')) or 0.5
+            self._track_columns_enabled = settings.get('track_columns') == '1'
+            self._set_vu_style(settings.get('vu_style', 'analog'))
+            try:
+                branding = json.loads(settings.get('vu_branding') or '{}')
+            except (ValueError, TypeError):
+                branding = {}
+            self._apply_vu_branding(branding if isinstance(branding, dict) else {})
             self._main_device  = settings.get('main_device', '')
             self._cue_device   = settings.get('cue_device', '')
+            try:
+                self._mix_trax_volume = max(0.0, min(1.0, float(settings.get('mix_trax_volume', 0.45))))
+            except (TypeError, ValueError):
+                self._mix_trax_volume = 0.45
+            self._overlay_engine.set_volume(self._mix_trax_volume)
+            self._overlay_engine.set_device(self._main_device)
             self._music_folder = settings.get('music_folder', '')
             global _MUSIC_FOLDER
             _MUSIC_FOLDER = self._music_folder
@@ -11234,12 +12598,13 @@ class MainWindow(QMainWindow):
                         self._stack.removeWidget(old_page)
                         old_page.deleteLater()
                         page = TabPage(i, cols, rows)
-                        page.sig_play.connect(self._play)
+                        page.sig_play.connect(self._play_from_playlist)
                         page.sig_play_pre.connect(self._play_pre)
                         page.sig_stop.connect(self._stop)
                         page.sig_cue.connect(self._on_cue)
                         page.sig_focus.connect(self._on_focus)
                         page.sig_activated.connect(self._set_active_panel)
+                        page.sig_track_name.connect(self._on_track_name_changed)
                         self._pages[i] = page
                         self._stack.insertWidget(i, page)
                 self._stack.setCurrentIndex(0)
@@ -11269,6 +12634,9 @@ class MainWindow(QMainWindow):
                 panel_obj._name = d.get('name', panel_obj._default_name)
                 panel_obj._lbl.setText(panel_obj._name)
                 panel_obj._repeat = int(d.get('repeat', 0)) % 3
+                panel_obj._sequential = bool(d.get('sequential', True))
+                panel_obj._overlay = bool(d.get('overlay', False))
+                panel_obj.set_column_fraction(d.get('artist_column_fraction'))
                 panel_obj._apply_repeat_style()
                 if d.get('automix'):
                     panel_obj._automix = True
@@ -11296,6 +12664,7 @@ class MainWindow(QMainWindow):
                 )
 
             log.info(f'_load: {_done} painéis carregados, {_songs_done} músicas')
+            self._set_track_columns(self._track_columns_enabled)
 
             # Populate full panel cache from DB so layout changes never lose data
             for i in range(8):
@@ -11337,6 +12706,11 @@ class MainWindow(QMainWindow):
         if hasattr(self, '_lbl_meta'):
             self._lbl_meta.setVisible(False)
         log.info('_MetadataLoader: metadados carregados')
+        if self._track_columns_enabled:
+            for page in self._pages:
+                for panel in page.get_panels():
+                    if panel.isVisible():
+                        panel._list.viewport().update()
 
     def closeEvent(self, ev):
         self._teardown()
@@ -11350,6 +12724,13 @@ class MainWindow(QMainWindow):
         _flush_artist_cache()   # persiste qualquer metadado lido on-demand
         self._save()
         self._engine.stop()
+        self._engine._invalidate_stream(wait=True)
+        self._pre_engine.stop()
+        self._pre_engine._invalidate_stream(wait=True)
+        self._overlay_engine.stop()
+        self._overlay_engine._invalidate_stream(wait=True)
+        self._xfade_engine.stop()
+        self._xfade_engine._invalidate_stream(wait=True)
         self._cue_engine.stop()
         if HAS_PYGAME:
             pygame.quit()
@@ -11415,7 +12796,8 @@ class FileValidator(QThread):
         if updates:
             with self._db._conn:
                 self._db._conn.executemany(
-                    "UPDATE tracks SET display_name=?, mtime=? WHERE path=?",
+                    "UPDATE tracks SET display_name=CASE WHEN custom_name THEN display_name ELSE ? END, "
+                    "mtime=? WHERE path=?",
                     [(name, mt, path) for path, name, mt in updates])
 
         # Emit {path: exists_bool} for UI update
@@ -11650,8 +13032,43 @@ def _show_recovery_dialog() -> None:
         sys.exit(0)
     elif result['action'] == 'reset':
         log.info('Usuário escolheu reset no modo de recuperação')
-        _reset_database()
-        log.info('Reset concluído via modo de recuperação')
+        if _reset_database():
+            log.info('Reset concluído via modo de recuperação')
+        else:
+            QMessageBox.warning(
+                None, 'Backup indisponível',
+                'O reset foi interrompido porque não foi possível mover o banco para o backup.\n\n'
+                f'Consulte o log em {LOG_FILE}.')
+
+
+def _open_library() -> bool:
+    while True:
+        try:
+            DB.open()
+        except Exception as error:
+            log.exception('Falha ao abrir banco de dados')
+            if not _database_is_busy(error):
+                QMessageBox.critical(
+                    None, 'Erro ao abrir banco de dados',
+                    f'Não foi possível abrir o banco de dados do DJ Mix Player.\n\n'
+                    f'Detalhe: {error}\n\nLog: {LOG_FILE}')
+                return False
+
+            message = QMessageBox()
+            message.setIcon(QMessageBox.Icon.Warning)
+            message.setWindowTitle('Banco de dados em uso')
+            message.setText('O banco está em uso. Suas playlists estão preservadas.')
+            message.setInformativeText(
+                'Feche as outras janelas do DJ Mix Player e clique em Tentar novamente.')
+            retry = message.addButton('Tentar novamente', QMessageBox.ButtonRole.AcceptRole)
+            message.addButton('Fechar', QMessageBox.ButtonRole.RejectRole)
+            message.setDefaultButton(retry)
+            message.exec()
+            if message.clickedButton() is not retry:
+                return False
+        else:
+            log.info('Banco de dados aberto com sucesso')
+            return True
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
@@ -11667,7 +13084,7 @@ def main():
     # numa máquina sem Python. Uso: DJMixPlayer.exe --selftest
     if '--selftest' in sys.argv:
         from spotify_download import run_import_selftest
-        report = run_import_selftest()
+        report = run_import_selftest(check_spotify_https='--check-spotify-https' in sys.argv)
         print(report)
         log.info('Autoteste de dependências:\n' + report)
         return
@@ -11678,6 +13095,20 @@ def main():
 
     app = QApplication(sys.argv)
     app.setApplicationName('DJ Mix Player')
+
+    instance_lock = QLockFile(str(DB_FILE.with_name(f'{DB_FILE.name}.instance')))
+    instance_lock.setStaleLockTime(0)
+    if not instance_lock.tryLock(0):
+        if instance_lock.error() == QLockFile.LockError.LockFailedError:
+            QMessageBox.information(
+                None, 'DJ Mix Player já está aberto',
+                'Feche a outra janela do DJ Mix Player antes de abrir esta versão.')
+        else:
+            QMessageBox.critical(
+                None, 'Não foi possível abrir o DJ Mix Player',
+                f'A pasta da biblioteca está indisponível para gravação.\n\n'
+                f'{DB_FILE.parent}')
+        return
 
     _base = Path(sys._MEIPASS) if hasattr(sys, '_MEIPASS') else Path(__file__).parent
 
@@ -11700,34 +13131,8 @@ def main():
         log.info('SHIFT detectado — abrindo modo de recuperação')
         _show_recovery_dialog()
 
-    try:
-        DB.open()
-        log.info('Banco de dados aberto com sucesso')
-    except Exception as _db_err:
-        log.error('Falha ao abrir banco de dados:\n' + traceback.format_exc())
-        from PyQt6.QtWidgets import QMessageBox
-        _mb = QMessageBox()
-        _mb.setWindowTitle('Erro ao abrir banco de dados')
-        _mb.setIcon(QMessageBox.Icon.Critical)
-        _mb.setText(
-            'Não foi possível abrir o banco de dados do DJ Mix Player.\n\n'
-            f'Detalhe: {_db_err}\n\n'
-            'Deseja limpar os dados e iniciar do zero?\n'
-            '(Um backup será feito automaticamente antes de apagar.)\n\n'
-            f'Log completo em:\n{LOG_FILE}'
-        )
-        _mb.setStandardButtons(
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        _mb.setDefaultButton(QMessageBox.StandardButton.No)
-        if _mb.exec() == QMessageBox.StandardButton.Yes:
-            log.info('Usuário autorizou reset do banco — limpando...')
-            _reset_database()
-            DB.open()
-            log.info('Banco recriado limpo após reset')
-        else:
-            log.info('Usuário recusou reset — encerrando')
-            sys.exit(1)
+    if not _open_library():
+        return
     _apply_theme(DB.get_settings().get('theme', 'bpm'))
 
     app.setWindowIcon(QIcon(str(_base / 'assets' / 'icon.ico')))
