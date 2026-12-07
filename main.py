@@ -8113,86 +8113,6 @@ class _UpdateDialog(QDialog):
         super().closeEvent(e)
 
 
-class ActivationDialog(QDialog):
-    """Exibido na inicialização quando não há licença válida."""
-
-    def __init__(self, machine_id: str, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle('Ativação — DJ Mix Player')
-        self.setFixedWidth(480)
-        self.setModal(True)
-
-        lay = QVBoxLayout(self)
-        lay.setSpacing(14)
-        lay.setContentsMargins(24, 24, 24, 24)
-
-        title = QLabel('Ativação necessária')
-        title.setStyleSheet('font-size:16px; font-weight:bold;')
-        lay.addWidget(title)
-
-        lay.addWidget(QLabel(
-            'Esta cópia do DJ Mix Player não está ativada.\n'
-            'Entre em contato com o desenvolvedor informando o ID da máquina abaixo.'
-        ))
-
-        id_lbl = QLabel('ID da máquina:')
-        id_lbl.setStyleSheet('font-weight:bold; margin-top:6px;')
-        lay.addWidget(id_lbl)
-
-        id_row = QHBoxLayout()
-        self._id_field = QLineEdit(machine_id)
-        self._id_field.setReadOnly(True)
-        self._id_field.setStyleSheet('font-family:monospace; font-size:14px; letter-spacing:2px;')
-        id_row.addWidget(self._id_field)
-        copy_btn = QPushButton('Copiar')
-        copy_btn.setFixedWidth(70)
-        copy_btn.clicked.connect(self._copy_id)
-        id_row.addWidget(copy_btn)
-        lay.addLayout(id_row)
-
-        sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet('color: #444;')
-        lay.addWidget(sep)
-
-        lay.addWidget(QLabel('Já tem o arquivo de licença (.lic)? Importe abaixo:'))
-
-        self._status = QLabel('')
-        self._status.setWordWrap(True)
-        self._status.hide()
-
-        import_btn = QPushButton('Importar licença (.lic)...')
-        import_btn.clicked.connect(self._import)
-        lay.addWidget(import_btn)
-        lay.addWidget(self._status)
-
-        lay.addStretch()
-        exit_btn = QPushButton('Sair')
-        exit_btn.clicked.connect(self.reject)
-        lay.addWidget(exit_btn)
-
-    def _copy_id(self):
-        QApplication.clipboard().setText(self._id_field.text())
-
-    def _import(self):
-        from PyQt6.QtWidgets import QFileDialog
-        path, _ = QFileDialog.getOpenFileName(
-            self, 'Selecionar licença', '', 'Licença (*.lic);;Todos os arquivos (*)'
-        )
-        if not path:
-            return
-        from license import import_license
-        ok, msg = import_license(Path(path))
-        self._status.setText(msg)
-        self._status.setStyleSheet('color: #4caf50;' if ok else 'color: #f44336;')
-        self._status.show()
-        if ok:
-            QTimer.singleShot(1200, self.accept)
-
-    def reject(self):
-        sys.exit(0)
-
-
 # ── Diálogo de Perfis ─────────────────────────────────────────────────────────
 class ProfileDialog(QDialog):
     """Gerencia perfis de playlists, sonoplastia e Play Deck."""
@@ -8533,27 +8453,6 @@ class SettingsDialog(QDialog):
         info_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         info_lbl.setStyleSheet(f"color:{C['text_dim']};font-size:11px;")
         root.addWidget(info_lbl)
-
-        try:
-            from license import find_license, verify_license
-            _lp = find_license()
-            if _lp:
-                _ok, _info, _ = verify_license(_lp)
-                if _ok and _info:
-                    _val = f'  ·  válido até {_info.expiry}' if _info.expiry else '  ·  Vitalícia'
-                    _lic_text = f'Registrado para: {_info.user}{_val}'
-                else:
-                    _lic_text = 'Licença não ativada'
-            else:
-                _lic_text = 'Licença não ativada'
-        except Exception:
-            _lic_text = ''
-
-        if _lic_text:
-            lic_lbl = QLabel(_lic_text)
-            lic_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lic_lbl.setStyleSheet(f"color:{C['text_dim']};font-size:11px;")
-            root.addWidget(lic_lbl)
 
         _btn_style_cancel = f"""
             QPushButton{{background:{C['panel']};color:{C['text']};
@@ -11779,20 +11678,6 @@ def main():
 
     app = QApplication(sys.argv)
     app.setApplicationName('DJ Mix Player')
-
-    # ── Verificação de licença ─────────────────────────────────────────────────
-    try:
-        from license import get_machine_id, find_license, verify_license
-        _lic_path = find_license()
-        _lic_valid = False
-        if _lic_path:
-            _lic_valid, _, _ = verify_license(_lic_path)
-        if not _lic_valid:
-            _dlg = ActivationDialog(get_machine_id())
-            _dlg.exec()
-    except Exception as _lic_err:
-        log.warning(f'Verificação de licença falhou: {_lic_err}')
-    # ──────────────────────────────────────────────────────────────────────────
 
     _base = Path(sys._MEIPASS) if hasattr(sys, '_MEIPASS') else Path(__file__).parent
 

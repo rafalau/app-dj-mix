@@ -62,7 +62,6 @@ a = Analysis(
         ('assets',              'assets'),
         ('version.py',          '.'),
         ('updater.py',          '.'),
-        ('license.py',          '.'),
         ('spotify_download.py', '.'),
         (f'{_qt_translations}/qtbase_pt_BR.qm', 'translations'),
     ] + (
@@ -78,10 +77,7 @@ a = Analysis(
         'mutagen.ogg', 'mutagen.wave',
         'av', 'av.audio', 'av.audio.resampler',
         # app
-        'urllib.request', 'version', 'updater', 'license', 'spotify_download',
-        'cryptography', 'cryptography.hazmat.primitives.asymmetric.ed25519',
-        'cryptography.hazmat.primitives.serialization',
-        'cryptography.exceptions',
+        'urllib.request', 'version', 'updater', 'spotify_download',
         # zotify (Spotify, via login OAuth + librespot) core
         'zotify', 'zotify.app', 'zotify.zotify', 'zotify.config',
         'zotify.const', 'zotify.track', 'zotify.album', 'zotify.playlist',
