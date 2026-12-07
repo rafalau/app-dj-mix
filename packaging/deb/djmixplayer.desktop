@@ -2,8 +2,9 @@
 Name=DJ Mix Player
 Comment=Player de músicas para DJs com múltiplas saídas de áudio
 Exec=/opt/djmixplayer/DJMixPlayer
-Icon=/opt/djmixplayer/_internal/assets/icon_256.png
+Icon=djmixplayer
 Terminal=false
 Type=Application
 Categories=Audio;Music;Player;
 StartupNotify=true
+StartupWMClass=djmixplayer

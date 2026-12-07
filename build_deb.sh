@@ -54,11 +54,13 @@ sed "s/^Version:.*/Version: ${VERSION}/" packaging/deb/control > "$DEB_DIR/DEBIA
 
 # Scripts de manutenção
 cp packaging/deb/preinst "$DEB_DIR/DEBIAN/preinst"
+cp packaging/deb/postinst "$DEB_DIR/DEBIAN/postinst"
 
 # Permissões corretas para o DEBIAN/
 chmod 755 "$DEB_DIR/DEBIAN"
 chmod 644 "$DEB_DIR/DEBIAN/control"
 chmod 755 "$DEB_DIR/DEBIAN/preinst"
+chmod 755 "$DEB_DIR/DEBIAN/postinst"
 
 # ── 4. Gera o .deb ──────────────────────────────────────────────────────────
 echo "[4/4] Gerando DJMixPlayer_latest_amd64.deb..."

@@ -16,6 +16,9 @@ import tempfile
 import threading
 import unicodedata
 import re
+import itertools
+import shutil
+import subprocess
 from html import unescape
 import urllib.request
 import sqlite3
@@ -475,12 +478,14 @@ def _sd_output_devices() -> list[tuple[str, int]]:
         wasapi_idx = next((i for i, a in enumerate(apis) if 'WASAPI'      in a['name']), None)
         target_api = ds_idx if ds_idx is not None else wasapi_idx
         if target_api is None and sys.platform != 'win32':
-            pw_devs = _linux_pw_output_devices()
+            pw_devs = _linux_pw_output_devices() or _linux_pactl_output_devices()
             if pw_devs:
+                if _CABLE_ENABLED:
+                    # "Nenhuma": toca no sink mudo DJMIX Sem saída — nada sai
+                    # nos alto-falantes, mas a master segue indo pro cabo.
+                    _PW_NODE_MAP[_NO_OUTPUT] = _SILENT_NODE
+                    pw_devs = [*pw_devs, (_NO_OUTPUT, pw_devs[0][1])]
                 return pw_devs
-            pa_devs = _linux_pactl_output_devices()
-            if pa_devs:
-                return pa_devs
         devs = sd.query_devices()
         result = []
         for i, d in enumerate(devs):
@@ -2373,10 +2378,140 @@ def _audio_com():
             ole32.CoUninitialize()
 
 
-def _open_output_stream(kwargs: dict, pw_node: str | None = None, pa_port: str | None = None):
-    """Serializa a abertura de saídas PortAudio entre música, CUE e efeitos."""
+# ── DJMIX VIRTUAL CABLE (só Linux/PipeWire) ──────────────────────────────────
+# Entrada virtual que outros apps (OBS etc.) enxergam como microfone. Cada
+# stream da saída MASTER (música, overlay, crossfade, sonoplastia e play deck —
+# nunca CUE/pré-escuta) recebe um node.name único via PIPEWIRE_PROPS e, depois
+# de aberto, tem suas portas ligadas TAMBÉM às entradas do cabo (pw-link). O
+# PipeWire faz o fan-out: o som continua indo pro dispositivo escolhido e chega
+# idêntico no cabo, sem mexer nos callbacks de áudio.
+_CABLE_NODE = 'djmix_virtual_cable'
+_CABLE_DESC = 'DJMIX VIRTUAL CABLE'
+# Sink mudo usado pela opção "Nenhuma" (saída principal / pré-escuta): o
+# stream precisa de um destino que dê o clock, senão o PipeWire não o
+# processa e o PortAudio trava; com ele, nada sai nos alto-falantes.
+_SILENT_NODE = 'djmix_sem_saida'
+_SILENT_DESC = 'DJMIX Sem saída'
+_NO_OUTPUT   = 'Nenhuma'
+_CABLE_CONF = f"""# Criado pelo DJ Mix Player — entrada virtual com o som da saída master.
+context.objects = [
+    {{ factory = adapter
+        args = {{
+            factory.name     = support.null-audio-sink
+            node.name        = "{_CABLE_NODE}"
+            node.description = "{_CABLE_DESC}"
+            media.class      = Audio/Source/Virtual
+            audio.position   = [ FL FR ]
+            monitor.channel-volumes = true
+        }}
+    }}
+    {{ factory = adapter
+        args = {{
+            factory.name     = support.null-audio-sink
+            node.name        = "{_SILENT_NODE}"
+            node.description = "{_SILENT_DESC}"
+            media.class      = Audio/Sink
+            audio.position   = [ FL FR ]
+            priority.session = 0
+            priority.driver  = 0
+        }}
+    }}
+]
+"""
+_CABLE_ENABLED = sys.platform.startswith('linux')
+_cable_seq = itertools.count(1)
+_cable_ready = threading.Event()   # setado quando _ensure_virtual_cable() termina
+
+
+def _cable_ports(direction: str, node: str) -> list[str]:
+    try:
+        out = subprocess.run(['pw-link', direction], capture_output=True,
+                             text=True, timeout=2).stdout
+    except Exception:
+        return []
+    return [p for p in out.split() if p.startswith(node + ':')]
+
+
+def _ensure_virtual_cable() -> None:
+    """Garante que o DJMIX VIRTUAL CABLE exista: grava o drop-in do PipeWire
+    (persiste após reiniciar) e, se o nó não estiver ativo agora, cria-o na
+    hora com object.linger (vive até o PipeWire reiniciar)."""
+    if not _CABLE_ENABLED or not shutil.which('pw-cli'):
+        _cable_ready.set()
+        return
+    try:
+        conf_dir = os.path.join(os.path.expanduser('~'), '.config', 'pipewire',
+                                'pipewire.conf.d')
+        conf = os.path.join(conf_dir, 'djmix-virtual-cable.conf')
+        try:
+            with open(conf, encoding='utf-8') as fh:
+                current = fh.read()
+        except OSError:
+            current = ''
+        if current != _CABLE_CONF:
+            os.makedirs(conf_dir, exist_ok=True)
+            with open(conf, 'w', encoding='utf-8') as fh:
+                fh.write(_CABLE_CONF)
+        if not _cable_ports('-i', _CABLE_NODE):
+            subprocess.run(
+                ['pw-cli', 'create-node', 'adapter',
+                 '{ factory.name=support.null-audio-sink '
+                 f'node.name={_CABLE_NODE} node.description="{_CABLE_DESC}" '
+                 'media.class=Audio/Source/Virtual audio.position=[FL FR] '
+                 'monitor.channel-volumes=true object.linger=true }'],
+                capture_output=True, timeout=3)
+        if not _cable_ports('-i', _SILENT_NODE):
+            subprocess.run(
+                ['pw-cli', 'create-node', 'adapter',
+                 '{ factory.name=support.null-audio-sink '
+                 f'node.name={_SILENT_NODE} node.description="{_SILENT_DESC}" '
+                 'media.class=Audio/Sink audio.position=[FL FR] '
+                 'priority.session=0 priority.driver=0 object.linger=true }'],
+                capture_output=True, timeout=3)
+    except Exception as exc:
+        log.warning('DJMIX VIRTUAL CABLE: não foi possível criar: %s', exc)
+    finally:
+        _cable_ready.set()
+
+
+def _link_to_cable(node: str) -> None:
+    """Liga as saídas do stream `node` às entradas do cabo (roda em thread)."""
+    _cable_ready.wait(timeout=5.0)
+    for _ in range(40):           # as portas aparecem alguns ms após o start()
+        outs = _cable_ports('-o', node)
+        if outs:
+            break
+        time.sleep(0.05)
+    else:
+        return
+    ins = _cable_ports('-i', _CABLE_NODE)
+    if not ins:
+        return
+    if len(outs) == 1:            # mono → as duas entradas do cabo
+        pairs = [(outs[0], i) for i in ins]
+    else:
+        by_ch = {p.rsplit('_', 1)[-1]: p for p in ins}
+        pairs = [(o, by_ch[o.rsplit('_', 1)[-1]]) for o in outs
+                 if o.rsplit('_', 1)[-1] in by_ch]
+    for src, dst in pairs:
+        try:
+            subprocess.run(['pw-link', src, dst], capture_output=True, timeout=2)
+        except Exception:
+            pass
+
+
+def _open_output_stream(kwargs: dict, pw_node: str | None = None, pa_port: str | None = None,
+                        to_cable: bool = False):
+    """Serializa a abertura de saídas PortAudio entre música, CUE e efeitos.
+    `to_cable=True` marca o stream como saída master: ele também é enviado
+    ao DJMIX VIRTUAL CABLE (Linux)."""
+    cable_node = None
+    if to_cable and _CABLE_ENABLED:
+        cable_node = f'djmix_master_{os.getpid()}_{next(_cable_seq)}'
     with _SD_STREAM_LOCK, _audio_com():
         route = {'PIPEWIRE_NODE': pw_node, 'PULSE_SINK': pw_node} if pw_node else {}
+        if cable_node:
+            route['PIPEWIRE_PROPS'] = f'{{ node.name={cable_node} }}'
         old_route = {key: os.environ.get(key) for key in route}
         try:
             os.environ.update(route)
@@ -2396,6 +2531,9 @@ def _open_output_stream(kwargs: dict, pw_node: str | None = None, pa_port: str |
                 except Exception:
                     pass
                 raise
+            if cable_node:
+                threading.Thread(target=_link_to_cable, args=(cable_node,),
+                                 daemon=True).start()
             return stream
         finally:
             for key, value in old_route.items():
@@ -2452,8 +2590,9 @@ class _StreamOpenThread(QThread):
 
     def __init__(self, kwargs: dict, old_stream, gen: int,
                  pw_node: str | None = None, pa_port: str | None = None,
-                 allow_device_fallback: bool = True):
+                 allow_device_fallback: bool = True, to_cable: bool = False):
         super().__init__()
+        self._to_cable   = to_cable
         self._kwargs     = kwargs
         self._old_stream = old_stream
         self._gen        = gen
@@ -2476,7 +2615,8 @@ class _StreamOpenThread(QThread):
             candidates.append({key: value for key, value in stable.items() if key != 'device'})
         for settings in candidates:
             try:
-                stream = _open_output_stream(settings, self._pw_node, self._pa_port)
+                stream = _open_output_stream(settings, self._pw_node, self._pa_port,
+                                             self._to_cable)
             except Exception as exc:
                 log.warning('Não foi possível abrir a saída de áudio: %s', exc)
                 continue
@@ -2495,8 +2635,9 @@ class AudioEngine(QObject):
     sig_loaded   = pyqtSignal(bool)   # True = carregou OK, False = erro
     sig_output_failed = pyqtSignal()
 
-    def __init__(self, *, allow_device_fallback: bool = True):
+    def __init__(self, *, allow_device_fallback: bool = True, to_cable: bool = False):
         super().__init__()
+        self._to_cable   = to_cable   # saída master → também no DJMIX VIRTUAL CABLE
         self._path       = None
         self._data: _PCMBuffer | None = None
         self._samplerate = 44100
@@ -2876,7 +3017,7 @@ class AudioEngine(QObject):
 
         th = _StreamOpenThread(
             kwargs, old_stream, gen, self._pw_node, self._pa_port,
-            self._allow_device_fallback or self._device is None)
+            self._allow_device_fallback or self._device is None, self._to_cable)
         self._opening_streams.append(th)
 
         def _ready(stream, g, _th=th):
@@ -7625,11 +7766,14 @@ class SFXEngine:
 
     _DECODE_CACHE_MAX = 64   # arquivos decodificados mantidos em memória (LRU)
 
-    def __init__(self, size: int = 50):
+    def __init__(self, size: int = 50, to_cable: bool = False):
+        self._to_cable = to_cable   # saída master → também no DJMIX VIRTUAL CABLE
         self._slots: list[str | None] = [None] * size
         self._active_idx: int | None  = None
         self._active_source = None
         self._device: int | None      = None
+        self._pw_node: str | None     = None
+        self._pa_port: str | None     = None
         self._volume: float           = 1.0
         # sounddevice stream state
         self._stream     = None
@@ -7662,10 +7806,14 @@ class SFXEngine:
     def set_device(self, name: str) -> None:
         """Define o dispositivo de saída pelo nome (igual ao configurado em Configurações)."""
         if not name or name == 'Dispositivo padrão':
-            self._device = None
+            self._device  = None
+            self._pw_node = None
+            self._pa_port = None
         else:
             pairs = _sd_output_devices()
-            self._device = next((idx for n, idx in pairs if n == name), None)
+            self._device  = next((idx for n, idx in pairs if n == name), None)
+            self._pw_node = _PW_NODE_MAP.get(name)
+            self._pa_port = _PA_PORT_MAP.get(name)
 
     def set_slot(self, idx: int, path: str | None):
         self._slots[idx] = path
@@ -7808,11 +7956,12 @@ class SFXEngine:
         if self._device is not None:
             kwargs['device'] = self._device
         try:
-            stream = _open_output_stream(kwargs)
+            stream = _open_output_stream(kwargs, self._pw_node, self._pa_port,
+                                         to_cable=self._to_cable)
         except Exception:
             try:
                 kwargs.pop('device', None)
-                stream = _open_output_stream(kwargs)
+                stream = _open_output_stream(kwargs, to_cable=self._to_cable)
             except Exception as e:
                 print(f"SFX sd.OutputStream: {e}")
                 with self._lock:
@@ -9958,14 +10107,14 @@ class MainWindow(QMainWindow):
         self._splash = splash
         self._sig_update.connect(self._show_update_dialog)
         self._splash_msg('Inicializando áudio...', 20)
-        self._engine        = AudioEngine()
+        self._engine        = AudioEngine(to_cable=True)
         self._pre_engine    = AudioEngine(allow_device_fallback=False)
-        self._overlay_engine = AudioEngine()
+        self._overlay_engine = AudioEngine(to_cable=True)
         self._overlay_current: str | None = None
         self._overlay_panel: PlaylistPanel | None = None
         self._mix_trax_volume = 0.45
         self._overlay_engine.set_volume(self._mix_trax_volume)
-        self._xfade_engine  = AudioEngine()
+        self._xfade_engine  = AudioEngine(to_cable=True)
         self._cover_loaders: list = []   # _CoverLoadThread em andamento (mantém referência viva)
         self._xfade_active      = False
         self._xfade_next_path: str | None = None
@@ -9994,8 +10143,8 @@ class MainWindow(QMainWindow):
         self._download_dlg = None
         self._focused: str | None = None        # song with keyboard/mouse focus
         self._active_panel: 'PlaylistPanel | None' = None  # último painel clicado
-        self._sfx_engine      = SFXEngine()
-        self._play_deck_engine = SFXEngine(size=128)
+        self._sfx_engine      = SFXEngine(to_cable=True)
+        self._play_deck_engine = SFXEngine(size=128, to_cable=True)
         self._deck_panel:     'PlayDeckPanel | None' = None   # set in _build
         self._sfx_orig_vol: float = 0.8
         self._duck_owners: set = set()   # 'sfx'/'deck' que exigem música principal abaixada
@@ -13239,6 +13388,9 @@ def main():
 
     app = QApplication(sys.argv)
     app.setApplicationName('DJ Mix Player')
+    # Wayland/GNOME: o app_id da janela tem que ser o nome do .desktop
+    # (djmixplayer.desktop) — senão o dash e o Alt+Tab mostram ícone genérico.
+    app.setDesktopFileName('djmixplayer')
 
     instance_lock = QLockFile(str(DB_FILE.with_name(f'{DB_FILE.name}.instance')))
     instance_lock.setStaleLockTime(0)
@@ -13253,6 +13405,9 @@ def main():
                 f'A pasta da biblioteca está indisponível para gravação.\n\n'
                 f'{DB_FILE.parent}')
         return
+
+    if _CABLE_ENABLED:
+        threading.Thread(target=_ensure_virtual_cable, daemon=True).start()
 
     _base = Path(sys._MEIPASS) if hasattr(sys, '_MEIPASS') else Path(__file__).parent
 
@@ -13279,7 +13434,8 @@ def main():
         return
     _apply_theme(DB.get_settings().get('theme', 'bpm'))
 
-    app.setWindowIcon(QIcon(str(_base / 'assets' / 'icon.ico')))
+    _icon_file = 'icon.ico' if sys.platform == 'win32' else 'icon_256.png'
+    app.setWindowIcon(QIcon(str(_base / 'assets' / _icon_file)))
 
     splash = _SplashScreen(APP_VERSION, _base)
     splash.show()
