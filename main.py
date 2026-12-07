@@ -225,6 +225,31 @@ def _flat_icon(kind: str, size: int = 16, color: str = '#ffffff') -> QIcon:
                        QPoint(int(ax - size * 0.20), int(m + size * 0.16)),
                        QPoint(int(ax + size * 0.20), int(m + size * 0.16)))
 
+    elif kind == 'image':
+        # moldura com montanha e sol
+        pen.setWidthF(max(1.3, size * 0.10))
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        m = size * 0.10
+        p.drawRoundedRect(QRectF(m, m * 1.6, size - 2 * m, size - 3.2 * m), size * 0.12, size * 0.12)
+        p.drawPolyline(QPolygonF([QPointF(size * 0.20, size * 0.74), QPointF(size * 0.42, size * 0.48),
+                                  QPointF(size * 0.58, size * 0.64), QPointF(size * 0.68, size * 0.54),
+                                  QPointF(size * 0.82, size * 0.70)]))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color))
+        p.drawEllipse(QPointF(size * 0.68, size * 0.36), size * 0.08, size * 0.08)
+
+    elif kind == 'trash':
+        pen.setWidthF(max(1.3, size * 0.10))
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.drawLine(QPointF(size * 0.16, size * 0.26), QPointF(size * 0.84, size * 0.26))
+        p.drawLine(QPointF(size * 0.40, size * 0.14), QPointF(size * 0.60, size * 0.14))
+        p.drawPolyline(QPolygonF([QPointF(size * 0.26, size * 0.26), QPointF(size * 0.32, size * 0.88),
+                                  QPointF(size * 0.68, size * 0.88), QPointF(size * 0.74, size * 0.26)]))
+        p.drawLine(QPointF(size * 0.44, size * 0.42), QPointF(size * 0.44, size * 0.72))
+        p.drawLine(QPointF(size * 0.56, size * 0.42), QPointF(size * 0.56, size * 0.72))
+
     elif kind == 'user':
         # silhueta de pessoa: cabeça (círculo) + ombros (arco)
         p.setPen(Qt.PenStyle.NoPen)
@@ -233,7 +258,6 @@ def _flat_icon(kind: str, size: int = 16, color: str = '#ffffff') -> QIcon:
         head_cx = size * 0.50
         head_cy = size * 0.30
         p.drawEllipse(QPointF(head_cx, head_cy), head_r, head_r)
-        from PyQt6.QtCore import QRectF
         body_rect = QRectF(size * 0.08, size * 0.54, size * 0.84, size * 0.60)
         p.drawChord(body_rect, 0, 180 * 16)
 
@@ -4968,65 +4992,209 @@ class BrandedVUMeter(QWidget):
         painter.end()
 
 
+def _check_mark_url() -> str:
+    """PNG de um ✓ branco (o QSS não desenha o check ao estilizar o indicador)."""
+    path = Path(tempfile.gettempdir()) / 'djmix_check_mark.png'
+    if not path.exists():
+        px = QPixmap(36, 36)
+        px.fill(Qt.GlobalColor.transparent)
+        p = QPainter(px)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor('#ffffff'), 5)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.drawPolyline(QPolygonF([QPointF(8, 19), QPointF(15, 26), QPointF(28, 11)]))
+        p.end()
+        px.save(str(path), 'PNG')
+    return path.as_posix()
+
+
+def _form_qss() -> str:
+    """Folha de estilo dos diálogos de configuração (segue o tema atual)."""
+    check = _check_mark_url()
+    return f"""
+        QDialog{{background:{C['bg']};color:{C['text']};}}
+        QLabel{{color:{C['text']};background:transparent;}}
+        QLabel#dlgTitle{{color:{C['text']};font-size:17px;font-weight:bold;}}
+        QLabel#dlgSubtitle{{color:{C['text_dim']};font-size:12px;}}
+        QLabel#sectionTitle{{color:{C['accent_lt']};font-size:11px;font-weight:bold;
+            letter-spacing:1.5px;}}
+        QLabel#fieldLabel{{color:{C['text_dim']};font-size:12px;}}
+        QLabel#hint{{color:{C['text_dim']};font-size:11px;}}
+        QFrame#card{{background:{C['panel']};border:1px solid {C['border']};border-radius:10px;}}
+        QComboBox, QLineEdit{{
+            background:{C['panel2']};border:1px solid {C['border2']};border-radius:6px;
+            color:{C['text']};padding:6px 10px;font-size:13px;min-height:20px;}}
+        QComboBox:hover, QLineEdit:hover{{border-color:{C['accent_lt']};}}
+        QLineEdit:focus{{border-color:{C['accent']};}}
+        QComboBox::drop-down{{border:none;width:22px;}}
+        QComboBox QAbstractItemView{{background:{C['panel2']};border:1px solid {C['border2']};
+            color:{C['text']};selection-background-color:{C['sel']};outline:none;padding:4px;}}
+        QPushButton{{background:{C['panel2']};color:{C['text']};border:1px solid {C['border2']};
+            border-radius:6px;padding:7px 14px;font-size:13px;}}
+        QPushButton:hover{{background:{C['hover']};border-color:{C['accent_lt']};}}
+        QPushButton:disabled{{color:{C['text_dim']};border-color:{C['border']};
+            background:{C['panel']};}}
+        QPushButton#primary{{background:{C['accent']};color:#ffffff;border:none;
+            font-weight:bold;padding:8px 22px;}}
+        QPushButton#primary:hover{{background:{C['accent_lt']};}}
+        QPushButton#ghost{{background:transparent;border:1px solid transparent;color:{C['text_dim']};}}
+        QPushButton#ghost:hover{{background:{C['hover']};color:{C['text']};}}
+        QPushButton#danger{{background:#c62828;border:1px solid #c62828;padding:7px 0;}}
+        QPushButton#danger:hover{{background:#e53935;border-color:#e53935;}}
+        QPushButton#danger:disabled{{background:{C['panel2']};border-color:{C['border2']};}}
+        QPushButton#accentOutline{{background:transparent;color:{C['accent_lt']};
+            border:1px solid {C['accent']};font-weight:bold;}}
+        QPushButton#accentOutline:hover{{background:{C['hover']};}}
+        QPushButton#accentOutline:disabled{{color:{C['text_dim']};border-color:{C['border2']};}}
+        QCheckBox{{color:{C['text']};font-size:13px;spacing:8px;}}
+        QCheckBox::indicator{{width:18px;height:18px;border-radius:4px;
+            border:1px solid {C['border2']};background:{C['panel2']};}}
+        QCheckBox::indicator:hover{{border-color:{C['accent_lt']};}}
+        QCheckBox::indicator:checked{{background:{C['accent']};border-color:{C['accent']};
+            image:url({check});}}
+        QSlider::groove:horizontal{{height:6px;border-radius:3px;background:{C['border2']};}}
+        QSlider::sub-page:horizontal{{height:6px;border-radius:3px;background:{C['accent']};}}
+        QSlider::handle:horizontal{{width:16px;height:16px;margin:-6px 0;border-radius:8px;
+            background:{C['text']};border:2px solid {C['accent']};}}
+        QSlider::handle:horizontal:hover{{background:{C['accent_lt']};}}
+    """
+
+
+def _form_card(title: str) -> tuple[QFrame, QVBoxLayout]:
+    """Cartão com título de seção para agrupar campos."""
+    card = QFrame()
+    card.setObjectName('card')
+    lay = QVBoxLayout(card)
+    lay.setContentsMargins(16, 14, 16, 16)
+    lay.setSpacing(10)
+    head = QLabel(title.upper())
+    head.setObjectName('sectionTitle')
+    lay.addWidget(head)
+    return card, lay
+
+
+def _form_field(label: str, widget, hint: str = '') -> QVBoxLayout:
+    box = QVBoxLayout()
+    box.setSpacing(4)
+    lbl = QLabel(label)
+    lbl.setObjectName('fieldLabel')
+    box.addWidget(lbl)
+    if isinstance(widget, QWidget):
+        box.addWidget(widget)
+    else:
+        box.addLayout(widget)
+    if hint:
+        h = QLabel(hint)
+        h.setObjectName('hint')
+        h.setWordWrap(True)
+        box.addWidget(h)
+    return box
+
+
 class VUBrandingDialog(QDialog):
+    """Logo e texto de cada canal do VU analógico, com prévia ao vivo."""
+
     def __init__(self, branding: dict, parent=None):
         super().__init__(parent)
         self.setWindowTitle('Personalizar VU estéreo')
-        self.resize(560, 250)
-        self.setStyleSheet(f"background:{C['bg']};color:{C['text']};")
+        self.setModal(True)
+        self.setStyleSheet(_form_qss())
         self._logos = {}
         self._editors = {}
         self._previews = {}
+        self._remove_btns = {}
+
         root = QVBoxLayout(self)
+        root.setContentsMargins(24, 20, 24, 20)
+        root.setSpacing(16)
+
+        title = QLabel('Logo e texto do VU')
+        title.setObjectName('dlgTitle')
+        root.addWidget(title)
+        sub = QLabel('Personalize cada canal do VU analógico estéreo. '
+                     'A prévia mostra como vai ficar no player.')
+        sub.setObjectName('dlgSubtitle')
+        sub.setWordWrap(True)
+        root.addWidget(sub)
+
         channels = QHBoxLayout()
-        for key, title in _VU_CHANNELS.items():
-            panel = QVBoxLayout()
-            panel.addWidget(QLabel(title))
+        channels.setSpacing(14)
+        for key, channel_title in _VU_CHANNELS.items():
             data = branding.get(key, {})
-            image = QLabel('Sem logo')
-            image.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            image.setFixedHeight(66)
-            image.setStyleSheet(f"background:{C['panel2']};border-radius:4px;")
-            self._previews[key] = image
-            panel.addWidget(image)
-            self._set_logo(key, data.get('logo', ''))
-            buttons = QHBoxLayout()
-            choose = QPushButton('Escolher logo…')
+            card, lay = _form_card(channel_title)
+
+            preview = BrandedVUMeter(channel_title)
+            preview.setFixedSize(246, 174)
+            preview.set_level(0.12)
+            preview.setToolTip('')
+            preview.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
+            preview_row = QHBoxLayout()
+            preview_row.addStretch()
+            preview_row.addWidget(preview)
+            preview_row.addStretch()
+            lay.addLayout(preview_row)
+            self._previews[key] = preview
+
+            logo_row = QHBoxLayout()
+            logo_row.setSpacing(6)
+            choose = QPushButton('  Escolher logo')
+            choose.setObjectName('accentOutline')
+            choose.setIcon(_flat_icon('image', 16, C['accent_lt']))
+            choose.setCursor(Qt.CursorShape.PointingHandCursor)
             choose.clicked.connect(lambda _, channel=key: self._choose_logo(channel))
-            clear = QPushButton('Remover')
-            clear.clicked.connect(lambda _, channel=key: self._set_logo(channel, ''))
-            buttons.addWidget(choose, 1)
-            buttons.addWidget(clear)
-            panel.addLayout(buttons)
+            remove = QPushButton()
+            remove.setObjectName('danger')
+            remove.setIcon(_flat_icon('trash', 16, '#ffffff'))
+            remove.setToolTip('Remover logo')
+            remove.setAccessibleName(f'Remover logo do {channel_title.lower()}')
+            remove.setCursor(Qt.CursorShape.PointingHandCursor)
+            remove.setFixedWidth(38)
+            remove.clicked.connect(lambda _, channel=key: self._set_logo(channel, ''))
+            self._remove_btns[key] = remove
+            logo_row.addWidget(choose, 1)
+            logo_row.addWidget(remove)
+            lay.addLayout(_form_field('Logo', logo_row, 'PNG, JPG, WEBP ou BMP'))
+
             editor = QLineEdit(data.get('text', ''))
             editor.setMaxLength(80)
-            editor.setAccessibleName(f'Texto do {title.lower()}')
-            editor.setPlaceholderText('Texto ao lado da logo')
+            editor.setClearButtonEnabled(True)
+            editor.setAccessibleName(f'Texto do {channel_title.lower()}')
+            editor.setPlaceholderText('Ex.: nome da rádio ou do DJ')
+            editor.textChanged.connect(lambda _, channel=key: self._refresh_preview(channel))
             self._editors[key] = editor
-            panel.addWidget(editor)
-            channels.addLayout(panel, 1)
+            lay.addLayout(_form_field('Texto', editor))
+
+            self._set_logo(key, data.get('logo', ''))
+            channels.addWidget(card, 1)
         root.addLayout(channels)
-        root.addStretch()
+
         buttons = QHBoxLayout()
         buttons.addStretch()
         cancel = QPushButton('Cancelar')
         cancel.clicked.connect(self.reject)
         save = QPushButton('Salvar')
+        save.setObjectName('primary')
         save.setDefault(True)
         save.clicked.connect(self.accept)
         buttons.addWidget(cancel)
+        buttons.addSpacing(6)
         buttons.addWidget(save)
         root.addLayout(buttons)
+        root.setSizeConstraint(QVBoxLayout.SizeConstraint.SetFixedSize)
+
+    def _refresh_preview(self, channel: str):
+        editor = self._editors.get(channel)
+        self._previews[channel].set_branding(
+            text=editor.text().strip() if editor is not None else '',
+            logo=self._logos.get(channel, ''))
+        self._previews[channel].setToolTip('')
 
     def _set_logo(self, channel: str, encoded: str):
         self._logos[channel] = encoded
-        preview = self._previews[channel]
-        logo = _vu_logo_pixmap(encoded)
-        if logo.isNull():
-            preview.setText('Sem logo')
-        else:
-            preview.setPixmap(logo.scaled(QSize(184, 56), Qt.AspectRatioMode.KeepAspectRatio,
-                                         Qt.TransformationMode.SmoothTransformation))
+        self._remove_btns[channel].setEnabled(bool(encoded))
+        self._refresh_preview(channel)
 
     def _choose_logo(self, channel: str):
         path, _ = QFileDialog.getOpenFileName(
@@ -8564,6 +8732,12 @@ class _FlatBtn(QPushButton):
         self._label   = label
         self._hovered = False
         self.setFixedHeight(36)
+        font = self.font()
+        font.setPointSize(10)
+        font.setBold(True)
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1)
+        from PyQt6.QtGui import QFontMetrics
+        self.setMinimumWidth(QFontMetrics(font).horizontalAdvance(label.upper()) + 12 + 16 + 10 + 14)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
@@ -9325,214 +9499,184 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle('Configurações')
         self.setModal(True)
-        self.setFixedSize(520, 600)
         self._save_callback  = save_callback
         self._reset_all      = False
         self._import_file    = ''
         self._update_btn_ref = None
         self._sig_update_found.connect(self._on_update_found)
         self._sig_no_update.connect(self._on_no_update)
-        self.setStyleSheet(f"background:{C['bg']};color:{C['text']};")
-        _combo_style = f"""
-            QComboBox{{
-                background:{C['panel']};
-                border:1px solid {C['border2']};
-                border-radius:5px;
-                color:{C['text']};
-                padding:5px 10px;
-                font-size:13px;
-            }}
-            QComboBox::drop-down{{border:none;width:18px;}}
-            QComboBox QAbstractItemView{{
-                background:{C['panel2']};
-                border:1px solid {C['border2']};
-                color:{C['text']};
-                selection-background-color:{C['sel']};
-                outline:none;
-            }}
-        """
+        self.setStyleSheet(_form_qss())
+
         root = QVBoxLayout(self)
-        root.setContentsMargins(28, 22, 28, 22)
-        root.setSpacing(14)
+        root.setContentsMargins(24, 20, 24, 18)
+        root.setSpacing(16)
 
-        title = QLabel('⚙  CONFIGURAÇÕES')
-        title.setStyleSheet(
-            f"color:{C['accent_lt']};font-size:14px;font-weight:bold;letter-spacing:2px;")
-        root.addWidget(title)
+        header = QHBoxLayout()
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        title = QLabel('Configurações')
+        title.setObjectName('dlgTitle')
+        title_box.addWidget(title)
+        subtitle = QLabel('Áudio, aparência, biblioteca e manutenção do DJ Mix Player')
+        subtitle.setObjectName('dlgSubtitle')
+        title_box.addWidget(subtitle)
+        header.addLayout(title_box, 1)
+        root.addLayout(header)
 
-        form = QGridLayout()
-        form.setSpacing(10)
-        form.setColumnMinimumWidth(0, 110)
         default_device = 'Dispositivo padrão'
         choices = [default_device, *(name for name in devices if name != default_device)]
 
-        lbl_main = QLabel('SAÍDA')
-        lbl_main.setStyleSheet(f"color:{C['text_dim']};font-size:12px;letter-spacing:1px;")
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(14)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+
+        # ── Áudio ──────────────────────────────────────────────────
+        audio, audio_lay = _form_card('Áudio')
         self._main_combo = QComboBox()
         self._main_combo.addItems(choices)
-        self._main_combo.setStyleSheet(_combo_style)
         if main_device:
             idx = self._main_combo.findText(main_device)
             if idx >= 0:
                 self._main_combo.setCurrentIndex(idx)
-        form.addWidget(lbl_main, 0, 0)
-        form.addWidget(self._main_combo, 0, 1)
+        audio_lay.addLayout(_form_field('Saída principal', self._main_combo))
 
-        lbl_cue = QLabel('PRÉ ESCUTA')
-        lbl_cue.setStyleSheet(f"color:{C['text_dim']};font-size:12px;letter-spacing:1px;")
         self._cue_combo = QComboBox()
         self._cue_combo.addItems(choices)
-        self._cue_combo.setStyleSheet(_combo_style)
         if cue_device:
             idx = self._cue_combo.findText(cue_device)
             if idx >= 0:
                 self._cue_combo.setCurrentIndex(idx)
-        form.addWidget(lbl_cue, 1, 0)
-        form.addWidget(self._cue_combo, 1, 1)
+        audio_lay.addLayout(_form_field('Pré-escuta (fone)', self._cue_combo))
 
-        lbl_folder = QLabel('PASTA MÚSICAS')
-        lbl_folder.setStyleSheet(f"color:{C['text_dim']};font-size:12px;letter-spacing:1px;")
-        folder_row = QHBoxLayout()
-        folder_row.setSpacing(6)
-        self._folder_edit = QLineEdit()
-        self._folder_edit.setReadOnly(True)
-        self._folder_edit.setText(music_folder)
-        self._folder_edit.setPlaceholderText('(nenhuma pasta selecionada)')
-        self._folder_edit.setStyleSheet(f"""
-            QLineEdit{{
-                background:{C['panel']};border:1px solid {C['border2']};
-                border-radius:5px;color:{C['text']};padding:5px 10px;font-size:12px;
-            }}
-        """)
-        btn_browse = QPushButton('···')
-        btn_browse.setFixedWidth(36)
-        self._folder_edit.setFixedHeight(34)
-        btn_browse.setFixedHeight(34)
-        btn_browse.setStyleSheet(f"""
-            QPushButton{{background:{C['panel2']};color:{C['text']};
-                border:1px solid {C['border2']};border-radius:5px;
-                font-weight:bold;font-size:13px;}}
-            QPushButton:hover{{background:{C['hover']};border-color:{C['accent_lt']};}}
-        """)
-        btn_browse.clicked.connect(self._browse_folder)
-        folder_row.addWidget(self._folder_edit)
-        folder_row.addWidget(btn_browse)
-        form.addWidget(lbl_folder, 2, 0)
-        form.addLayout(folder_row, 2, 1)
-
-        lbl_vu = QLabel('ESTILO DO VU')
-        lbl_vu.setStyleSheet(f"color:{C['text_dim']};font-size:12px;letter-spacing:1px;")
-        self._vu_combo = QComboBox()
-        self._vu_combo.setStyleSheet(_combo_style)
-        for key, label in _VU_STYLES.items():
-            self._vu_combo.addItem(label, key)
-        self._vu_combo.setCurrentIndex(max(0, self._vu_combo.findData(vu_style)))
-        form.addWidget(lbl_vu, 3, 0)
-        vu_row = QHBoxLayout()
-        vu_row.addWidget(self._vu_combo, 1)
-        customize_vu = QPushButton('Logo e texto…')
-        customize_vu.setToolTip('Personalizar o logo e o texto de cada canal do VU analógico')
-        customize_vu.clicked.connect(self.sig_customize_vu)
-        vu_row.addWidget(customize_vu)
-        form.addLayout(vu_row, 3, 1)
-
-        lbl_clock = QLabel('RELÓGIO')
-        lbl_clock.setStyleSheet(f"color:{C['text_dim']};font-size:12px;letter-spacing:1px;")
-        self._clock_combo = QComboBox()
-        self._clock_combo.setStyleSheet(_combo_style)
-        for key, label in _CLOCK_STYLES.items():
-            self._clock_combo.addItem(label, key)
-        self._clock_combo.setCurrentIndex(max(0, self._clock_combo.findData(clock_style)))
-        form.addWidget(lbl_clock, 4, 0)
-        form.addWidget(self._clock_combo, 4, 1)
-
-        lbl_mix = QLabel('VOLUME MIX TRAX')
-        lbl_mix.setStyleSheet(f"color:{C['text_dim']};font-size:12px;letter-spacing:1px;")
         self._mix_volume = QSlider(Qt.Orientation.Horizontal)
         self._mix_volume.setRange(0, 100)
         self._mix_volume.setValue(round(mix_trax_volume * 100))
         self._mix_volume.setAccessibleName('Volume do Mix Trax')
         percent = QLabel(f'{self._mix_volume.value()}%')
-        percent.setFixedWidth(42)
+        percent.setFixedWidth(40)
+        percent.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        percent.setStyleSheet('font-weight:bold;')
         self._mix_volume.valueChanged.connect(lambda value: percent.setText(f'{value}%'))
         mix_row = QHBoxLayout()
+        mix_row.setSpacing(10)
         mix_row.addWidget(self._mix_volume, 1)
         mix_row.addWidget(percent)
-        form.addWidget(lbl_mix, 5, 0)
-        form.addLayout(mix_row, 5, 1)
+        audio_lay.addLayout(_form_field('Volume do Mix Trax', mix_row,
+                                        'Volume das playlists marcadas como Overlay'))
+        audio_lay.addStretch()
+        grid.addWidget(audio, 0, 0)
 
-        lbl_playlist = QLabel('PLAYLISTS')
-        lbl_playlist.setStyleSheet(f"color:{C['text_dim']};font-size:12px;letter-spacing:1px;")
-        self._track_columns_check = QCheckBox('Mostrar colunas Artista e Título')
+        # ── Aparência ──────────────────────────────────────────────
+        look, look_lay = _form_card('Aparência')
+        self._vu_combo = QComboBox()
+        for key, label in _VU_STYLES.items():
+            self._vu_combo.addItem(label, key)
+        self._vu_combo.setCurrentIndex(max(0, self._vu_combo.findData(vu_style)))
+        look_lay.addLayout(_form_field('Estilo do VU', self._vu_combo))
+
+        self._customize_vu_btn = QPushButton('  Personalizar logo e texto do VU')
+        self._customize_vu_btn.setObjectName('accentOutline')
+        self._customize_vu_btn.setIcon(_flat_icon('image', 16, C['accent_lt']))
+        self._customize_vu_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._customize_vu_btn.clicked.connect(self.sig_customize_vu)
+        look_lay.addWidget(self._customize_vu_btn)
+        self._vu_combo.currentIndexChanged.connect(self._sync_vu_customize)
+        self._sync_vu_customize()
+
+        self._clock_combo = QComboBox()
+        for key, label in _CLOCK_STYLES.items():
+            self._clock_combo.addItem(label, key)
+        self._clock_combo.setCurrentIndex(max(0, self._clock_combo.findData(clock_style)))
+        look_lay.addLayout(_form_field('Relógio', self._clock_combo))
+        look_lay.addStretch()
+        grid.addWidget(look, 0, 1)
+
+        # ── Biblioteca ─────────────────────────────────────────────
+        library, lib_lay = _form_card('Biblioteca')
+        folder_row = QHBoxLayout()
+        folder_row.setSpacing(6)
+        self._folder_edit = QLineEdit()
+        self._folder_edit.setReadOnly(True)
+        self._folder_edit.setText(music_folder)
+        self._folder_edit.setToolTip(music_folder)
+        self._folder_edit.setPlaceholderText('Nenhuma pasta selecionada')
+        btn_browse = QPushButton('Alterar…')
+        btn_browse.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_browse.clicked.connect(self._browse_folder)
+        folder_row.addWidget(self._folder_edit, 1)
+        folder_row.addWidget(btn_browse)
+        lib_lay.addLayout(_form_field('Pasta de músicas', folder_row))
+
+        self._track_columns_check = QCheckBox('Mostrar colunas Artista e Título nas playlists')
         self._track_columns_check.setChecked(track_columns)
-        form.addWidget(lbl_playlist, 6, 0)
-        form.addWidget(self._track_columns_check, 6, 1)
+        lib_lay.addWidget(self._track_columns_check)
 
-        root.addLayout(form)
-        root.addStretch()
-
-        btn_profiles = QPushButton('Perfis')
+        btn_profiles = QPushButton('  Gerenciar perfis')
         btn_profiles.setIcon(_flat_icon('user', 15, C['accent_lt']))
-        btn_profiles.setFixedHeight(36)
-        btn_profiles.setStyleSheet(
-            f"QPushButton{{background:{C['panel2']};color:{C['text']};"
-            f"border:1px solid {C['border2']};border-radius:6px;font-size:13px;}}"
-            f"QPushButton:hover{{background:{C['hover']};border-color:{C['accent_lt']};}}")
+        btn_profiles.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_profiles.clicked.connect(self.sig_profiles)
-        root.addWidget(btn_profiles)
+        lib_lay.addWidget(btn_profiles)
+        lib_lay.addStretch()
+        grid.addWidget(library, 1, 0)
 
-        # ── Ações ───────────────────────────────────────────────────
-        row1 = QHBoxLayout()
-        row1.setSpacing(8)
-        btn_export = _FlatBtn('export', 'Exportar Config.')
+        # ── Manutenção ─────────────────────────────────────────────
+        system, sys_lay = _form_card('Backup e manutenção')
+        sys_grid = QGridLayout()
+        sys_grid.setSpacing(8)
+        btn_export = _FlatBtn('export', 'Exportar')
+        btn_export.setToolTip('Salvar playlists e configurações num arquivo .json')
         btn_export.clicked.connect(self._do_export)
-        btn_import = _FlatBtn('import', 'Importar Config.')
+        btn_import = _FlatBtn('import', 'Importar')
+        btn_import.setToolTip('Carregar playlists e configurações de um arquivo .json')
         btn_import.clicked.connect(self._do_import)
-        row1.addWidget(btn_export)
-        row1.addWidget(btn_import)
-        root.addLayout(row1)
-
-        row2 = QHBoxLayout()
-        row2.setSpacing(8)
-        btn_reset_all = _FlatBtn('reset_all', 'Resetar Configurações')
-        btn_reset_all.clicked.connect(self._do_reset_all)
-        btn_update = _FlatBtn('update', f'Verificar Atualização  (v{APP_VERSION})')
+        btn_update = _FlatBtn('update', 'Atualizações')
+        btn_update.setToolTip(f'Verificar se há versão mais nova (atual: v{APP_VERSION})')
         btn_update.clicked.connect(self._do_check_update)
-        row2.addWidget(btn_reset_all)
-        row2.addWidget(btn_update)
-        root.addLayout(row2)
+        btn_reset_all = _FlatBtn('reset_all', 'Resetar tudo')
+        btn_reset_all.setToolTip('Apagar todas as playlists, músicas e configurações')
+        btn_reset_all.clicked.connect(self._do_reset_all)
+        sys_grid.addWidget(btn_export, 0, 0)
+        sys_grid.addWidget(btn_import, 0, 1)
+        sys_grid.addWidget(btn_update, 1, 0)
+        sys_grid.addWidget(btn_reset_all, 1, 1)
+        sys_lay.addLayout(sys_grid)
+        sys_lay.addStretch()
+        grid.addWidget(system, 1, 1)
 
-        info_lbl = QLabel(f'{APP_NAME} v{APP_VERSION}  ·  desenvolvido por {APP_AUTHOR}')
-        info_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        info_lbl.setStyleSheet(f"color:{C['text_dim']};font-size:11px;")
-        root.addWidget(info_lbl)
+        # as duas colunas com a mesma largura (a da direita era mais estreita)
+        cards = (audio, look, library, system)
+        col_w = max(card.sizeHint().width() for card in cards) + 20
+        for card in cards:
+            card.setMinimumWidth(col_w)
+        root.addLayout(grid)
 
-        _btn_style_cancel = f"""
-            QPushButton{{background:{C['panel']};color:{C['text']};
-                border:1px solid {C['border2']};border-radius:5px;
-                font-size:12px;padding:0 18px;}}
-            QPushButton:hover{{background:{C['hover']};border-color:{C['accent_lt']};}}
-        """
-        _btn_style_ok = f"""
-            QPushButton{{background:{C['accent']};color:#ffffff;
-                border:none;border-radius:5px;
-                font-size:12px;font-weight:bold;padding:0 18px;}}
-            QPushButton:hover{{background:{C['accent_lt']};}}
-        """
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
+        footer = QHBoxLayout()
+        info_lbl = QLabel(f'{APP_NAME} v{APP_VERSION}  ·  {APP_AUTHOR}')
+        info_lbl.setObjectName('hint')
+        footer.addWidget(info_lbl)
+        footer.addStretch()
         btn_cancel = QPushButton('Cancelar')
-        btn_cancel.setFixedHeight(34)
-        btn_cancel.setStyleSheet(_btn_style_cancel)
         btn_cancel.clicked.connect(self.reject)
-        btn_ok = QPushButton('OK')
-        btn_ok.setFixedHeight(34)
-        btn_ok.setStyleSheet(_btn_style_ok)
+        btn_ok = QPushButton('Salvar')
+        btn_ok.setObjectName('primary')
+        btn_ok.setDefault(True)
         btn_ok.clicked.connect(self.accept)
-        btn_row.addWidget(btn_cancel)
-        btn_row.addSpacing(8)
-        btn_row.addWidget(btn_ok)
-        root.addLayout(btn_row)
+        footer.addWidget(btn_cancel)
+        footer.addSpacing(6)
+        footer.addWidget(btn_ok)
+        root.addLayout(footer)
+
+        self.setMinimumWidth(760)
+        root.setSizeConstraint(QVBoxLayout.SizeConstraint.SetFixedSize)
+
+    def _sync_vu_customize(self, *_):
+        analog = self._vu_combo.currentData() == 'analog'
+        self._customize_vu_btn.setEnabled(analog)
+        self._customize_vu_btn.setToolTip(
+            'Personalizar o logo e o texto de cada canal do VU analógico' if analog
+            else 'Disponível com o estilo "Analógico estéreo"')
 
     def vu_style(self) -> str:
         return self._vu_combo.currentData()
